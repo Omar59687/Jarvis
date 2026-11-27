@@ -132,3 +132,21 @@ flowchart TD
 ```
 
 The diagram is a target shape, not a statement that these processes exist today.
+
+## 11. M09 Python engineering proposal boundary
+
+The M09 branch adds a local provider adapter that produces validated
+engineering plans, source changes, and failure analysis from bounded,
+commit-pinned repository evidence. It reuses `DeveloperRepositoryService`,
+`CodingTaskService`, and `ModelProvider`; the adapter itself has no filesystem
+write or process authority. Qwen 3.5 4B is the default model and Bonsai 27B is
+an optional explicitly selected model. Live Qwen proposal acceptance passed
+against a synthetic fixture, but generated code and tests were not executed.
+
+The target Windows 11 Home host does not support Windows Sandbox. Sandbox
+feature state could not be inspected without elevation, and no isolation
+controls were demonstrated. Therefore no coding execution, test runner,
+automatic repair loop, or M09 authenticated execution UI is implemented or
+enabled. M06-B assessments remain non-executing, and the M08 mission simulator
+remains simulation-only. See [M09 implementation status](M09_IMPLEMENTATION.md)
+and [M06-B Windows execution isolation](M06B_WINDOWS_EXECUTION_ISOLATION.md).

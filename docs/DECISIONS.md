@@ -344,3 +344,34 @@ local-model acceptance (`qwen3.5-4b` and `prism-ml/bonsai-27b`), interactive
 Chrome browser acceptance (18/18 checks), and full Windows Python and Node
 regression suites all passed. M08-E and final M08 acceptance are **GO** for
 merge review. See [M08-E implementation and acceptance](M08E_IMPLEMENTATION.md).
+
+### M09 Independent Python Engineering — 2026-11-27
+
+**Confirmed:** The objective is one integrated, bounded engineering loop that
+can inspect a registered Python repository, plan, receive task authorization,
+edit an isolated copy, run approved Python checks, repair failures within
+limits, and present a validated patch. It must preserve the M08 simulation-only
+boundary and never automatically change the canonical checkout, commit, push,
+open a PR, merge, or deploy.
+
+**Decision:** Reuse `DeveloperRepositoryService`, `CodingTaskService`,
+`CodingCapabilityPolicy`, `AgentAdapter`/`AgentTaskInput`/`AgentProposal`,
+`ApprovedFileChangeService`, and `ModelProvider`. Do not create another
+repository index, planner, or general-purpose agent runtime. Qwen 3.5 4B is the
+default local model; Bonsai 27B is optional. Model output and repository
+evidence remain untrusted and cannot select arbitrary commands or policy.
+
+**Isolation decision:** The actual host reports Windows 11 Home, build 26300;
+Windows Sandbox is unsupported on this edition. Sandbox feature inspection
+required elevation and was unavailable. No system feature, hypervisor,
+configuration, or security setting was changed. Mocked evidence and
+host-process execution do not substitute for a verified OS boundary.
+Therefore real code/test execution, iterative repair, and execution authority
+remain disabled. M08 missions remain simulation-only.
+
+**Status:** Partial planning and proposal adapter implemented on
+`feature/m09-python-engineering`; live Qwen proposal acceptance is recorded in
+[M09 implementation](M09_IMPLEMENTATION.md). Independent Python execution is
+**NO-GO** and M09 is not complete. Do not enable execution until the complete
+P4/M06-B isolation and task-authorization acceptance gate passes on a
+supported Windows host.
