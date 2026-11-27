@@ -150,6 +150,20 @@ review its runtime and image, and independently test every P4 invariant.
 Installation, feature enablement, service startup, image download, reboot, and
 security-setting changes were not performed.
 
+### Authorized Docker acceptance setup (2026-11-27)
+
+Per the user's explicit approval, the existing Docker Desktop 4.99.0 Linux
+engine 29.9.3 was started using its WSL2 backend. Docker reports 16 host CPUs
+and an 8 GiB Linux VM; an in-VM `free` probe showed 6.5 GiB free / 6.6 GiB
+available. Windows reported only 0.13 GiB free after startup. `docker ps`
+showed no running containers, and no unrelated containers were stopped. The
+existing WSL `docker-desktop` distribution is now running; Ubuntu distributions
+remain stopped. The official `python:3.12-slim` image was pulled and resolved
+to `python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b`.
+It must be referenced by that digest for acceptance. See
+[OPEN_SOURCE_STACK](OPEN_SOURCE_STACK.md) for source, licensing caveat, and
+adoption status. No global Docker or WSL resource settings changed.
+
 - Focused deterministic adapter suite: **8/8 passed**, included in the
   recovery full-suite run (local synthetic inputs; no repository execution).
 - Qwen 3.5 4B live synthetic plan and code proposal: **PASSED** per the
