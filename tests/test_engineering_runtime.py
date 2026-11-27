@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+from threading import Event
+import hashlib
+import json
+import time
+import unittest
+
+from jarvis_core.coding_agents import AgentTaskInput, IndexedSourceInput
+from jarvis_core.engineering_runtime import (
+    ArtifactEntry, EngineeringRuntimeError, EngineeringSupervisor,
+    ExecutionResult, FakeExecutionBackend, PythonCommand,
+    PythonCommandRequest, RestrictedDockerBackend, ResourceLimits,
+    authorize_execution, validate_artifacts, validate_command,
+)
+from jarvis_core.model_provider import GenerationResult
+from jarvis_core.python_engineering import LocalPythonEngineeringAdapter
+
+
+def make_task(manifest=None):
+    source = "def f():\n    return 1\n"
+    return AgentTaskInput("task", "workspace", "repo", "a" * 40, "fix bug",
+                          manifest or {"execution_enabled": True,
+                                      "process_execution_enabled": True},
+                          (IndexedSourceInput("src/a.py", hashlib.sha256(source.encode()).hexdigest(), source),),
+                          120, 4, 10000, 20000)
+
+
+class FakeProvider:
+    def generate(self, prompt, model, **kwargs):
+        return GenerationResult(model, json.dumps({"analysis": "failure details", "repair_objective": "fix"}), True)
+
+
+class EngineeringRuntimeTests(unittest.TestCase):
+    def test_fixed_command_ids_and_arguments(self):
+        self.assertEqual(validate_command(PythonCommandRequest(PythonCommand.COMPILE, ("src/a.py",))).command,
+                         PythonCommand.COMPILE)
+        for request in (PythonCommandRequest("shell", ("whoami",)),
+                        PythonCommandRequest(PythonCommand.COMPILE, ("../secret.py",)),
+                        PythonCommandRequest(PythonCommand.UNITTEST, ("tests.test_x", "--locals"))):
+            with self.subTest(request=request), self.assertRaises(EngineeringRuntimeError):
+                validate_command(request)
+
+    def test_task_bound_authorization_requires_granted_execution(self):
+        task = make_task({"execution_enabled": False, "process_execution_enabled": False})
+        digest = hashlib.sha256(json.dumps(task.capability_manifest, sort_keys=True,
+                                           separators=(",", ":")).encode()).hexdigest()
+        with self.assertRaises(EngineeringRuntimeError):
+            authorize_execution(confirmed=True, task_id="task", principal_id="user", task=task,
+                                manifest_sha256=digest,
+                                commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
+                                expires_monotonic=time.monotonic() + 30)
+
+    def test_fake_supervisor_and_permission_revocation(self):
+        task = make_task()
+        digest = hashlib.sha256(json.dumps(task.capability_manifest, sort_keys=True,
+                                           separators=(",", ":")).encode()).hexdigest()
+        auth = authorize_execution(confirmed=True, task_id="task", principal_id="user", task=task,
+                                   manifest_sha256=digest,
+                                   commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
+                                   expires_monotonic=time.monotonic() + 30)
+        backend = FakeExecutionBackend(ExecutionResult(0, simulated=True))
+        supervisor = EngineeringSupervisor(LocalPythonEngineeringAdapter(FakeProvider()), backend)
+        result = supervisor.run(task, auth, Event(), lambda _auth: True)
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0].simulated)
+        with self.assertRaises(EngineeringRuntimeError):
+            supervisor.run(task, auth, Event(), lambda _auth: False)
+
+    def test_docker_backend_is_fail_closed(self):
+        backend = RestrictedDockerBackend("python@sha256:" + "0" * 64)
+        with self.assertRaisesRegex(EngineeringRuntimeError, "real_execution_disabled"):
+            backend.execute(make_task(), PythonCommandRequest(PythonCommand.UNITTEST),
+                            ResourceLimits(), Event())
+
+    def test_hostile_artifact_paths_and_types_rejected(self):
+        good = (ArtifactEntry("src/a.py", b"print('ok')\n"),)
+        self.assertEqual(validate_artifacts(good, allowed_paths={"src/a.py"}, max_files=3,
+                                            max_file_bytes=100, max_total_bytes=100), good)
+        for bad in ((ArtifactEntry("../escape.py", b"pass\n"),),
+                    (ArtifactEntry("src/a.py", b"pass\n", "symlink"),),
+                    (ArtifactEntry("src/A.py", b"pass\n"), ArtifactEntry("src/a.py", b"pass\n"))):
+            with self.subTest(bad=bad), self.assertRaises(EngineeringRuntimeError):
+                validate_artifacts(bad, allowed_paths={"src/a.py", "src/A.py"}, max_files=3,
+                                   max_file_bytes=100, max_total_bytes=100)
+
+
+if __name__ == "__main__":
+    unittest.main()

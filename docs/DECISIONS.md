@@ -375,3 +375,19 @@ remain disabled. M08 missions remain simulation-only.
 **NO-GO** and M09 is not complete. Do not enable execution until the complete
 P4/M06-B isolation and task-authorization acceptance gate passes on a
 supported Windows host.
+
+### M09 follow-up — Docker and WSL2 remain proposed, not adopted
+
+**Proposed:** evaluate Docker Desktop's WSL2 backend as a container manager
+inside a separately validated disposable Linux execution environment. Keep
+the daemon and supervisor outside model control; use a pinned image, no host
+mounts or socket, network disabled, non-root, dropped capabilities,
+no-new-privileges, read-only root, bounded writable storage and measured
+resource limits.
+
+**Rejected as sufficient isolation:** WSL2 alone and default Docker behavior.
+They do not prove host profile/credential exclusion, loopback/network denial,
+resource enforcement, process-tree termination, or safe artifact handling.
+Current diagnostics show a stopped engine, no images, stopped distributions,
+and conflicting virtualization signals. No runtime or image was installed or
+started. The Docker backend remains fail-closed and is not an adopted runtime.
