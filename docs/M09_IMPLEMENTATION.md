@@ -1,12 +1,12 @@
 # M09 — Independent Python Software Engineering
 
-**Status: NO-GO for merge and product execution enablement.** The branch now
-has a restricted Docker backend and actual synthetic Qwen failure, repair,
-test, and patch-export acceptance in the digest-pinned image. Execution remains
-opt-in at the backend and is not wired into an authenticated Jarvis engineering
-interface. Durable replay receipts and bounded repair are implemented, but
-authenticated approval, independent platform review, and quarantine/promotion
-integration remain incomplete.
+**Status: NO-GO for merge and product execution enablement.** M09 now has
+durable engineering job and approval records, authenticated plan review and
+cancellation routes, a bilingual dashboard workflow, a bounded supervisor
+entry point, and isolated synthetic Qwen repair acceptance. The production
+service keeps execution disabled by default; its dashboard execute action
+reports the host security review gate. Independent Docker Desktop/WSL2 review
+and full authenticated execution wiring remain incomplete.
 
 ## Baseline and environment
 
@@ -276,3 +276,24 @@ revocation-to-container termination, quarantine/rollback, approved patch
 promotion, and independent Docker Desktop/WSL2 host review are not integrated
 or accepted. The backend remains opt-in for synthetic acceptance; production
 execution stays disabled. Do not merge M09 or enable product execution yet.
+
+## Integrated engineering jobs and cancellation repair (2026-11-28)
+
+The prior cancellation test mixed Linux PIDs returned by docker top with /proc observations from a separate wsl -d docker-desktop process view. During targeted reproduction, one PID from docker top was already absent from that /proc view before cancellation. Therefore the recorded “process 468 survived” assertion did not establish survival of the container process; it could observe a different PID namespace or a reused numeric PID. The test also accepted creation of child.pid before its contents were complete. Acceptance now waits until the synthetic child PID is parseable and proves that exact child is alive with docker exec before cancellation. It then requires the owned container to be absent from the Docker engine and its task label to match no remaining container. The backend force-removes the task-owned container on cancellation, verifies absence within a ten-second cleanup deadline, and retains/quarantines ownership if termination cannot be confirmed. Repeated Docker acceptance passed three consecutive runs (two cancellation cases per run); see C:\Temp\jarvis-m09-cancellation-repeat.log and its .exit.json record.
+
+Schema v19 adds scoped engineering_jobs, append-only job events, and validated artifact rows to the existing Jarvis SQLite database. The service persists owner, workspace, registered repository and base commit, objective, plan digest, fixed commands, resource limits, authorization digest and expiration, one-use consumption, progress/results, cancellation/revocation, cleanup/quarantine, worker generation, and validated patch content. State changes use SQLite immediate transactions and worker-generation fencing. Startup recovery marks planning/authorized jobs interrupted and running jobs quarantined; it never resumes execution. A permission watcher cancels active workers when workspace/repository read permission is revoked or approval expires. Cancelled or unclean workers cannot publish successful results.
+
+The authenticated /api/v1/engineering/jobs routes use existing session, active-workspace authorization, origin, CSRF, and workspace write checks. The human approval endpoint binds the authenticated principal, exact plan digest, workspace, registered repository/base commit, fixed command list, bounded resource policy, task identity, and short expiration. It consumes no general repository execution grant. Approval is one-use and replay-checked in the job transaction. The dashboard adds repository-bound planning, plan/digest review, explicit approval, progress/result/repair history, cancellation, and validated patch review/export controls. It does not expose shell commands.
+
+EngineeringJobService.execute_authorized connects the durable claim and revocation checks to the fixed EngineeringSupervisor and injected execution backend, but it is gated by execution_enabled=False. The HTTP execute route therefore returns real_execution_disabled; no task from the product dashboard can start a container until independent host security review is accepted and the service is deliberately configured.
+
+### Browser acceptance and live Qwen authenticated workflow (2026-11-28)
+
+- **Dashboard UI fixes:** Fixed `prototypes/m03_b1/app.js` so `renderProactivity()` no longer wipes the engineering job panel on language switch or proactivity refresh (moved cleanup to `resetEngineeringPanel()` on workspace/session reset), and preserved loaded job events across re-renders after `engineeringBusy` clears. Scoped `EngineeringJobService.artifacts()` to return 404 for jobs outside the active workspace.
+- **Integrated browser acceptance (English + Arabic):** Verified against a local `make_server` instance on `127.0.0.1:62505` (confirmed `localhost:62505` is rejected with HTTP 421 `host_not_allowed`). Exercised pairing, workspace selection, repository selection, seeded completed job validated patch artifact review (`math.py` + SHA-256) and visible export control, commit-pinned planning (`plan_ready` with events and enabled approval button), switching to Arabic RTL (`dir="rtl"`, `lang="ar"`) without losing job state, explicit Arabic `window.confirm` approval (`authorized` with `Execution disabled` still disabled), and explicit cancellation (`cancelled`).
+- **Live Qwen 3.5 4B authenticated workflow acceptance (`eval/run_m09_live_authenticated_workflow_acceptance.py`):** **PASSED** (exit code 0; log `C:\Temp\jarvis-m09-live-auth-workflow-20261128.log`, exit record `C:\Temp\jarvis-m09-live-auth-workflow-20261128.exit.json`). Paired and selected workspace over authenticated HTTP, generated a 3-step commit-pinned plan via live `qwen3.5-4b` on `http://127.0.0.1:1235`, recorded explicit human approval (`production_execution_enabled: false`), confirmed product `POST /execute` returned 423 `real_execution_disabled`, ran the approved job through opt-in `EngineeringJobService(..., execution_enabled=True)` + `RestrictedDockerBackend(PINNED_PYTHON_IMAGE, enabled=True)`, observed command exit codes `[1, 0]` (initial unittest failure, live Qwen analysis and repair, passing rerun), confirmed `cleanup_state: "clean"` and zero remaining `jarvis-m09-*` containers, retrieved the validated patch (`src/summary.py` containing `sum(values)`) via authenticated `GET /api/v1/engineering/jobs/<id>/artifacts`, confirmed the canonical synthetic repository on disk stayed unchanged, and confirmed no broad `EXECUTE_VERIFICATION` grant was created.
+- **Targeted Python verification:** `tests.test_engineering_jobs` + `tests.test_engineering_jobs_http` — **8/8 passed** (including authenticated artifact review/export and cross-workspace 404 rejection). Prior recovered targeted suite (`tests.test_developer_intelligence`, `tests.test_engineering_jobs`, `tests.test_engineering_jobs_http`, `tests.test_engineering_runtime`, `tests.test_python_engineering`, `tests.test_docker_execution`) — **64 run, 62 passed, 2 skipped, 0 failures** (`C:\Temp\jarvis-m09-targeted-suite.log`).
+- **Node regression:** `node --test tests/*.test.mjs` — **28/28 passed** (139.5ms).
+- **Full Python regression:** Launched independently after commit; see persistent log `C:\Temp\jarvis-m09-python-regression-final-20261128.log` and exit record `C:\Temp\jarvis-m09-python-regression-final-20261128.exit.json`.
+
+Remaining requirements for merge and production execution: independent Docker Desktop/WSL2 host security review, wiring a production-configured worker manager behind the default-off execution gate, and confirming the final full Python regression log completes with 0 failures. M09 remains NO-GO for production execution and NO-GO for merge until independent host security review and final regression confirmation are complete.

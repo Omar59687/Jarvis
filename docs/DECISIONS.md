@@ -413,3 +413,11 @@ permission grant, revocation-driven termination, quarantine/rollback, or local
 patch-promotion workflow is wired. Keep product execution disabled; M09 remains
 **NO-GO** for merge and real execution enablement until those gates are
 completed and reviewed. M08 mission execution remains simulation-only.
+
+### M09 durable engineering job control — 2026-11-28
+
+**Implemented:** M09 stores authenticated engineering jobs, plan snapshots, one-use approvals, fixed commands and resource policy, progress/results, cancellation, worker generations, cleanup/quarantine, and validated patch artifacts in Jarvis SQLite. Startup marks work interrupted or quarantined and never resumes execution. Approval is tied to the current principal, workspace, registered repository/base commit, exact plan digest, commands, resource limits, task and expiration; it does not grant the general repository execution capability. Cancellation and permission revocation signal the task worker and stale generations cannot publish results.
+
+**Implemented with a hard gate:** The authenticated dashboard/API can create a commit-bound local model plan, display and authorize its digest, list/cancel jobs, and review/export validated artifacts when present. A fixed supervisor runner accepts an injected backend, while production service instances and the authenticated execute route keep execution disabled pending independent host security review. No arbitrary command interface or canonical checkout writes are added.
+
+**Open:** Independent review of Docker Desktop/WSL2 as a host boundary and production worker-manager wiring behind the default-off gate remain required before enabling real execution. Integrated English/Arabic browser acceptance, authenticated patch review/export, and live Qwen 3.5 4B authenticated workflow acceptance passed on 2026-11-28. M09 remains NO-GO for production execution and NO-GO for merge until independent host security review and final full Python regression confirmation complete.
