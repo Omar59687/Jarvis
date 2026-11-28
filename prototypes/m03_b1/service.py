@@ -26,7 +26,11 @@ from jarvis_core.lmstudio import LMStudioBionicClient
 from jarvis_core.developer import DeveloperRepositoryService, RepositoryError, StaleRepository
 from jarvis_core.approved_changes import ApprovedFileChangeService
 from jarvis_core.coding_agents import CodingAuthorizationDenied
-from jarvis_core.engineering_jobs import EngineeringJobError, EngineeringJobService
+from jarvis_core.engineering_jobs import (
+    EngineeringJobError,
+    EngineeringJobService,
+    EngineeringJobWorkerManager,
+)
 from jarvis_core.python_engineering import EngineeringModelError, LocalPythonEngineeringAdapter
 from jarvis_core.coding_agents import AgentTaskInput
 from jarvis_core.orchestration import (
@@ -584,7 +588,10 @@ class LocalChatServer(ThreadingHTTPServer):
                  database_path: str | Path | None = None,
                  pairing_code: str | None = None,
                  voice_service: VoiceService | None = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 engineering_execution_enabled: bool = False,
+                 engineering_backend_factory: Callable[[], object] | None = None,
+                 engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None):
         if actor_id is None:
             if database is not None or database_path is not None:
                 raise ValueError("database configuration requires an explicit actor ID")
@@ -618,7 +625,21 @@ class LocalChatServer(ThreadingHTTPServer):
         self.memory_service = MemoryService(configured_database, self.decision_key) if configured_database else None
         self.rag = DocumentRAG(self.search_index, generator) if configured_database else None
         self.developer = DeveloperRepositoryService(configured_database) if configured_database else None
-        self.engineering_jobs = EngineeringJobService(configured_database) if configured_database else None
+        self.engineering_jobs = (
+            EngineeringJobService(
+                configured_database,
+                execution_enabled=engineering_execution_enabled,
+            )
+            if configured_database else None
+        )
+        self.engineering_workers = (
+            EngineeringJobWorkerManager(
+                self.engineering_jobs,
+                backend_factory=engineering_backend_factory,
+                model_factory=engineering_model_factory,
+            )
+            if self.engineering_jobs is not None else None
+        )
         if self.engineering_jobs is not None:
             recovered_jobs = self.engineering_jobs.recover_after_restart()
             if recovered_jobs:
@@ -718,6 +739,8 @@ class LocalChatServer(ThreadingHTTPServer):
         self._conversation_memory_stop.set()
         if self._conversation_memory_thread is not None:
             self._conversation_memory_thread.join(timeout=2)
+        if self.engineering_workers is not None:
+            self.engineering_workers.shutdown(timeout=5.0)
         super().server_close()
 
 
@@ -1486,7 +1509,11 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 if set(value) != {"confirmed", "plan_sha256"} or value.get("confirmed") is not True:
                     raise ValueError("explicit human confirmation required")
                 result = service.approve(actor, workspace, pieces[0], value.get("plan_sha256", ""))
-                self._json(200, {"job": result, "production_execution_enabled": False})
+                workers = self.server.engineering_workers
+                self._json(200, {
+                    "job": result,
+                    "production_execution_enabled": bool(workers and workers.can_execute),
+                })
                 return
             if pieces[1] == "cancel":
                 if set(value) != {"confirmed"} or value.get("confirmed") is not True:
@@ -1494,10 +1521,22 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 self._json(200, {"job": service.cancel(actor, workspace, pieces[0])})
                 return
             if pieces[1] == "execute":
-                # Product execution is deliberately disabled until independent
-                # review accepts the Windows/WSL2 host boundary.
-                self._json(423, {"error": "real_execution_disabled",
-                                 "reason": "independent_host_security_review_required"})
+                # Product execution is deliberately disabled by default until
+                # independent review accepts the Windows/WSL2 host boundary.
+                workers = self.server.engineering_workers
+                if workers is None or not workers.can_execute:
+                    self._json(423, {"error": "real_execution_disabled",
+                                     "reason": "independent_host_security_review_required"})
+                    return
+                if (len(value) != 1 or not set(value).issubset({"confirmed", "confirm"})
+                        or next(iter(value.values())) is not True):
+                    raise ValueError("explicit execution confirmation required")
+                dispatch = workers.submit(actor, workspace, pieces[0])
+                self._json(202, {
+                    "job": service.get(actor, workspace, pieces[0]),
+                    "dispatched": dispatch["dispatched"],
+                    "production_execution_enabled": True,
+                })
                 return
         except EngineeringModelError as exc:
             if "job" in locals():
@@ -3246,7 +3285,10 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
                 database_path: str | Path | None = None,
                 voice_service: VoiceService | None = None,
                 persona: str = "default",
-                clock: Callable[[], float] = time.monotonic) -> LocalChatServer:
+                clock: Callable[[], float] = time.monotonic,
+                engineering_execution_enabled: bool = False,
+                engineering_backend_factory: Callable[[], object] | None = None,
+                engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None) -> LocalChatServer:
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("port must be an integer between 0 and 65535")
     if not isinstance(model, str) or not model.strip():
@@ -3270,9 +3312,14 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
             raise ValueError("provider must be explicitly set to 'ollama' or 'lmstudio'")
     elif provider not in {"test", "ollama", "lmstudio"}:
         provider = "test"
-    return LocalChatServer(port, generator=generator, model=model, provider_name=provider,
-                           actor_id=actor_id, database=database, database_path=database_path,
-                           pairing_code=pairing_code, voice_service=voice_service, clock=clock)
+    return LocalChatServer(
+        port, generator=generator, model=model, provider_name=provider,
+        actor_id=actor_id, database=database, database_path=database_path,
+        pairing_code=pairing_code, voice_service=voice_service, clock=clock,
+        engineering_execution_enabled=engineering_execution_enabled,
+        engineering_backend_factory=engineering_backend_factory,
+        engineering_model_factory=engineering_model_factory,
+    )
 
 
 def main() -> None:

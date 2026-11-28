@@ -201,6 +201,101 @@ class EngineeringJobsHTTPTests(unittest.TestCase):
         status, _, _ = self.request(base + "/" + job["id"], cookie=self.cookie)
         self.assertEqual(status, 404)
 
+    def test_opt_in_worker_manager_route_preserves_approval_and_patch_only_delivery(self):
+        import base64
+
+        class Backend:
+            _container_id = None
+            def start(self, task, limits):
+                self._container_id = "synthetic"
+            def execute(self, task, request, limits, cancelled):
+                return ExecutionResult(0, stdout="OK\n", simulated=True)
+            def close(self, task_id, *, quarantine=False):
+                self._container_id = None
+            def export_artifacts(self, task_id):
+                return (ArtifactEntry("math.py", b"def total(xs):\n    return sum(xs)\n"),)
+
+        opt_in_server = make_server(
+            0, generator=PlanProvider(), model="qwen3.5-4b",
+            actor_id="alice", database=self.db, pairing_code="opt-in-pair",
+            engineering_execution_enabled=True,
+            engineering_backend_factory=Backend,
+            engineering_model_factory=lambda: LocalPythonEngineeringAdapter(PlanProvider()),
+        )
+        opt_in_thread = threading.Thread(target=opt_in_server.serve_forever, daemon=True)
+        opt_in_thread.start()
+        try:
+            def req(path, *, method="GET", payload=None, cookie=None, csrf=None):
+                headers = {"Host": opt_in_server.expected_host, "Origin": opt_in_server.expected_origin}
+                if cookie:
+                    headers["Cookie"] = cookie
+                if csrf:
+                    headers["X-Jarvis-CSRF"] = csrf
+                data = json.dumps(payload).encode() if payload is not None else None
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = Request("http://" + opt_in_server.expected_host + path, data=data, headers=headers, method=method)
+                try:
+                    with urlopen(r, timeout=15) as resp:
+                        return resp.status, resp.headers, resp.read()
+                except HTTPError as resp:
+                    with resp:
+                        return resp.code, resp.headers, resp.read()
+
+            status, headers, body = req(f"{API_PREFIX}/session/pair", method="POST",
+                                        payload={"pairing_code": "opt-in-pair"})
+            self.assertEqual(status, 200)
+            cookie = headers["Set-Cookie"].split(";", 1)[0]
+            csrf = json.loads(body)["csrf_token"]
+            status, _, _ = req(f"{API_PREFIX}/session/workspace", method="PUT",
+                               payload={"workspace_id": "workspace"}, cookie=cookie, csrf=csrf)
+            self.assertEqual(status, 200)
+
+            base = f"{API_PREFIX}/engineering/jobs"
+            status, _, body = req(base, method="POST",
+                                  payload={"repository_id": self.repository.id,
+                                           "objective": "Check total calculation"},
+                                  cookie=cookie, csrf=csrf)
+            self.assertEqual(status, 201)
+            job = json.loads(body)["job"]
+
+            # Unapproved job cannot execute even when opt-in worker manager is configured.
+            status, _, body = req(base + "/" + job["id"] + "/execute", method="POST",
+                                  payload={"confirmed": True}, cookie=cookie, csrf=csrf)
+            self.assertEqual(status, 409)
+            self.assertEqual(json.loads(body)["error"], "engineering_authorization_required")
+
+            status, _, body = req(base + "/" + job["id"] + "/authorize", method="POST",
+                                  payload={"confirmed": True, "plan_sha256": job["plan_sha256"]},
+                                  cookie=cookie, csrf=csrf)
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["production_execution_enabled"])
+
+            status, _, body = req(base + "/" + job["id"] + "/execute", method="POST",
+                                  payload={"confirmed": True}, cookie=cookie, csrf=csrf)
+            self.assertEqual(status, 202, body.decode())
+            self.assertTrue(opt_in_server.engineering_workers.wait_for(job["id"], timeout=10))
+
+            status, _, body = req(base + "/" + job["id"], cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["job"]["state"], "completed")
+
+            status, _, body = req(base + "/" + job["id"] + "/artifacts", cookie=cookie)
+            self.assertEqual(status, 200)
+            artifacts = json.loads(body)["artifacts"]
+            self.assertEqual(len(artifacts), 1)
+            self.assertEqual(base64.b64decode(artifacts[0]["content_base64"]),
+                             b"def total(xs):\n    return sum(xs)\n")
+
+            # Replaying /execute on the consumed approval is rejected.
+            status, _, _ = req(base + "/" + job["id"] + "/execute", method="POST",
+                               payload={"confirmed": True}, cookie=cookie, csrf=csrf)
+            self.assertEqual(status, 409)
+        finally:
+            opt_in_server.shutdown()
+            opt_in_server.server_close()
+            opt_in_thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

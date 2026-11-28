@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import threading
+from typing import Callable
 from uuid import uuid4
 
 from .coding_agents import (
@@ -765,4 +766,93 @@ class EngineeringJobService:
                      "created_at": row["created_at"]} for row in rows]
 
 
-__all__ = ["EngineeringJobError", "EngineeringJobService"]
+class EngineeringJobWorkerManager:
+    """Bounded async worker manager wired behind the default-off execution gate."""
+
+    def __init__(self, service: EngineeringJobService, *,
+                 backend_factory: Callable[[], object] | None = None,
+                 model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None,
+                 max_concurrent_jobs: int = 1) -> None:
+        if type(max_concurrent_jobs) is not int or not 1 <= max_concurrent_jobs <= 4:
+            raise ValueError("engineering_worker_concurrency_invalid")
+        self.service = service
+        self._backend_factory = backend_factory
+        self._model_factory = model_factory
+        self._max_concurrent_jobs = max_concurrent_jobs
+        self._lock = threading.RLock()
+        self._workers: dict[str, tuple[threading.Thread, str, str]] = {}
+        self._closing = False
+
+    @property
+    def can_execute(self) -> bool:
+        return (
+            self.service.execution_enabled is True
+            and callable(self._backend_factory)
+            and callable(self._model_factory)
+            and not self._closing
+        )
+
+    def active_job_ids(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._workers))
+
+    def submit(self, principal_id: str, workspace_id: str, job_id: str) -> dict[str, object]:
+        if not self.can_execute:
+            raise EngineeringJobError("real_execution_disabled")
+        job = self.service.get(principal_id, workspace_id, job_id)
+        if job["state"] != "authorized":
+            raise EngineeringJobError("engineering_authorization_required")
+        with self._lock:
+            if self._closing:
+                raise EngineeringJobError("real_execution_disabled")
+            if job_id in self._workers:
+                raise EngineeringJobError("engineering_job_already_running")
+            if len(self._workers) >= self._max_concurrent_jobs:
+                raise EngineeringJobError("engineering_worker_busy")
+            thread = threading.Thread(
+                target=self._run_worker,
+                args=(principal_id, workspace_id, job_id),
+                name=f"jarvis-engineering-worker-{job_id[:8]}",
+                daemon=True,
+            )
+            self._workers[job_id] = (thread, principal_id, workspace_id)
+            active_count = len(self._workers)
+        thread.start()
+        return {"job_id": job_id, "dispatched": True, "active_workers": active_count}
+
+    def _run_worker(self, principal_id: str, workspace_id: str, job_id: str) -> None:
+        try:
+            assert self._backend_factory is not None and self._model_factory is not None
+            backend = self._backend_factory()
+            model = self._model_factory()
+            self.service.execute_authorized(principal_id, workspace_id, job_id, backend, model)
+        except Exception:
+            # Failure/quarantine/cancellation state is persisted inside execute_authorized
+            # or remains fenced if claim failed before execution started.
+            pass
+        finally:
+            with self._lock:
+                self._workers.pop(job_id, None)
+
+    def wait_for(self, job_id: str, timeout: float = 10.0) -> bool:
+        with self._lock:
+            entry = self._workers.get(job_id)
+        if entry is None:
+            return True
+        entry[0].join(timeout=timeout)
+        return not entry[0].is_alive()
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            self._closing = True
+            active = list(self._workers.items())
+        for job_id, (_thread, principal_id, workspace_id) in active:
+            try:
+                self.service.cancel(principal_id, workspace_id, job_id, reason="user_cancelled")
+            except Exception:
+                pass
+        for _job_id, (thread, _principal_id, _workspace_id) in active:
+            thread.join(timeout=timeout)
+
+
+__all__ = ["EngineeringJobError", "EngineeringJobService", "EngineeringJobWorkerManager"]

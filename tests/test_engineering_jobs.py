@@ -8,7 +8,9 @@ from threading import Event
 
 from jarvis_core.coding_agents import CodingCapability, CodingCapabilityPolicy
 from jarvis_core.developer import DeveloperRepositoryService
-from jarvis_core.engineering_jobs import EngineeringJobError, EngineeringJobService
+from jarvis_core.engineering_jobs import (
+    EngineeringJobError, EngineeringJobService, EngineeringJobWorkerManager,
+)
 from jarvis_core.engineering_runtime import ExecutionResult
 from jarvis_core.python_engineering import LocalPythonEngineeringAdapter
 from jarvis_core.model_provider import GenerationResult
@@ -156,6 +158,59 @@ class EngineeringJobServiceTests(unittest.TestCase):
         self.jobs.approve("owner", "workspace", job["id"], job["plan_sha256"])
         with self.assertRaisesRegex(EngineeringJobError, "real_execution_disabled"):
             self.jobs.execute_authorized("owner", "workspace", job["id"], object(), object())
+        workers = EngineeringJobWorkerManager(self.jobs)
+        self.assertFalse(workers.can_execute)
+        with self.assertRaisesRegex(EngineeringJobError, "real_execution_disabled"):
+            workers.submit("owner", "workspace", job["id"])
+
+    def test_worker_manager_enforces_gate_concurrency_and_clean_completion(self):
+        job1 = self._planned()
+        self.jobs.approve("owner", "workspace", job1["id"], job1["plan_sha256"])
+        job2 = self._planned()
+        self.jobs.approve("owner", "workspace", job2["id"], job2["plan_sha256"])
+
+        started = Event()
+        release = Event()
+
+        class Provider:
+            timeout = 1
+            def generate(self, prompt, model, **kwargs):
+                return GenerationResult(model, "{}", True)
+
+        class BlockingBackend:
+            _container_id = None
+            def start(self, task, limits):
+                self._container_id = "synthetic"
+                started.set()
+            def execute(self, task, request, limits, cancelled):
+                release.wait(5)
+                return ExecutionResult(0, simulated=True, cancelled=cancelled.is_set())
+            def close(self, task_id, *, quarantine=False):
+                self._container_id = None
+            def export_artifacts(self, task_id):
+                return ()
+
+        runner = EngineeringJobService(self.db, policy=self.policy, execution_enabled=True)
+        # Missing factories must still keep execution disabled.
+        self.assertFalse(EngineeringJobWorkerManager(runner).can_execute)
+        workers = EngineeringJobWorkerManager(
+            runner,
+            backend_factory=BlockingBackend,
+            model_factory=lambda: LocalPythonEngineeringAdapter(Provider()),
+            max_concurrent_jobs=1,
+        )
+        self.assertTrue(workers.can_execute)
+        dispatch = workers.submit("owner", "workspace", job1["id"])
+        self.assertTrue(dispatch["dispatched"])
+        self.assertTrue(started.wait(5))
+        with self.assertRaisesRegex(EngineeringJobError, "engineering_worker_busy"):
+            workers.submit("owner", "workspace", job2["id"])
+        release.set()
+        self.assertTrue(workers.wait_for(job1["id"], timeout=5))
+        completed = runner.get("owner", "workspace", job1["id"])
+        self.assertEqual(completed["state"], "completed")
+        self.assertEqual(completed["cleanup_state"], "clean")
+        workers.shutdown()
 
 
 if __name__ == "__main__":
