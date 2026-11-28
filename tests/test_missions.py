@@ -343,13 +343,13 @@ class MissionTests(unittest.TestCase):
 
     def test_v15_database_upgrades_additively_to_v18(self):
         path = Path(self.tmp.name) / "legacy-v15.sqlite3"
-        legacy = Database(path, migrations=DEFAULT_MIGRATIONS[:-3])
+        legacy = Database(path, migrations=DEFAULT_MIGRATIONS[:15])
         legacy.initialize()
         self.assertEqual(legacy.current_version, 15)
         legacy.create_workspace("Legacy", WorkspaceKind.PROJECT, "owner", "legacy")
         upgraded = Database(path)
         upgraded.initialize()
-        self.assertEqual(upgraded.current_version, 18)
+        self.assertEqual(upgraded.current_version, SCHEMA_VERSION)
         with upgraded._connection() as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({"missions", "mission_authorizations", "mission_events",

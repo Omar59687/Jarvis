@@ -8,7 +8,9 @@ import unittest
 
 from jarvis_core.missions import MissionService
 from jarvis_core.orchestration import TaskOrchestrationService
-from jarvis_core.storage import DEFAULT_MIGRATIONS, Database, Migration, Permission, WorkspaceKind
+from jarvis_core.storage import (
+    DEFAULT_MIGRATIONS, Database, Migration, Permission, SCHEMA_VERSION, WorkspaceKind,
+)
 
 
 class ProactivityStorageTests(unittest.TestCase):
@@ -50,7 +52,7 @@ class ProactivityStorageTests(unittest.TestCase):
 
     def test_fresh_initialization_and_v16_upgrade_preserve_data(self):
         with self.db._connection() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             tables = {row[0] for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"proactivity_preferences", "proactive_suggestions",
@@ -73,22 +75,22 @@ class ProactivityStorageTests(unittest.TestCase):
         Database.restore_from_backup(backup, restored_path)
         restored = Database(restored_path)
         restored.initialize()
-        self.assertEqual(restored.current_version, 18)
+        self.assertEqual(restored.current_version, SCHEMA_VERSION)
         with restored._connection() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM audit_events WHERE workspace_id='prior-ws'").fetchone()[0], audit_count_before)
         Database(prior_path).initialize()
         with Database(prior_path)._connection() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(connection.execute("SELECT name FROM workspaces WHERE id='prior-ws'").fetchone()[0], "Preserved")
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM audit_events WHERE workspace_id='prior-ws'").fetchone()[0], audit_count_before)
 
     def test_v18_migration_failure_rolls_back_ddl_and_version(self):
         path = Path(self.temp.name) / "rollback.sqlite3"
-        v17 = Database(path, migrations=DEFAULT_MIGRATIONS[:-1])
+        v17 = Database(path, migrations=DEFAULT_MIGRATIONS[:17])
         v17.initialize()
         v17.create_workspace("Preserved", WorkspaceKind.PROJECT, "owner", "rollback-ws")
-        broken_migration = Migration(18, (*DEFAULT_MIGRATIONS[-1].statements[:1], "INVALID SQL"))
-        broken = Database(path, migrations=(*DEFAULT_MIGRATIONS[:-1], broken_migration))
+        broken_migration = Migration(18, (*DEFAULT_MIGRATIONS[17].statements[:1], "INVALID SQL"))
+        broken = Database(path, migrations=(*DEFAULT_MIGRATIONS[:17], broken_migration))
         with self.assertRaises(sqlite3.OperationalError):
             broken.initialize()
         with broken._connection() as connection:
@@ -99,7 +101,7 @@ class ProactivityStorageTests(unittest.TestCase):
 
     def test_v17_upgrade_preserves_existing_proactivity_rows(self):
         path = Path(self.temp.name) / "v17.sqlite3"
-        prior = Database(path, migrations=DEFAULT_MIGRATIONS[:-1])
+        prior = Database(path, migrations=DEFAULT_MIGRATIONS[:17])
         prior.initialize()
         prior.create_workspace("Preserved", WorkspaceKind.PROJECT, "owner", "v17-ws")
         prior_task = TaskOrchestrationService(prior).create_task(
@@ -125,7 +127,7 @@ class ProactivityStorageTests(unittest.TestCase):
         upgraded = Database(path)
         upgraded.initialize()
         with upgraded._connection() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 18)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             preference = connection.execute(
                 "SELECT enabled,generation,check_interval_seconds FROM proactivity_preferences "
                 "WHERE workspace_id='v17-ws' AND principal_id='owner'").fetchone()

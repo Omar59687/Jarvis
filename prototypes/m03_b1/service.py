@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -25,6 +26,13 @@ from jarvis_core.lmstudio import LMStudioBionicClient
 from jarvis_core.developer import DeveloperRepositoryService, RepositoryError, StaleRepository
 from jarvis_core.approved_changes import ApprovedFileChangeService
 from jarvis_core.coding_agents import CodingAuthorizationDenied
+from jarvis_core.engineering_jobs import (
+    EngineeringJobError,
+    EngineeringJobService,
+    EngineeringJobWorkerManager,
+)
+from jarvis_core.python_engineering import EngineeringModelError, LocalPythonEngineeringAdapter
+from jarvis_core.coding_agents import AgentTaskInput
 from jarvis_core.orchestration import (
     MAX_GOAL_CHARS,
     MAX_RESULT_SUMMARY_CHARS,
@@ -88,6 +96,7 @@ CHAT_MAX_REQUEST_BYTES = 4096
 PAIR_MAX_REQUEST_BYTES = 2048
 WORKSPACE_MAX_REQUEST_BYTES = 2048
 CODING_FILE_CHANGE_MAX_REQUEST_BYTES = 1200 * 1024
+ENGINEERING_REQUEST_MAX_BYTES = 16 * 1024
 VOICE_SYNTHESIZE_MAX_REQUEST_BYTES = 8192
 MAX_MESSAGE_CHARS = 1000
 MAX_REPLY_CHARS = 16000
@@ -349,6 +358,9 @@ class SessionRecord:
     persistent_conversation_id: str | None = None
     persistent_memory_revision: int | None = None
     history_generation: int = 0
+    chat_generation: int = 0
+    chat_owner: int | None = None
+    turn_revision: int = 0
 
 
 class SessionStore:
@@ -413,16 +425,21 @@ class SessionStore:
                 return "busy", record
             if len(record.chat_times) >= MAX_CHATS_PER_MINUTE:
                 return "rate_limited", record
+            record.chat_generation += 1
             record.in_flight = True
+            record.chat_owner = record.chat_generation
             record.chat_times.append(now)
             record.last_seen = now
             return "ok", record
 
-    def end_chat(self, session_id: str) -> None:
+    def end_chat(self, session_id: str, *, expected_owner: int | None = None) -> None:
         with self._lock:
             record = self._records.get(self._key(session_id))
             if record is not None:
+                if expected_owner is not None and record.chat_owner != expected_owner:
+                    return
                 record.in_flight = False
+                record.chat_owner = None
 
     def conversation_history(self, session_id: str, expected_workspace_id: str | None) -> list[tuple[str, str]] | None:
         now = self._clock()
@@ -453,6 +470,57 @@ class SessionStore:
                 [*record.conversation_turns, (user_text, assistant_text)],
                 CHAT_HISTORY_STORAGE_MAX_BYTES,
             )
+            record.turn_revision += 1
+            return True
+
+    def commit_conversation_turn(
+        self, session_id: str, expected_workspace_id: str | None,
+        expected_history_generation: int, user_text: str, assistant_text: str,
+        *, release_chat_owner: int | None = None,
+    ) -> tuple[list[tuple[str, str]], int] | None:
+        """Atomically record a turn and release chat ownership before HTTP flush."""
+        now = self._clock()
+        with self._lock:
+            key = self._key(session_id)
+            record = self._records.get(key)
+            if record is None or self._expired(record, now):
+                self._records.pop(key, None)
+                return None
+            if (record.active_workspace_id != expected_workspace_id
+                    or record.history_generation != expected_history_generation):
+                return None
+            previous_turns = list(record.conversation_turns)
+            record.conversation_turns = _bounded_conversation_turns(
+                [*record.conversation_turns, (user_text, assistant_text)],
+                CHAT_HISTORY_STORAGE_MAX_BYTES,
+            )
+            record.turn_revision += 1
+            committed_revision = record.turn_revision
+            if release_chat_owner is not None and record.chat_owner == release_chat_owner:
+                record.in_flight = False
+                record.chat_owner = None
+            return previous_turns, committed_revision
+
+    def rollback_conversation_turn(
+        self, session_id: str, expected_workspace_id: str | None,
+        expected_history_generation: int, expected_turn_revision: int,
+        previous_turns: list[tuple[str, str]],
+    ) -> bool:
+        """Undo an undelivered turn only when no newer mutation or chat occurred."""
+        now = self._clock()
+        with self._lock:
+            key = self._key(session_id)
+            record = self._records.get(key)
+            if record is None or self._expired(record, now):
+                self._records.pop(key, None)
+                return False
+            if (record.active_workspace_id != expected_workspace_id
+                    or record.history_generation != expected_history_generation
+                    or record.turn_revision != expected_turn_revision
+                    or record.in_flight):
+                return False
+            record.conversation_turns = list(previous_turns)
+            record.turn_revision += 1
             return True
 
     def bind_persistent_conversation(
@@ -483,6 +551,7 @@ class SessionStore:
                 record.conversation_turns.clear()
                 record.persistent_conversation_id = None
                 record.history_generation += 1
+                record.turn_revision += 1
             record.persistent_memory_revision = memory_revision if enabled else None
             if not enabled:
                 record.persistent_conversation_id = None
@@ -497,6 +566,7 @@ class SessionStore:
                     record.persistent_conversation_id = None
                     record.persistent_memory_revision = None
                     record.history_generation += 1
+                    record.turn_revision += 1
 
     def begin_voice(self, session_id: str) -> tuple[str, SessionRecord | None]:
         now = self._clock()
@@ -536,6 +606,7 @@ class SessionStore:
                 record.persistent_conversation_id = None
                 record.persistent_memory_revision = None
                 record.history_generation += 1
+                record.turn_revision += 1
             record.active_workspace_id = workspace_id
             record.evidence_requests.clear()
             record.last_seen = now
@@ -554,6 +625,7 @@ class SessionStore:
                 record.persistent_conversation_id = None
                 record.persistent_memory_revision = None
                 record.history_generation += 1
+                record.turn_revision += 1
             record.active_workspace_id = None
             record.evidence_requests.clear()
             if touch:
@@ -579,7 +651,10 @@ class LocalChatServer(ThreadingHTTPServer):
                  database_path: str | Path | None = None,
                  pairing_code: str | None = None,
                  voice_service: VoiceService | None = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 engineering_execution_enabled: bool = False,
+                 engineering_backend_factory: Callable[[], object] | None = None,
+                 engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None):
         if actor_id is None:
             if database is not None or database_path is not None:
                 raise ValueError("database configuration requires an explicit actor ID")
@@ -613,6 +688,26 @@ class LocalChatServer(ThreadingHTTPServer):
         self.memory_service = MemoryService(configured_database, self.decision_key) if configured_database else None
         self.rag = DocumentRAG(self.search_index, generator) if configured_database else None
         self.developer = DeveloperRepositoryService(configured_database) if configured_database else None
+        self.engineering_jobs = (
+            EngineeringJobService(
+                configured_database,
+                execution_enabled=engineering_execution_enabled,
+            )
+            if configured_database else None
+        )
+        self.engineering_workers = (
+            EngineeringJobWorkerManager(
+                self.engineering_jobs,
+                backend_factory=engineering_backend_factory,
+                model_factory=engineering_model_factory,
+            )
+            if self.engineering_jobs is not None else None
+        )
+        if self.engineering_jobs is not None:
+            recovered_jobs = self.engineering_jobs.recover_after_restart()
+            if recovered_jobs:
+                LOGGER.warning("Startup quarantined or interrupted %d engineering job(s); none resumed",
+                               len(recovered_jobs))
         self.approved_changes = (
             ApprovedFileChangeService(configured_database, repositories=self.developer)
             if configured_database else None
@@ -707,6 +802,8 @@ class LocalChatServer(ThreadingHTTPServer):
         self._conversation_memory_stop.set()
         if self._conversation_memory_thread is not None:
             self._conversation_memory_thread.join(timeout=2)
+        if self.engineering_workers is not None:
+            self.engineering_workers.shutdown(timeout=5.0)
         super().server_close()
 
 
@@ -1002,6 +1099,11 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         if path.startswith(f"{API_PREFIX}/developer/repositories"):
             self._developer_get(path, query)
             return
+        if path.startswith(f"{API_PREFIX}/engineering/jobs"):
+            if self._reject_foreign_origin_if_present():
+                return
+            self._engineering_get(path, query)
+            return
         if self._is_coding_change_route(path):
             if self._reject_foreign_origin_if_present():
                 return
@@ -1047,6 +1149,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "not_found"})
                 return
             self._coding_changes_post(path)
+            return
+        if path.startswith(f"{API_PREFIX}/engineering/jobs"):
+            if query:
+                self._discard_bounded_request_body(ENGINEERING_REQUEST_MAX_BYTES)
+                self._json(404, {"error": "not_found"})
+                return
+            self._engineering_post(path)
             return
         if query:
             self._discard_bounded_request_body(post_body_limit)
@@ -1337,6 +1446,202 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "invalid_request"})
         except Exception:
             self._json(503, {"error": "coding_service_unavailable"})
+
+    def _engineering_get(self, path: str, query: str) -> None:
+        context = self._authenticated_workspace()
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.engineering_jobs
+        if service is None:
+            self._json(503, {"error": "engineering_service_unavailable"})
+            return
+        base = f"{API_PREFIX}/engineering/jobs"
+        try:
+            if path == base and not query:
+                self._json(200, {"jobs": service.list(actor, workspace)})
+                return
+            pieces = path[len(base):].strip("/").split("/")
+            if not pieces or not re.fullmatch(r"[0-9a-f]{32}", pieces[0]):
+                self._json(404, {"error": "not_found"})
+                return
+            if len(pieces) == 1 and not query:
+                self._json(200, {"job": service.get(actor, workspace, pieces[0]),
+                                 "events": service.events(actor, workspace, pieces[0])})
+                return
+            if len(pieces) == 2 and not query and pieces[1] == "events":
+                self._json(200, {"events": service.events(actor, workspace, pieces[0])})
+                return
+            if len(pieces) == 2 and not query and pieces[1] == "artifacts":
+                artifacts = service.artifacts(actor, workspace, pieces[0])
+                self._json(200, {"artifacts": [
+                    {"id": item["id"], "path": item["path"], "sha256": item["sha256"],
+                     "content_base64": base64.b64encode(item["content"]).decode("ascii")}
+                    for item in artifacts
+                ]})
+                return
+        except AccessDenied:
+            self._json(404, {"error": "engineering_job_unavailable"})
+            return
+        except EngineeringJobError as exc:
+            self._json(404 if str(exc) == "engineering_job_unavailable" else 409,
+                       {"error": str(exc)})
+            return
+        except Exception:
+            self._json(503, {"error": "engineering_service_unavailable"})
+            return
+        self._json(404, {"error": "not_found"})
+
+    def _engineering_post(self, path: str) -> None:
+        context = self._authenticated_workspace(write=True)
+        if context is None:
+            return
+        session_id, _, actor, workspace = context
+        service = self.server.engineering_jobs
+        if service is None or self.server.developer is None:
+            self._discard_bounded_request_body(ENGINEERING_REQUEST_MAX_BYTES)
+            self._json(503, {"error": "engineering_service_unavailable"})
+            return
+        value = self._read_json(ENGINEERING_REQUEST_MAX_BYTES)
+        if value is None:
+            return
+        if _contains_client_identity(value):
+            self._json(400, {"error": "invalid_request"})
+            return
+        base = f"{API_PREFIX}/engineering/jobs"
+        try:
+            if path == base:
+                if set(value) != {"repository_id", "objective"}:
+                    raise ValueError("invalid fields")
+                repository_id, objective = value.get("repository_id"), value.get("objective")
+                if (not isinstance(repository_id, str) or not repository_id.isalnum()
+                        or len(repository_id) > 64 or not isinstance(objective, str)):
+                    raise ValueError("invalid job")
+                repository = next((item for item in self.server.developer.list_repositories(actor, workspace)
+                                   if item.id == repository_id), None)
+                if repository is None or repository.index_status != "ready" or not repository.head_commit:
+                    self._json(409, {"error": "repository_snapshot_stale"})
+                    return
+                job = service.create(actor, workspace, repository_id, repository.head_commit, objective)
+                # Planning uses only commit-pinned indexed text. It has no
+                # process, file-write, or permission-grant authority.
+                coding_task = service.tasks.get_task(actor, job["coding_task_id"])
+                hits = service.tasks.repositories.search(actor, workspace, repository_id,
+                                                        objective, limit=5)
+                sources = []
+                total_bytes = 0
+                for hit in hits:
+                    source = service.tasks._indexed_source(actor, coding_task,
+                                                           str(hit["relative_path"]))
+                    size = len(source.content.encode("utf-8"))
+                    if size <= 256 * 1024 and total_bytes + size <= 512 * 1024:
+                        sources.append(source)
+                        total_bytes += size
+                if not sources:
+                    service.fail_planning(actor, job["id"], "engineering_plan_invalid")
+                    self._json(409, {"error": "indexed_source_unavailable"})
+                    return
+                budgets = coding_task.manifest["budgets"]
+                envelope = AgentTaskInput(
+                    coding_task.id, workspace, repository_id, coding_task.base_commit,
+                    objective, coding_task.manifest, tuple(sources),
+                    int(budgets["wall_time_seconds"]), int(budgets["max_files"]),
+                    int(budgets["max_file_bytes"]), int(budgets["max_diff_bytes"]),
+                )
+                adapter = LocalPythonEngineeringAdapter(self.server.generator)
+                plan = adapter.plan(envelope)
+                current = self.server.sessions.resolve(session_id)
+                if (current is None or current.actor_id != actor
+                        or current.active_workspace_id != workspace):
+                    service.cancel(actor, workspace, job["id"])
+                    self._json(409, {"error": "workspace_selection_changed"})
+                    return
+                result = service.save_plan(actor, job["id"], {
+                    "summary": plan.summary, "steps": list(plan.steps),
+                    "risks": list(plan.risks), "test_targets": list(plan.test_targets),
+                })
+                self._json(201, {"job": result,
+                                 "production_execution_enabled": False,
+                                 "execution_gate": "independent_host_security_review_required"})
+                return
+            pieces = path[len(base) + 1:].split("/")
+            if len(pieces) != 2 or not re.fullmatch(r"[0-9a-f]{32}", pieces[0]):
+                self._json(404, {"error": "not_found"})
+                return
+            if pieces[1] == "authorize":
+                if set(value) != {"confirmed", "plan_sha256"} or value.get("confirmed") is not True:
+                    raise ValueError("explicit human confirmation required")
+                result = service.approve(actor, workspace, pieces[0], value.get("plan_sha256", ""))
+                workers = self.server.engineering_workers
+                self._json(200, {
+                    "job": result,
+                    "production_execution_enabled": bool(workers and workers.can_execute),
+                })
+                return
+            if pieces[1] == "cancel":
+                if set(value) != {"confirmed"} or value.get("confirmed") is not True:
+                    raise ValueError("explicit cancellation confirmation required")
+                self._json(200, {"job": service.cancel(actor, workspace, pieces[0])})
+                return
+            if pieces[1] == "execute":
+                # Product execution is deliberately disabled by default until
+                # independent review accepts the Windows/WSL2 host boundary.
+                workers = self.server.engineering_workers
+                if workers is None or not workers.can_execute:
+                    self._json(423, {"error": "real_execution_disabled",
+                                     "reason": "independent_host_security_review_required"})
+                    return
+                if (len(value) != 1 or not set(value).issubset({"confirmed", "confirm"})
+                        or next(iter(value.values())) is not True):
+                    raise ValueError("explicit execution confirmation required")
+                dispatch = workers.submit(actor, workspace, pieces[0])
+                self._json(202, {
+                    "job": service.get(actor, workspace, pieces[0]),
+                    "dispatched": dispatch["dispatched"],
+                    "production_execution_enabled": True,
+                })
+                return
+        except EngineeringModelError as exc:
+            if "job" in locals():
+                try:
+                    code = str(exc) if str(exc) in {
+                        "local_model_unavailable", "engineering_plan_invalid",
+                        "repository_snapshot_stale",
+                    } else "engineering_plan_failed"
+                    service.fail_planning(actor, job["id"], code)
+                except Exception:
+                    pass
+            self._json(503, {"error": "engineering_plan_failed"})
+            return
+        except ValueError:
+            self._json(400, {"error": "engineering_request_invalid"})
+            return
+        except EngineeringJobError as exc:
+            self._json(409, {"error": str(exc)})
+            return
+        except CodingAuthorizationDenied:
+            self._json(403, {"error": "repository_permission_denied"})
+            return
+        except StaleRepository:
+            self._json(409, {"error": "repository_snapshot_stale"})
+            return
+        except ProviderError:
+            if "job" in locals():
+                try:
+                    service.fail_planning(actor, job["id"], "local_model_unavailable")
+                except Exception:
+                    pass
+            self._json(503, {"error": "local_model_unavailable"})
+            return
+        except Exception:
+            if "job" in locals():
+                try:
+                    service.fail_planning(actor, job["id"], "engineering_plan_failed")
+                except Exception:
+                    pass
+            self._json(503, {"error": "engineering_service_unavailable"})
+            return
+        self._json(404, {"error": "not_found"})
 
     def _developer_get(self, path: str, query: str) -> None:
         context = self._authenticated_workspace()
@@ -1944,6 +2249,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         if state == "rate_limited":
             self._json(429, {"error": "rate_limited"})
             return
+        chat_owner = record.chat_owner if record is not None else None
         try:
             answer = self.server.developer.answer(record.actor_id, workspace_id, repository_id,
                                                   message.strip(), self.server.generator, self.server.model,
@@ -1957,6 +2263,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                       "relative_path": item.relative_path, "start_line": item.start_line,
                       "end_line": item.end_line, "symbol_name": item.symbol_name,
                       "excerpt": item.excerpt[:1400]} for item in answer.citations]
+            self.server.sessions.end_chat(session_id, expected_owner=chat_owner)
             self._json(200, {"workspace_id": workspace_id, "repository_id": repository_id,
                 "reply": answer.answer, "outcome": answer.outcome, "citations": cards,
                 "model": self.server.model, "provider": self.server.provider_name})
@@ -1977,7 +2284,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         except Exception:
             self._json(502, {"error": "generation_failed"})
         finally:
-            self.server.sessions.end_chat(session_id)
+            self.server.sessions.end_chat(session_id, expected_owner=chat_owner)
 
     def _pair(self) -> None:
         value = self._read_json(PAIR_MAX_REQUEST_BYTES)
@@ -2422,12 +2729,15 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         self, *, session_id: str, record: SessionRecord, workspace_id: str | None,
         expected_history_generation: int, user_text: str, assistant_text: str,
         payload: dict, persistent_state: dict[str, object] | None,
+        chat_owner: int | None = None,
     ) -> bool:
         """Serialize consent/deletion races with the final response and history update."""
         with self.server.conversation_memory_lock:
             if not self._chat_workspace_is_current(
                 session_id, workspace_id, expected_history_generation,
             ):
+                return False
+            if self._client_disconnected():
                 return False
             if persistent_state is not None:
                 if bool(persistent_state["can_write"]):
@@ -2471,10 +2781,20 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     ):
                         return False
                     payload["persistence_paused"] = True
+            committed = self.server.sessions.commit_conversation_turn(
+                session_id, workspace_id, expected_history_generation,
+                user_text, assistant_text,
+                release_chat_owner=chat_owner,
+            )
+            if committed is None:
+                self._json(409, {"error": "conversation_memory_changed"})
+                return False
+            previous_turns, committed_revision = committed
             delivered = self._json(200, payload)
-            if delivered:
-                self.server.sessions.append_conversation_turn(
-                    session_id, workspace_id, user_text, assistant_text,
+            if not delivered:
+                self.server.sessions.rollback_conversation_turn(
+                    session_id, workspace_id, expected_history_generation,
+                    committed_revision, previous_turns,
                 )
             return delivered
 
@@ -2749,7 +3069,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         except UnicodeEncodeError:
             self._json(400, {"error": "invalid_message"})
             return
-        state, _ = self.server.sessions.begin_chat(session_id)
+        state, chat_record = self.server.sessions.begin_chat(session_id)
         if state == "unauthorized":
             self._json(401, {"error": "authentication_required"})
             return
@@ -2759,12 +3079,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         if state == "rate_limited":
             self._json(429, {"error": "rate_limited"})
             return
+        chat_owner = chat_record.chat_owner if chat_record is not None else None
         workspace_id = record.active_workspace_id
         history_generation = record.history_generation
         history = self.server.sessions.conversation_history(session_id, workspace_id)
         if history is None:
             self._json(409, {"error": "workspace_selection_changed"})
-            self.server.sessions.end_chat(session_id)
+            self.server.sessions.end_chat(session_id, expected_owner=chat_owner)
             return
         persistent_state: dict[str, object] | None = None
         conversation_json = _serialize_conversation_turns(
@@ -2947,6 +3268,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     expected_history_generation=history_generation,
                     user_text=message.strip(), assistant_text=rag_result.answer,
                     persistent_state=persistent_state,
+                    chat_owner=chat_owner,
                     payload={
                     "reply": rag_result.answer, "model": self.server.model,
                     "provider": self.server.provider_name, "outcome": rag_result.outcome.value,
@@ -2974,12 +3296,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                         expected_history_generation=history_generation,
                         user_text=message.strip(), assistant_text=reply,
                         persistent_state=persistent_state,
+                        chat_owner=chat_owner,
                         payload={"reply": reply, "model": self.server.model,
                                  "provider": self.server.provider_name,
                                  **({"workspace_id": workspace_id} if workspace_id is not None else {})},
                     )
         finally:
-            self.server.sessions.end_chat(session_id)
+            self.server.sessions.end_chat(session_id, expected_owner=chat_owner)
 
     def _reject_method(self) -> None:
         if (self._reject_host(discard_body_limit=8192)
@@ -3043,7 +3366,10 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
                 database_path: str | Path | None = None,
                 voice_service: VoiceService | None = None,
                 persona: str = "default",
-                clock: Callable[[], float] = time.monotonic) -> LocalChatServer:
+                clock: Callable[[], float] = time.monotonic,
+                engineering_execution_enabled: bool = False,
+                engineering_backend_factory: Callable[[], object] | None = None,
+                engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None) -> LocalChatServer:
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("port must be an integer between 0 and 65535")
     if not isinstance(model, str) or not model.strip():
@@ -3067,9 +3393,14 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
             raise ValueError("provider must be explicitly set to 'ollama' or 'lmstudio'")
     elif provider not in {"test", "ollama", "lmstudio"}:
         provider = "test"
-    return LocalChatServer(port, generator=generator, model=model, provider_name=provider,
-                           actor_id=actor_id, database=database, database_path=database_path,
-                           pairing_code=pairing_code, voice_service=voice_service, clock=clock)
+    return LocalChatServer(
+        port, generator=generator, model=model, provider_name=provider,
+        actor_id=actor_id, database=database, database_path=database_path,
+        pairing_code=pairing_code, voice_service=voice_service, clock=clock,
+        engineering_execution_enabled=engineering_execution_enabled,
+        engineering_backend_factory=engineering_backend_factory,
+        engineering_model_factory=engineering_model_factory,
+    )
 
 
 def main() -> None:

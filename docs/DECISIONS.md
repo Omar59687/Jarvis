@@ -344,3 +344,92 @@ local-model acceptance (`qwen3.5-4b` and `prism-ml/bonsai-27b`), interactive
 Chrome browser acceptance (18/18 checks), and full Windows Python and Node
 regression suites all passed. M08-E and final M08 acceptance are **GO** for
 merge review. See [M08-E implementation and acceptance](M08E_IMPLEMENTATION.md).
+
+### M09 Independent Python Engineering — 2026-11-27
+
+**Confirmed:** The objective is one integrated, bounded engineering loop that
+can inspect a registered Python repository, plan, receive task authorization,
+edit an isolated copy, run approved Python checks, repair failures within
+limits, and present a validated patch. It must preserve the M08 simulation-only
+boundary and never automatically change the canonical checkout, commit, push,
+open a PR, merge, or deploy.
+
+**Decision:** Reuse `DeveloperRepositoryService`, `CodingTaskService`,
+`CodingCapabilityPolicy`, `AgentAdapter`/`AgentTaskInput`/`AgentProposal`,
+`ApprovedFileChangeService`, and `ModelProvider`. Do not create another
+repository index, planner, or general-purpose agent runtime. Qwen 3.5 4B is the
+default local model; Bonsai 27B is optional. Model output and repository
+evidence remain untrusted and cannot select arbitrary commands or policy.
+
+**Isolation decision:** The actual host reports Windows 11 Home, build 26300;
+Windows Sandbox is unsupported on this edition. Sandbox feature inspection
+required elevation and was unavailable. No system feature, hypervisor,
+configuration, or security setting was changed. Mocked evidence and
+host-process execution do not substitute for a verified OS boundary.
+Therefore real code/test execution, iterative repair, and execution authority
+remain disabled. M08 missions remain simulation-only.
+
+**Status:** Partial planning and proposal adapter implemented on
+`feature/m09-python-engineering`; live Qwen proposal acceptance is recorded in
+[M09 implementation](M09_IMPLEMENTATION.md). Independent Python execution is
+**NO-GO** and M09 is not complete. Do not enable execution until the complete
+P4/M06-B isolation and task-authorization acceptance gate passes on a
+supported Windows host.
+
+### M09 follow-up — Docker and WSL2 remain proposed, not adopted
+
+**Proposed:** evaluate Docker Desktop's WSL2 backend as a container manager
+inside a separately validated disposable Linux execution environment. Keep
+the daemon and supervisor outside model control; use a pinned image, no host
+mounts or socket, network disabled, non-root, dropped capabilities,
+no-new-privileges, read-only root, bounded writable storage and measured
+resource limits.
+
+**Rejected as sufficient isolation:** WSL2 alone and default Docker behavior.
+They do not prove host profile/credential exclusion, loopback/network denial,
+resource enforcement, process-tree termination, or safe artifact handling.
+Current diagnostics show a stopped engine, no images, stopped distributions,
+and conflicting virtualization signals. No runtime or image was installed or
+started. The Docker backend remains fail-closed and is not an adopted runtime.
+
+### M09 Docker acceptance update — 2026-11-28
+
+**Decision:** retain the opt-in restricted Docker backend for synthetic M09
+acceptance. The digest-pinned Python image runs without host mounts/socket or
+network, as a non-root UID with dropped capabilities, no-new-privileges, a
+read-only root, bounded tmpfs and resource limits. The supervisor accepts only
+fixed Python compile/unittest commands and validated archive artifacts.
+SQLite replay receipts and bounded analyze/propose/apply/retest behavior are
+implemented.
+
+**Evidence:** actual containment tests passed on Docker Desktop Linux engine
+29.9.3, and live Qwen 3.5 4B acceptance generated and repaired synthetic code
+inside the pinned container. The initial test failed; model analysis and a
+repair proposal followed; the rerun and validated patch export passed.
+
+**Limit:** this does not independently review the Windows/WSL2 host boundary.
+No authenticated engineering UI, real human approval, repository execution
+permission grant, revocation-driven termination, quarantine/rollback, or local
+patch-promotion workflow is wired. Keep product execution disabled; M09 remains
+**NO-GO** for merge and real execution enablement until those gates are
+completed and reviewed. M08 mission execution remains simulation-only.
+
+### M09 durable engineering job control — 2026-11-28
+
+**Implemented:** M09 stores authenticated engineering jobs, plan snapshots, one-use approvals, fixed commands and resource policy, progress/results, cancellation, worker generations, cleanup/quarantine, and validated patch artifacts in Jarvis SQLite. Startup marks work interrupted or quarantined and never resumes execution. Approval is tied to the current principal, workspace, registered repository/base commit, exact plan digest, commands, resource limits, task and expiration; it does not grant the general repository execution capability. Cancellation and permission revocation signal the task worker and stale generations cannot publish results.
+
+**Implemented with a hard gate:** The authenticated dashboard/API can create a commit-bound local model plan, display and authorize its digest, list/cancel jobs, and review/export validated artifacts when present. A fixed supervisor runner accepts an injected backend, while production service instances and the authenticated execute route keep execution disabled pending independent host security review. No arbitrary command interface or canonical checkout writes are added.
+
+**Open:** Independent review of Docker Desktop/WSL2 as a host boundary and production worker-manager wiring behind the default-off gate remain required before enabling real execution. Integrated English/Arabic browser acceptance, authenticated patch review/export, and live Qwen 3.5 4B authenticated workflow acceptance passed on 2026-11-28.
+
+### M09 approved acceptance revision — 2026-11-28
+
+**Confirmed (project owner decision):** Revise M09 acceptance criteria to distinguish implementation completion, merge acceptance with production execution disabled, and production execution activation.
+
+**Decision:**
+1. **Implementation delivery (GO)** and **merge to `main` with production execution strictly disabled (GO, subject to CI and final owner approval)** are permitted. Independent human security review is deferred as a merge prerequisite, not waived.
+2. **Production execution activation remains NO-GO.** `engineering_execution_enabled=False` remains the production default with no CLI flag, environment variable, dashboard control, or HTTP bypass (`POST /api/v1/engineering/jobs/<id>/execute` returns HTTP `423 real_execution_disabled`).
+3. Independent human security review of the Docker Desktop/WSL2 host boundary, image supply-chain governance, operator activation policy, and quarantine-clearance policy remain mandatory prerequisites before production execution can be activated.
+4. No later milestone may bypass these activation requirements without explicit approval and appropriate security evidence.
+
+**Evidence (tested implementation SHA `c14d84c41df5ae84fcde7a1394ad5400492e463a`):** Full Python regression **504 run, 494 passed, 10 skipped, 0 failures, 0 errors** (287.182s); Node regression **28/28 passed**; targeted post-security-repair tests **13/13 passed**; focused execution-gate tests **5/5 passed**; live Qwen 3.5 4B coding/testing/repair workflow **passed**; authenticated EN/AR browser acceptance **passed**; Docker containment and cancellation acceptance (6 cases across 3 consecutive runs) **passed** with **0** residual `jarvis-m09-*` containers. Docker Desktop/WSL2 host containment is **not** independently certified.

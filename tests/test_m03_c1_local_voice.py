@@ -598,10 +598,134 @@ class LocalVoiceServiceTests(unittest.TestCase):
         session_id = cookie.split("=", 1)[1]
         record = self.server.sessions.resolve(session_id)
         self.assertIsNotNone(record)
+        history = self.server.sessions.conversation_history(session_id, None)
+        self.assertIsNotNone(history)
+        self.assertEqual(len(history), 3)
         self.assertEqual(len(record.conversation_turns), 3)
         self.assertEqual(record.conversation_turns[0][0], first_question)
         self.assertEqual(record.conversation_turns[1][0], follow_up)
         self.assertEqual(record.conversation_turns[2][0], second_transcript)
+
+    def test_chat_history_and_sequential_followup_are_visible_before_handler_teardown(self) -> None:
+        from unittest.mock import patch
+        from prototypes.m03_b1.service import LocalChatHandler
+
+        cookie, csrf = self.pair()
+        session_id = cookie.split("=", 1)[1]
+        chat_headers = {"Cookie": cookie, "X-Jarvis-CSRF": csrf, "Content-Type": "application/json"}
+        post_flush_hold = threading.Event()
+        post_flush_entered = threading.Event()
+        original_json = LocalChatHandler._json
+
+        def delayed_after_first_ok(handler, status, payload, **kwargs):
+            delivered = original_json(handler, status, payload, **kwargs)
+            if status == 200 and not post_flush_entered.is_set():
+                post_flush_entered.set()
+                post_flush_hold.wait(timeout=3)
+            return delivered
+
+        with patch.object(LocalChatHandler, "_json", delayed_after_first_ok):
+            status, _, _ = self.raw_request(
+                "POST", f"{API_PREFIX}/chat",
+                body=json.dumps({"message": "First sequential turn", "voice_mode": True}).encode("utf-8"),
+                headers=chat_headers,
+            )
+            self.assertEqual(status, 200)
+            # First handler is still paused after flushing HTTP 200; history and
+            # sequential follow-up eligibility must already be visible.
+            self.assertTrue(post_flush_entered.is_set())
+            history = self.server.sessions.conversation_history(session_id, None)
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0][0], "First sequential turn")
+
+            status, _, _ = self.raw_request(
+                "POST", f"{API_PREFIX}/chat",
+                body=json.dumps({"message": "Immediate follow-up"}).encode("utf-8"),
+                headers=chat_headers,
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("First sequential turn", self.generator.calls[-1][0])
+            post_flush_hold.set()
+
+        history = self.server.sessions.conversation_history(session_id, None)
+        self.assertEqual(len(history), 2)
+        self.assertEqual([turn[0] for turn in history], ["First sequential turn", "Immediate follow-up"])
+
+    def test_failed_response_delivery_rolls_back_and_fences_concurrent_mutations(self) -> None:
+        cookie, _ = self.pair()
+        session_id = cookie.split("=", 1)[1]
+        state, record = self.server.sessions.begin_chat(session_id)
+        self.assertEqual(state, "ok")
+        owner = record.chat_owner
+        generation = record.history_generation
+
+        committed = self.server.sessions.commit_conversation_turn(
+            session_id, None, generation, "Undelivered question", "Undelivered answer",
+            release_chat_owner=owner,
+        )
+        self.assertIsNotNone(committed)
+        previous_turns, committed_revision = committed
+        self.assertEqual(len(self.server.sessions.conversation_history(session_id, None)), 1)
+        self.assertTrue(self.server.sessions.rollback_conversation_turn(
+            session_id, None, generation, committed_revision, previous_turns,
+        ))
+        self.assertEqual(self.server.sessions.conversation_history(session_id, None), [])
+
+        # Rollback must be fenced if a newer turn or workspace change occurred.
+        state, record = self.server.sessions.begin_chat(session_id)
+        self.assertEqual(state, "ok")
+        committed2 = self.server.sessions.commit_conversation_turn(
+            session_id, None, record.history_generation, "Turn A", "Reply A",
+            release_chat_owner=record.chat_owner,
+        )
+        self.assertIsNotNone(committed2)
+        prev2, rev2 = committed2
+        self.assertTrue(self.server.sessions.append_conversation_turn(session_id, None, "Turn B", "Reply B"))
+        self.assertFalse(self.server.sessions.rollback_conversation_turn(
+            session_id, None, record.history_generation, rev2, prev2,
+        ))
+        self.assertEqual(
+            [turn[0] for turn in self.server.sessions.conversation_history(session_id, None)],
+            ["Turn A", "Turn B"],
+        )
+
+    def test_genuinely_concurrent_chat_generation_is_still_rejected_with_409(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        original_generate = self.generator.generate
+
+        def blocking_generate(prompt, model, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                release.wait(timeout=3)
+            return original_generate(prompt, model, **kwargs)
+
+        self.generator.generate = blocking_generate
+        cookie, csrf = self.pair()
+        chat_headers = {"Cookie": cookie, "X-Jarvis-CSRF": csrf, "Content-Type": "application/json"}
+        first_result: list[int] = []
+
+        def run_first():
+            status, _, _ = self.raw_request(
+                "POST", f"{API_PREFIX}/chat",
+                body=json.dumps({"message": "Long generation"}).encode("utf-8"),
+                headers=chat_headers,
+            )
+            first_result.append(status)
+
+        worker = threading.Thread(target=run_first, daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(timeout=2))
+        status, _, body = self.raw_request(
+            "POST", f"{API_PREFIX}/chat",
+            body=json.dumps({"message": "Overlapping request"}).encode("utf-8"),
+            headers=chat_headers,
+        )
+        release.set()
+        worker.join(timeout=3)
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body), {"error": "chat_in_progress"})
+        self.assertEqual(first_result, [200])
     def test_voice_workflow_preserves_workspace_permissions_and_stores_no_audio_or_transcripts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "jarvis.db"
