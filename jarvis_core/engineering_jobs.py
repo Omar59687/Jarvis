@@ -317,6 +317,14 @@ class EngineeringJobService:
                     raise EngineeringJobError("engineering_approval_integrity_failure")
                 if datetime.fromisoformat(row["authorization_expires_at"]) <= datetime.now(timezone.utc):
                     raise EngineeringJobError("engineering_authorization_expired")
+                repo = connection.execute(
+                    "SELECT r.head_commit FROM developer_repositories r JOIN approved_roots a "
+                    "ON a.id=r.approved_root_id AND a.workspace_id=r.workspace_id "
+                    "WHERE r.id=? AND r.workspace_id=? AND r.revoked_at IS NULL AND a.revoked_at IS NULL",
+                    (row["repository_id"], workspace_id),
+                ).fetchone()
+                if repo is None or repo["head_commit"] != row["base_commit"]:
+                    raise EngineeringJobError("repository_snapshot_stale")
                 if not CodingCapabilityPolicy.is_granted_in_connection(
                         connection, principal_id, workspace_id, row["repository_id"],
                         CodingCapability.READ_INDEXED_SOURCE):
@@ -350,10 +358,18 @@ class EngineeringJobService:
     def _watch_worker(self, job_id: str, generation: int,
                       cancel_event: threading.Event, stop: threading.Event) -> None:
         while not cancel_event.is_set() and not stop.wait(0.1):
+            row = None
             try:
                 with self.db._connection() as connection:
                     row = connection.execute(
-                        "SELECT * FROM engineering_jobs WHERE id=? AND worker_generation=?",
+                        "SELECT j.*,r.head_commit,r.revoked_at AS repo_revoked_at,"
+                        "a.revoked_at AS root_revoked_at "
+                        "FROM engineering_jobs j "
+                        "LEFT JOIN developer_repositories r ON r.id=j.repository_id "
+                        "AND r.workspace_id=j.workspace_id "
+                        "LEFT JOIN approved_roots a ON a.id=r.approved_root_id "
+                        "AND a.workspace_id=r.workspace_id "
+                        "WHERE j.id=? AND j.worker_generation=?",
                         (job_id, generation),
                     ).fetchone()
                     if row is None or row["state"] != "running":
@@ -366,9 +382,14 @@ class EngineeringJobService:
                         connection, row["principal_id"], row["workspace_id"],
                         row["repository_id"], CodingCapability.READ_INDEXED_SOURCE,
                     )
+                    repo_current = (
+                        row["head_commit"] == row["base_commit"]
+                        and row["repo_revoked_at"] is None
+                        and row["root_revoked_at"] is None
+                    )
                     unexpired = datetime.fromisoformat(
                         row["authorization_expires_at"]) > datetime.now(timezone.utc)
-                if not workspace_read or not repository_read:
+                if not workspace_read or not repository_read or not repo_current:
                     self.cancel(row["principal_id"], row["workspace_id"], job_id,
                                 reason="permission_revoked")
                     return
@@ -378,8 +399,11 @@ class EngineeringJobService:
                     return
             except Exception:
                 try:
-                    self.cancel(row["principal_id"], row["workspace_id"], job_id,
-                                reason="permission_revoked")
+                    if row is not None:
+                        self.cancel(row["principal_id"], row["workspace_id"], job_id,
+                                    reason="permission_revoked")
+                    else:
+                        cancel_event.set()
                 except Exception:
                     cancel_event.set()
                 return

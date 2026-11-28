@@ -414,6 +414,9 @@ class RestrictedDockerBackend:
             for pipe in (process.stdout, process.stderr):
                 if pipe:
                     pipe.close()
+        if reason is None and overflow.is_set():
+            reason = "output_limit"
+            self.close(task.task_id, quarantine=True)
         if reason in {"cancelled", "timeout", "output_limit"}:
             return ExecutionResult(130 if reason == "cancelled" else 124,
                                    stdout.decode("utf-8", "replace"),

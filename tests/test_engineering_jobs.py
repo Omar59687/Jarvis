@@ -212,6 +212,19 @@ class EngineeringJobServiceTests(unittest.TestCase):
         self.assertEqual(completed["cleanup_state"], "clean")
         workers.shutdown()
 
+    def test_claim_rejects_stale_repository_snapshot_without_consuming_approval(self):
+        job = self._planned()
+        self.jobs.approve("owner", "workspace", job["id"], job["plan_sha256"])
+        (self.repository_path / "main.py").write_text("def value(): return 2\n", encoding="utf-8")
+        self._git("add", ".")
+        self._git("commit", "-qm", "advance head")
+        self.repositories.index("owner", "workspace", self.repository.id)
+        with self.assertRaisesRegex(EngineeringJobError, "repository_snapshot_stale"):
+            self.jobs.claim("owner", "workspace", job["id"])
+        current = self.jobs.get("owner", "workspace", job["id"])
+        self.assertEqual(current["state"], "authorized")
+        self.assertEqual(current["worker_generation"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -261,6 +261,41 @@ class ArtifactArchiveValidationTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(EngineeringRuntimeError):
                 parse_artifact_archive(stream.getvalue(), allowed_paths={"safe.py"})
 
+    def test_fast_exiting_output_overflow_still_enforces_limit_and_quarantines(self):
+        import io
+        task = _task()
+        limits = ResourceLimits(wall_seconds=10, cpu_seconds=10,
+                                memory_bytes=128 * 1024 * 1024,
+                                process_count=16, writable_bytes=8 * 1024 * 1024,
+                                output_bytes=1024)
+        backend = RestrictedDockerBackend(PINNED_PYTHON_IMAGE, enabled=True)
+        backend._container_id = "b" * 64
+        backend._task_id = task.task_id
+        backend._limits = limits
+
+        class FastOverflowProcess:
+            returncode = 0
+            def __init__(self):
+                self.stdout = io.BytesIO(b"x" * 2048)
+                self.stderr = io.BytesIO(b"")
+            def poll(self):
+                return 0
+            def wait(self, timeout=None):
+                return 0
+            def kill(self):
+                pass
+
+        closed = []
+        with patch("jarvis_core.docker_execution.subprocess.Popen",
+                   return_value=FastOverflowProcess()), \
+             patch.object(backend, "close",
+                          side_effect=lambda tid, *, quarantine=False: closed.append((tid, quarantine))):
+            result = backend.execute(
+                task, PythonCommandRequest(PythonCommand.UNITTEST), limits, Event())
+        self.assertEqual(result.exit_code, 124)
+        self.assertEqual(len(result.stdout), 1024)
+        self.assertEqual(closed, [(task.task_id, True)])
+
 
 if __name__ == "__main__":
     unittest.main()
