@@ -310,3 +310,10 @@ EngineeringJobService.execute_authorized connects the durable claim and revocati
   - Live Qwen 3.5 4B authenticated workflow (coding, testing, failure analysis, automatic repair, patch-only export): **PASSED** (`exit_code: 0`).
   - Authenticated EN/AR browser acceptance: **PASSED**.
   - Docker containment acceptance (within documented synthetic test scope) and cancellation acceptance (6 cases across 3 consecutive runs): **PASSED**; residual `jarvis-m09-*` containers: **0**.
+
+### CI reliability and mandatory Docker acceptance prerequisites
+
+- **Mandatory local Docker acceptance command (PowerShell):**
+  - `$env:JARVIS_REQUIRE_DOCKER_ACCEPTANCE="1"; python -m unittest tests.test_docker_execution -v`
+  - **Prerequisites:** Docker Desktop Linux engine running under the `desktop-linux` context and the exact digest-pinned image `python@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b` already cached locally (never auto-pulled at runtime).
+  - When `JARVIS_REQUIRE_DOCKER_ACCEPTANCE=1` is set, missing prerequisites **fail explicitly** instead of skipping. In ordinary CI (`JARVIS_REQUIRE_DOCKER_ACCEPTANCE` unset), only the three live-container acceptance tests skip when those prerequisites are absent; mocked security and archive tests always run.

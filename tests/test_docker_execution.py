@@ -4,6 +4,8 @@ from threading import Event, Thread
 import hashlib
 import json
 from dataclasses import replace
+import os
+import shutil
 import socket
 import subprocess
 import time
@@ -57,18 +59,82 @@ def _task(*, sleep_test: bool = False) -> AgentTaskInput:
     )
 
 
-def _docker_ready() -> bool:
+REQUIRE_DOCKER_ACCEPTANCE_ENV = "JARVIS_REQUIRE_DOCKER_ACCEPTANCE"
+
+
+def _require_docker_acceptance() -> bool:
+    return os.environ.get(REQUIRE_DOCKER_ACCEPTANCE_ENV) == "1"
+
+
+def _docker_acceptance_status() -> tuple[bool, str]:
+    """Verify the exact Docker Desktop Linux engine and pinned image prerequisites.
+
+    Uses the same restricted environment as RestrictedDockerBackend without
+    pulling images or modifying runtime state.
+    """
+    docker = shutil.which("docker") or "docker"
+    env = RestrictedDockerBackend._docker_env()
     try:
-        result = subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"],
-                                capture_output=True, timeout=5, check=False)
-        return result.returncode == 0 and bool(result.stdout.strip())
+        version = subprocess.run(
+            [docker, "version", "--format", "{{.Server.Os}}"],
+            capture_output=True, timeout=5, check=False, env=env,
+        )
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return (
+            False,
+            "Prepared Docker Desktop Linux engine unavailable "
+            f"(set {REQUIRE_DOCKER_ACCEPTANCE_ENV}=1 to require)",
+        )
+    server_os = version.stdout.decode("utf-8", "replace").strip().lower()
+    if version.returncode != 0 or server_os != "linux":
+        return (
+            False,
+            "Prepared Docker Desktop Linux engine unavailable "
+            f"(set {REQUIRE_DOCKER_ACCEPTANCE_ENV}=1 to require)",
+        )
+    try:
+        inspect = subprocess.run(
+            [docker, "image", "inspect", PINNED_PYTHON_IMAGE,
+             "--format", "{{json .RepoDigests}}"],
+            capture_output=True, timeout=5, check=False, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return (
+            False,
+            f"Pinned acceptance image {PINNED_PYTHON_IMAGE} could not be inspected "
+            f"(set {REQUIRE_DOCKER_ACCEPTANCE_ENV}=1 to require)",
+        )
+    if inspect.returncode != 0:
+        return (
+            False,
+            f"Pinned acceptance image {PINNED_PYTHON_IMAGE} not cached locally "
+            f"(set {REQUIRE_DOCKER_ACCEPTANCE_ENV}=1 to require)",
+        )
+    try:
+        digests = json.loads(inspect.stdout.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return (
+            False,
+            f"Pinned acceptance image {PINNED_PYTHON_IMAGE} metadata invalid "
+            f"(set {REQUIRE_DOCKER_ACCEPTANCE_ENV}=1 to require)",
+        )
+    if not isinstance(digests, list) or PINNED_PYTHON_IMAGE not in digests:
+        return (
+            False,
+            f"Pinned acceptance image {PINNED_PYTHON_IMAGE} digest mismatch "
+            f"(set {REQUIRE_DOCKER_ACCEPTANCE_ENV}=1 to require)",
+        )
+    return True, "ready"
 
 
-@unittest.skipUnless(_docker_ready(), "Docker Desktop Linux engine unavailable")
 class DockerExecutionAcceptanceTests(unittest.TestCase):
     def setUp(self):
+        self.backend = None
+        ready, reason = _docker_acceptance_status()
+        if not ready:
+            if _require_docker_acceptance():
+                self.fail(f"Mandatory Docker acceptance prerequisites missing: {reason}")
+            self.skipTest(reason)
         self.backend = RestrictedDockerBackend(PINNED_PYTHON_IMAGE, enabled=True)
         self.limits = ResourceLimits(wall_seconds=30, cpu_seconds=20,
                                      memory_bytes=512 * 1024 * 1024,
@@ -76,7 +142,7 @@ class DockerExecutionAcceptanceTests(unittest.TestCase):
                                      output_bytes=64 * 1024)
 
     def tearDown(self):
-        if self.backend._task_id:
+        if self.backend is not None and self.backend._task_id:
             self.backend.close(self.backend._task_id, quarantine=True)
 
     def test_real_container_boundary_failure_repair_export_and_cleanup(self):
@@ -213,6 +279,7 @@ class DockerExecutionAcceptanceTests(unittest.TestCase):
                                     capture_output=True, timeout=5, check=False)
         self.assertNotEqual(inspection.returncode, 0, "cancelled container still exists")
 
+class DockerBackendUnitTests(unittest.TestCase):
     def test_cleanup_failure_retains_owned_container_and_quarantines_task(self):
         task_id = "cleanup-task"
         backend = RestrictedDockerBackend(PINNED_PYTHON_IMAGE, enabled=True)
@@ -238,7 +305,48 @@ class DockerExecutionAcceptanceTests(unittest.TestCase):
         self.assertIn(task_id, backend._quarantined_task_ids)
         backend._container_id = None
         with self.assertRaisesRegex(EngineeringRuntimeError, "task_environment_quarantined"):
-            backend.start(replace(_task(), task_id=task_id), self.limits)
+            backend.start(replace(_task(), task_id=task_id), ResourceLimits())
+
+    def test_docker_readiness_skips_when_engine_or_pinned_image_unavailable(self):
+        missing_engine = subprocess.CompletedProcess(
+            ["docker"], 1, stdout=b"", stderr=b"context not found",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(REQUIRE_DOCKER_ACCEPTANCE_ENV, None)
+            with patch("tests.test_docker_execution.subprocess.run", return_value=missing_engine):
+                ready, reason = _docker_acceptance_status()
+                self.assertFalse(ready)
+                self.assertIn("Linux engine unavailable", reason)
+                case = DockerExecutionAcceptanceTests(
+                    "test_cancellation_already_set_removes_container_before_return",
+                )
+                with self.assertRaises(unittest.SkipTest):
+                    case.setUp()
+
+        linux_engine = subprocess.CompletedProcess(["docker"], 0, stdout=b"linux\n", stderr=b"")
+        missing_image = subprocess.CompletedProcess(["docker"], 1, stdout=b"", stderr=b"No such image")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(REQUIRE_DOCKER_ACCEPTANCE_ENV, None)
+            with patch("tests.test_docker_execution.subprocess.run",
+                       side_effect=[linux_engine, missing_image]):
+                ready, reason = _docker_acceptance_status()
+                self.assertFalse(ready)
+                self.assertIn("not cached locally", reason)
+
+    def test_mandatory_docker_acceptance_fails_explicitly_when_prerequisites_missing(self):
+        linux_engine = subprocess.CompletedProcess(["docker"], 0, stdout=b"linux\n", stderr=b"")
+        missing_image = subprocess.CompletedProcess(["docker"], 1, stdout=b"", stderr=b"No such image")
+        with patch.dict(os.environ, {REQUIRE_DOCKER_ACCEPTANCE_ENV: "1"}, clear=False):
+            with patch("tests.test_docker_execution.subprocess.run",
+                       side_effect=[linux_engine, missing_image]):
+                case = DockerExecutionAcceptanceTests(
+                    "test_cancellation_already_set_removes_container_before_return",
+                )
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    "Mandatory Docker acceptance prerequisites missing",
+                ):
+                    case.setUp()
 
 
 class ArtifactArchiveValidationTests(unittest.TestCase):

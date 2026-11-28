@@ -358,6 +358,9 @@ class SessionRecord:
     persistent_conversation_id: str | None = None
     persistent_memory_revision: int | None = None
     history_generation: int = 0
+    chat_generation: int = 0
+    chat_owner: int | None = None
+    turn_revision: int = 0
 
 
 class SessionStore:
@@ -422,16 +425,21 @@ class SessionStore:
                 return "busy", record
             if len(record.chat_times) >= MAX_CHATS_PER_MINUTE:
                 return "rate_limited", record
+            record.chat_generation += 1
             record.in_flight = True
+            record.chat_owner = record.chat_generation
             record.chat_times.append(now)
             record.last_seen = now
             return "ok", record
 
-    def end_chat(self, session_id: str) -> None:
+    def end_chat(self, session_id: str, *, expected_owner: int | None = None) -> None:
         with self._lock:
             record = self._records.get(self._key(session_id))
             if record is not None:
+                if expected_owner is not None and record.chat_owner != expected_owner:
+                    return
                 record.in_flight = False
+                record.chat_owner = None
 
     def conversation_history(self, session_id: str, expected_workspace_id: str | None) -> list[tuple[str, str]] | None:
         now = self._clock()
@@ -462,6 +470,57 @@ class SessionStore:
                 [*record.conversation_turns, (user_text, assistant_text)],
                 CHAT_HISTORY_STORAGE_MAX_BYTES,
             )
+            record.turn_revision += 1
+            return True
+
+    def commit_conversation_turn(
+        self, session_id: str, expected_workspace_id: str | None,
+        expected_history_generation: int, user_text: str, assistant_text: str,
+        *, release_chat_owner: int | None = None,
+    ) -> tuple[list[tuple[str, str]], int] | None:
+        """Atomically record a turn and release chat ownership before HTTP flush."""
+        now = self._clock()
+        with self._lock:
+            key = self._key(session_id)
+            record = self._records.get(key)
+            if record is None or self._expired(record, now):
+                self._records.pop(key, None)
+                return None
+            if (record.active_workspace_id != expected_workspace_id
+                    or record.history_generation != expected_history_generation):
+                return None
+            previous_turns = list(record.conversation_turns)
+            record.conversation_turns = _bounded_conversation_turns(
+                [*record.conversation_turns, (user_text, assistant_text)],
+                CHAT_HISTORY_STORAGE_MAX_BYTES,
+            )
+            record.turn_revision += 1
+            committed_revision = record.turn_revision
+            if release_chat_owner is not None and record.chat_owner == release_chat_owner:
+                record.in_flight = False
+                record.chat_owner = None
+            return previous_turns, committed_revision
+
+    def rollback_conversation_turn(
+        self, session_id: str, expected_workspace_id: str | None,
+        expected_history_generation: int, expected_turn_revision: int,
+        previous_turns: list[tuple[str, str]],
+    ) -> bool:
+        """Undo an undelivered turn only when no newer mutation or chat occurred."""
+        now = self._clock()
+        with self._lock:
+            key = self._key(session_id)
+            record = self._records.get(key)
+            if record is None or self._expired(record, now):
+                self._records.pop(key, None)
+                return False
+            if (record.active_workspace_id != expected_workspace_id
+                    or record.history_generation != expected_history_generation
+                    or record.turn_revision != expected_turn_revision
+                    or record.in_flight):
+                return False
+            record.conversation_turns = list(previous_turns)
+            record.turn_revision += 1
             return True
 
     def bind_persistent_conversation(
@@ -492,6 +551,7 @@ class SessionStore:
                 record.conversation_turns.clear()
                 record.persistent_conversation_id = None
                 record.history_generation += 1
+                record.turn_revision += 1
             record.persistent_memory_revision = memory_revision if enabled else None
             if not enabled:
                 record.persistent_conversation_id = None
@@ -506,6 +566,7 @@ class SessionStore:
                     record.persistent_conversation_id = None
                     record.persistent_memory_revision = None
                     record.history_generation += 1
+                    record.turn_revision += 1
 
     def begin_voice(self, session_id: str) -> tuple[str, SessionRecord | None]:
         now = self._clock()
@@ -545,6 +606,7 @@ class SessionStore:
                 record.persistent_conversation_id = None
                 record.persistent_memory_revision = None
                 record.history_generation += 1
+                record.turn_revision += 1
             record.active_workspace_id = workspace_id
             record.evidence_requests.clear()
             record.last_seen = now
@@ -563,6 +625,7 @@ class SessionStore:
                 record.persistent_conversation_id = None
                 record.persistent_memory_revision = None
                 record.history_generation += 1
+                record.turn_revision += 1
             record.active_workspace_id = None
             record.evidence_requests.clear()
             if touch:
@@ -2186,6 +2249,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         if state == "rate_limited":
             self._json(429, {"error": "rate_limited"})
             return
+        chat_owner = record.chat_owner if record is not None else None
         try:
             answer = self.server.developer.answer(record.actor_id, workspace_id, repository_id,
                                                   message.strip(), self.server.generator, self.server.model,
@@ -2199,6 +2263,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                       "relative_path": item.relative_path, "start_line": item.start_line,
                       "end_line": item.end_line, "symbol_name": item.symbol_name,
                       "excerpt": item.excerpt[:1400]} for item in answer.citations]
+            self.server.sessions.end_chat(session_id, expected_owner=chat_owner)
             self._json(200, {"workspace_id": workspace_id, "repository_id": repository_id,
                 "reply": answer.answer, "outcome": answer.outcome, "citations": cards,
                 "model": self.server.model, "provider": self.server.provider_name})
@@ -2219,7 +2284,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         except Exception:
             self._json(502, {"error": "generation_failed"})
         finally:
-            self.server.sessions.end_chat(session_id)
+            self.server.sessions.end_chat(session_id, expected_owner=chat_owner)
 
     def _pair(self) -> None:
         value = self._read_json(PAIR_MAX_REQUEST_BYTES)
@@ -2664,12 +2729,15 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         self, *, session_id: str, record: SessionRecord, workspace_id: str | None,
         expected_history_generation: int, user_text: str, assistant_text: str,
         payload: dict, persistent_state: dict[str, object] | None,
+        chat_owner: int | None = None,
     ) -> bool:
         """Serialize consent/deletion races with the final response and history update."""
         with self.server.conversation_memory_lock:
             if not self._chat_workspace_is_current(
                 session_id, workspace_id, expected_history_generation,
             ):
+                return False
+            if self._client_disconnected():
                 return False
             if persistent_state is not None:
                 if bool(persistent_state["can_write"]):
@@ -2713,10 +2781,20 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     ):
                         return False
                     payload["persistence_paused"] = True
+            committed = self.server.sessions.commit_conversation_turn(
+                session_id, workspace_id, expected_history_generation,
+                user_text, assistant_text,
+                release_chat_owner=chat_owner,
+            )
+            if committed is None:
+                self._json(409, {"error": "conversation_memory_changed"})
+                return False
+            previous_turns, committed_revision = committed
             delivered = self._json(200, payload)
-            if delivered:
-                self.server.sessions.append_conversation_turn(
-                    session_id, workspace_id, user_text, assistant_text,
+            if not delivered:
+                self.server.sessions.rollback_conversation_turn(
+                    session_id, workspace_id, expected_history_generation,
+                    committed_revision, previous_turns,
                 )
             return delivered
 
@@ -2991,7 +3069,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         except UnicodeEncodeError:
             self._json(400, {"error": "invalid_message"})
             return
-        state, _ = self.server.sessions.begin_chat(session_id)
+        state, chat_record = self.server.sessions.begin_chat(session_id)
         if state == "unauthorized":
             self._json(401, {"error": "authentication_required"})
             return
@@ -3001,12 +3079,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         if state == "rate_limited":
             self._json(429, {"error": "rate_limited"})
             return
+        chat_owner = chat_record.chat_owner if chat_record is not None else None
         workspace_id = record.active_workspace_id
         history_generation = record.history_generation
         history = self.server.sessions.conversation_history(session_id, workspace_id)
         if history is None:
             self._json(409, {"error": "workspace_selection_changed"})
-            self.server.sessions.end_chat(session_id)
+            self.server.sessions.end_chat(session_id, expected_owner=chat_owner)
             return
         persistent_state: dict[str, object] | None = None
         conversation_json = _serialize_conversation_turns(
@@ -3189,6 +3268,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     expected_history_generation=history_generation,
                     user_text=message.strip(), assistant_text=rag_result.answer,
                     persistent_state=persistent_state,
+                    chat_owner=chat_owner,
                     payload={
                     "reply": rag_result.answer, "model": self.server.model,
                     "provider": self.server.provider_name, "outcome": rag_result.outcome.value,
@@ -3216,12 +3296,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                         expected_history_generation=history_generation,
                         user_text=message.strip(), assistant_text=reply,
                         persistent_state=persistent_state,
+                        chat_owner=chat_owner,
                         payload={"reply": reply, "model": self.server.model,
                                  "provider": self.server.provider_name,
                                  **({"workspace_id": workspace_id} if workspace_id is not None else {})},
                     )
         finally:
-            self.server.sessions.end_chat(session_id)
+            self.server.sessions.end_chat(session_id, expected_owner=chat_owner)
 
     def _reject_method(self) -> None:
         if (self._reject_host(discard_body_limit=8192)
