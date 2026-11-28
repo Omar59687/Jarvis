@@ -252,6 +252,23 @@ validated. Logs are `C:\Temp\jarvis-m09-docker-containment-20261128.log`,
 `C:\Temp\jarvis-m09-live-qwen-proposal-20261128.log`, and
 `C:\Temp\jarvis-m09-live-qwen-docker-20261128.log`.
 
+Final verification after code changes:
+
+- Targeted security and adapter suite:
+  `python -m unittest tests.test_docker_execution tests.test_engineering_runtime tests.test_python_engineering -v`
+  — **17 passed**, including actual Docker containment, repair/export, and
+  descendant cancellation. Log:
+  `C:\Temp\jarvis-m09-security-targeted-20261128.log`.
+- Full Python regression:
+  `python -m unittest discover -s tests -v` — **488 run, 478 passed,
+  10 skipped, 0 failures** in 381.929 seconds. The skips remain platform or
+  permission dependent. Log:
+  `C:\Temp\jarvis-m09-python-regression-20261128.log`.
+- Full Node regression: `node --test tests/*.test.mjs` — **28/28 passed**.
+  Log: `C:\Temp\jarvis-m09-node-regression-20261128.log`.
+- Docker Desktop Linux engine version 29.9.3 was available for acceptance;
+  no `jarvis-m09-*` containers remain. No system security settings changed.
+
 **Remaining NO-GO gates:** no authenticated engineering API/UI currently
 obtains a real human confirmation, binds it to current repository permission
 and source snapshot, and supplies the durable replay store. Execution grant,
