@@ -1,0 +1,768 @@
+"""Durable, workspace-scoped lifecycle for authenticated engineering jobs.
+
+This service records approval and job state; it does not make real execution
+available. Execution remains gated by the separate M09 isolation decision.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import re
+import threading
+from uuid import uuid4
+
+from .coding_agents import (
+    AgentTaskInput, CodingCapability, CodingCapabilityPolicy,
+    CodingTaskService,
+)
+from .engineering_runtime import (
+    ArtifactEntry, EngineeringRuntimeError, EngineeringSupervisor, PythonCommand,
+    PythonCommandRequest, ResourceLimits, authorize_execution, validate_artifacts,
+    validate_command,
+)
+from .python_engineering import LocalPythonEngineeringAdapter
+from .storage import AccessDenied, Database, Permission
+
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_JOB_STATES = frozenset({"planning", "plan_ready", "authorized", "running",
+                         "cancelling", "completed", "failed", "cancelled",
+                         "interrupted", "quarantined"})
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":"))
+
+
+def _approval_digest(*, job_id: str, principal_id: str, workspace_id: str,
+                     repository_id: str, base_commit: str, plan_sha256: str,
+                     commands_json: str, limits_json: str, expires_at: str) -> str:
+    return hashlib.sha256(_json({
+        "job_id": job_id, "principal_id": principal_id,
+        "workspace_id": workspace_id, "repository_id": repository_id,
+        "base_commit": base_commit, "plan_sha256": plan_sha256,
+        "commands": json.loads(commands_json), "limits": json.loads(limits_json),
+        "expires_at": expires_at,
+    }).encode("utf-8")).hexdigest()
+
+
+class EngineeringJobError(RuntimeError):
+    """Stable, non-sensitive engineering job error."""
+
+
+class EngineeringJobService:
+    """Transactional persisted jobs, exact human approvals, and stale-worker fencing."""
+
+    def __init__(self, database: Database, tasks: CodingTaskService | None = None,
+                 policy: CodingCapabilityPolicy | None = None, *,
+                 execution_enabled: bool = False) -> None:
+        if type(execution_enabled) is not bool:
+            raise ValueError("engineering_execution_gate_invalid")
+        self.db = database
+        self.tasks = tasks or CodingTaskService(database)
+        self.policy = policy or CodingCapabilityPolicy(database)
+        self._active: dict[str, tuple[int, threading.Event, object | None, threading.Event]] = {}
+        self._lock = threading.RLock()
+        self.execution_enabled = execution_enabled
+
+    @staticmethod
+    def _payload(row) -> dict[str, object]:
+        return {
+            "id": row["id"], "workspace_id": row["workspace_id"],
+            "repository_id": row["repository_id"], "principal_id": row["principal_id"],
+            "coding_task_id": row["coding_task_id"], "base_commit": row["base_commit"],
+            "objective": row["objective"], "plan": json.loads(row["plan_json"])
+                if row["plan_json"] else None,
+            "plan_sha256": row["plan_sha256"], "commands": json.loads(row["commands_json"]),
+            "limits": json.loads(row["limits_json"]), "state": row["state"],
+            "approved": row["approval_by"] is not None,
+            "authorization_sha256": row["authorization_sha256"],
+            "authorization_expires_at": row["authorization_expires_at"],
+            "cancel_requested": bool(row["cancel_requested"]),
+            "revocation_reason": row["revocation_reason"],
+            "cleanup_state": row["cleanup_state"],
+            "progress": json.loads(row["progress_json"]),
+            "results": json.loads(row["results_json"]),
+            "worker_generation": row["worker_generation"],
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+        }
+
+    def _event(self, connection, row, event: str, metadata: dict[str, object] | None = None) -> None:
+        connection.execute(
+            "INSERT INTO engineering_job_events(job_id,workspace_id,principal_id,event_type,metadata_json,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (row["id"], row["workspace_id"], row["principal_id"], event,
+             _json(metadata or {}), _now()),
+        )
+
+    def create(self, principal_id: str, workspace_id: str, repository_id: str,
+               base_commit: str, objective: str) -> dict[str, object]:
+        if (not isinstance(objective, str) or not objective.strip() or len(objective) > 4000
+                or "\x00" in objective):
+            raise ValueError("engineering_objective_invalid")
+        # Reuse the existing scoped repository/coding task checks. Execution is
+        # deliberately absent from this requested capability manifest.
+        task = self.tasks.create_task(
+            principal_id, workspace_id, repository_id, base_commit, objective,
+            requested_capabilities=[CodingCapability.READ_REPOSITORY_METADATA,
+                                    CodingCapability.READ_INDEXED_SOURCE],
+        )
+        job_id = uuid4().hex
+        now = _now()
+        commands = [{"command": PythonCommand.UNITTEST.value, "arguments": []}]
+        limits = asdict(ResourceLimits())
+        self.db.initialize()
+        try:
+            with self.db._connection() as connection:
+                self.db._begin(connection)
+                Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+                connection.execute(
+                    "INSERT INTO engineering_jobs(id,workspace_id,repository_id,principal_id,coding_task_id,base_commit,objective,commands_json,limits_json,state,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,'planning',?,?)",
+                    (job_id, workspace_id, repository_id, principal_id, task.id, base_commit,
+                     objective.strip(), _json(commands), _json(limits), now, now),
+                )
+                row = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                self._event(connection, row, "job_created", {"base_commit": base_commit})
+                Database._insert_audit(connection, workspace_id, principal_id,
+                                        "engineering.job_created", "engineering_job", job_id,
+                                        {"repository_id": repository_id, "base_commit": base_commit})
+                result = self._payload(row)
+                self.db._commit(connection)
+                return result
+        except Exception:
+            # Keep the existing coding-task audit history; mark its task as
+            # cancelled if creation of the corresponding durable job failed.
+            try:
+                self.tasks.cancel_task(principal_id, task.id)
+            except Exception:
+                pass
+            raise
+
+    def save_plan(self, principal_id: str, job_id: str, plan: dict[str, object]) -> dict[str, object]:
+        if (type(plan) is not dict or set(plan) != {"summary", "steps", "risks", "test_targets"}
+                or not isinstance(plan["summary"], str) or len(plan["summary"]) > 1000
+                or type(plan["steps"]) is not list or not 1 <= len(plan["steps"]) <= 8
+                or any(not isinstance(step, str) or not step.strip() or len(step) > 500 for step in plan["steps"])
+                or type(plan["risks"]) is not list or len(plan["risks"]) > 8
+                or any(not isinstance(item, str) or len(item) > 500 for item in plan["risks"])
+                or type(plan["test_targets"]) is not list or len(plan["test_targets"]) > 8
+                or any(not isinstance(item, str) or len(item) > 200 for item in plan["test_targets"])):
+            raise ValueError("engineering_plan_invalid")
+        encoded = _json(plan)
+        digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=?",
+                    (job_id, principal_id),
+                ).fetchone()
+                if row is None:
+                    raise EngineeringJobError("engineering_job_unavailable")
+                Database._require_access(connection, principal_id, row["workspace_id"], Permission.READ)
+                if row["state"] != "planning":
+                    raise EngineeringJobError("engineering_job_state_conflict")
+                connection.execute(
+                    "UPDATE engineering_jobs SET plan_json=?,plan_sha256=?,state='plan_ready',updated_at=? WHERE id=? AND state='planning'",
+                    (encoded, digest, _now(), job_id),
+                )
+                fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                self._event(connection, fresh, "plan_ready", {"plan_sha256": digest})
+                self.db._commit(connection)
+                return self._payload(fresh)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+
+    def get(self, principal_id: str, workspace_id: str, job_id: str) -> dict[str, object]:
+        with self.db._connection() as connection:
+            Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+            row = connection.execute(
+                "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                (job_id, principal_id, workspace_id),
+            ).fetchone()
+            if row is None:
+                raise EngineeringJobError("engineering_job_unavailable")
+            return self._payload(row)
+
+    def fail_planning(self, principal_id: str, job_id: str, reason: str) -> None:
+        if reason not in {"local_model_unavailable", "engineering_plan_invalid", "repository_snapshot_stale"}:
+            reason = "engineering_plan_failed"
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=?",
+                    (job_id, principal_id),
+                ).fetchone()
+                if row is None or row["state"] != "planning":
+                    raise EngineeringJobError("engineering_job_state_conflict")
+                Database._require_access(connection, principal_id, row["workspace_id"], Permission.READ)
+                connection.execute("UPDATE engineering_jobs SET state='failed',progress_json=?,updated_at=? WHERE id=? AND state='planning'",
+                                   (_json({"phase": "planning_failed", "error": reason}), _now(), job_id))
+                fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                self._event(connection, fresh, "planning_failed", {"reason": reason})
+                self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+
+    def list(self, principal_id: str, workspace_id: str, limit: int = 50) -> list[dict[str, object]]:
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("engineering_job_limit_invalid")
+        with self.db._connection() as connection:
+            Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+            rows = connection.execute(
+                "SELECT * FROM engineering_jobs WHERE principal_id=? AND workspace_id=? ORDER BY updated_at DESC,id LIMIT ?",
+                (principal_id, workspace_id, limit),
+            ).fetchall()
+            return [self._payload(row) for row in rows]
+
+    def approve(self, principal_id: str, workspace_id: str, job_id: str,
+                expected_plan_sha256: str, *, limits: ResourceLimits | None = None,
+                lifetime_seconds: int = 300) -> dict[str, object]:
+        """Record a CSRF-protected authenticated human decision for this plan."""
+        if (not _HEX64.fullmatch(expected_plan_sha256 or "")
+                or type(lifetime_seconds) is not int or not 30 <= lifetime_seconds <= 600):
+            raise ValueError("engineering_approval_invalid")
+        policy = limits or ResourceLimits()
+        policy.validate()
+        now_dt = datetime.now(timezone.utc)
+        expires = (now_dt + timedelta(seconds=lifetime_seconds)).isoformat(timespec="microseconds")
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                    (job_id, principal_id, workspace_id),
+                ).fetchone()
+                if row is None:
+                    raise EngineeringJobError("engineering_job_unavailable")
+                Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+                if (row["state"] != "plan_ready" or row["plan_sha256"] != expected_plan_sha256
+                        or row["principal_id"] != principal_id):
+                    raise EngineeringJobError("engineering_approval_snapshot_mismatch")
+                repo = connection.execute(
+                    "SELECT r.head_commit FROM developer_repositories r JOIN approved_roots a "
+                    "ON a.id=r.approved_root_id AND a.workspace_id=r.workspace_id "
+                    "WHERE r.id=? AND r.workspace_id=? AND r.revoked_at IS NULL AND a.revoked_at IS NULL",
+                    (row["repository_id"], workspace_id),
+                ).fetchone()
+                if repo is None or repo["head_commit"] != row["base_commit"]:
+                    raise EngineeringJobError("repository_snapshot_stale")
+                if not CodingCapabilityPolicy.is_granted_in_connection(
+                        connection, principal_id, workspace_id, row["repository_id"],
+                        CodingCapability.READ_INDEXED_SOURCE):
+                    raise EngineeringJobError("repository_permission_revoked")
+                command_blob = row["commands_json"]
+                limits_blob = _json(asdict(policy))
+                authorization = _approval_digest(
+                    job_id=job_id, principal_id=principal_id, workspace_id=workspace_id,
+                    repository_id=row["repository_id"], base_commit=row["base_commit"],
+                    plan_sha256=expected_plan_sha256, commands_json=command_blob,
+                    limits_json=limits_blob, expires_at=expires,
+                )
+                cursor = connection.execute(
+                    "UPDATE engineering_jobs SET state='authorized',approval_by=?,approval_at=?,authorization_sha256=?,authorization_expires_at=?,limits_json=?,updated_at=? "
+                    "WHERE id=? AND state='plan_ready' AND plan_sha256=?",
+                    (principal_id, _now(), authorization, expires, limits_blob, _now(), job_id,
+                     expected_plan_sha256),
+                )
+                if cursor.rowcount != 1:
+                    raise EngineeringJobError("engineering_approval_snapshot_mismatch")
+                fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                self._event(connection, fresh, "human_approved", {
+                    "authorization_sha256": authorization, "plan_sha256": expected_plan_sha256,
+                    "expires_at": expires,
+                })
+                Database._insert_audit(connection, workspace_id, principal_id,
+                                       "engineering.authorization_approved", "engineering_job", job_id,
+                                       {"plan_sha256": expected_plan_sha256, "expires_at": expires})
+                result = self._payload(fresh)
+                self.db._commit(connection)
+                return result
+            except Exception:
+                self.db._rollback(connection)
+                raise
+
+    def claim(self, principal_id: str, workspace_id: str, job_id: str) -> tuple[int, str]:
+        """Consume the one-use approval and allocate a fenced worker generation."""
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                    (job_id, principal_id, workspace_id),
+                ).fetchone()
+                if row is None:
+                    raise EngineeringJobError("engineering_job_unavailable")
+                Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+                if row["state"] != "authorized" or row["authorization_consumed_at"] is not None:
+                    raise EngineeringJobError("engineering_authorization_replayed")
+                if row["authorization_sha256"] != _approval_digest(
+                        job_id=job_id, principal_id=principal_id, workspace_id=workspace_id,
+                        repository_id=row["repository_id"], base_commit=row["base_commit"],
+                        plan_sha256=row["plan_sha256"], commands_json=row["commands_json"],
+                        limits_json=row["limits_json"],
+                        expires_at=row["authorization_expires_at"]):
+                    raise EngineeringJobError("engineering_approval_integrity_failure")
+                if datetime.fromisoformat(row["authorization_expires_at"]) <= datetime.now(timezone.utc):
+                    raise EngineeringJobError("engineering_authorization_expired")
+                if not CodingCapabilityPolicy.is_granted_in_connection(
+                        connection, principal_id, workspace_id, row["repository_id"],
+                        CodingCapability.READ_INDEXED_SOURCE):
+                    raise EngineeringJobError("repository_permission_revoked")
+                generation = row["worker_generation"] + 1
+                cursor = connection.execute(
+                    "UPDATE engineering_jobs SET state='running',authorization_consumed_at=?,worker_generation=?,progress_json=?,updated_at=? "
+                    "WHERE id=? AND state='authorized' AND authorization_consumed_at IS NULL",
+                    (_now(), generation, _json({"phase": "starting", "percent": 0}), _now(), job_id),
+                )
+                if cursor.rowcount != 1:
+                    raise EngineeringJobError("engineering_authorization_replayed")
+                fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                self._event(connection, fresh, "execution_claimed", {"generation": str(generation)})
+                self.db._commit(connection)
+                return generation, row["authorization_sha256"]
+            except Exception:
+                self.db._rollback(connection)
+                raise
+
+    def attach_worker(self, job_id: str, generation: int, cancel_event: threading.Event,
+                      backend: object | None = None) -> None:
+        stop = threading.Event()
+        with self._lock:
+            self._active[job_id] = (generation, cancel_event, backend, stop)
+        threading.Thread(
+            target=self._watch_worker, args=(job_id, generation, cancel_event, stop),
+            name="jarvis-engineering-job-permission-watch", daemon=True,
+        ).start()
+
+    def _watch_worker(self, job_id: str, generation: int,
+                      cancel_event: threading.Event, stop: threading.Event) -> None:
+        while not cancel_event.is_set() and not stop.wait(0.1):
+            try:
+                with self.db._connection() as connection:
+                    row = connection.execute(
+                        "SELECT * FROM engineering_jobs WHERE id=? AND worker_generation=?",
+                        (job_id, generation),
+                    ).fetchone()
+                    if row is None or row["state"] != "running":
+                        return
+                    workspace_read = connection.execute(
+                        "SELECT 1 FROM workspace_permissions WHERE workspace_id=? AND principal_id=? AND permission=?",
+                        (row["workspace_id"], row["principal_id"], Permission.READ.value),
+                    ).fetchone() is not None
+                    repository_read = CodingCapabilityPolicy.is_granted_in_connection(
+                        connection, row["principal_id"], row["workspace_id"],
+                        row["repository_id"], CodingCapability.READ_INDEXED_SOURCE,
+                    )
+                    unexpired = datetime.fromisoformat(
+                        row["authorization_expires_at"]) > datetime.now(timezone.utc)
+                if not workspace_read or not repository_read:
+                    self.cancel(row["principal_id"], row["workspace_id"], job_id,
+                                reason="permission_revoked")
+                    return
+                if not unexpired:
+                    self.cancel(row["principal_id"], row["workspace_id"], job_id,
+                                reason="authorization_expired")
+                    return
+            except Exception:
+                try:
+                    self.cancel(row["principal_id"], row["workspace_id"], job_id,
+                                reason="permission_revoked")
+                except Exception:
+                    cancel_event.set()
+                return
+
+    def update_progress(self, principal_id: str, workspace_id: str, job_id: str,
+                        generation: int, progress: dict[str, object],
+                        results: list[dict[str, object]] | None = None) -> None:
+        if (type(progress) is not dict or set(progress) - {"phase", "percent", "detail"}
+                or not isinstance(progress.get("phase"), str) or len(progress["phase"]) > 80
+                or type(progress.get("percent")) is not int or not 0 <= progress["percent"] <= 100
+                or ("detail" in progress and (not isinstance(progress["detail"], str)
+                                                or len(progress["detail"]) > 500))
+                or len(_json(progress)) > 4096):
+            raise ValueError("engineering_progress_invalid")
+        if results is not None and (type(results) is not list or len(results) > 16
+                or any(type(item) is not dict or len(_json(item)) > 8192 for item in results)):
+            raise ValueError("engineering_results_invalid")
+        revoked = False
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                    (job_id, principal_id, workspace_id),
+                ).fetchone()
+                if row is None:
+                    raise EngineeringJobError("engineering_job_unavailable")
+                if row["state"] != "running" or row["worker_generation"] != generation or row["cancel_requested"]:
+                    raise EngineeringJobError("stale_engineering_worker")
+                workspace_access = connection.execute(
+                    "SELECT 1 FROM workspace_permissions WHERE workspace_id=? AND principal_id=? AND permission=?",
+                    (workspace_id, principal_id, Permission.READ.value),
+                ).fetchone() is not None
+                repository_access = CodingCapabilityPolicy.is_granted_in_connection(
+                        connection, principal_id, workspace_id, row["repository_id"],
+                        CodingCapability.READ_INDEXED_SOURCE)
+                if not workspace_access or not repository_access:
+                    connection.execute("UPDATE engineering_jobs SET state='cancelling',cancel_requested=1,revocation_reason='permission_revoked',updated_at=? WHERE id=?",
+                                       (_now(), job_id))
+                    fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                    self._event(connection, fresh, "permission_revoked", {})
+                    revoked = True
+                else:
+                    values = _json(results) if results is not None else row["results_json"]
+                    cursor = connection.execute(
+                        "UPDATE engineering_jobs SET progress_json=?,results_json=?,updated_at=? WHERE id=? AND state='running' AND worker_generation=? AND cancel_requested=0",
+                        (_json(progress), values, _now(), job_id, generation),
+                    )
+                    if cursor.rowcount != 1:
+                        raise EngineeringJobError("stale_engineering_worker")
+                    fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                    self._event(connection, fresh, "progress_updated", {
+                        "phase": progress["phase"], "percent": str(progress["percent"]),
+                    })
+                self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+        if revoked:
+            with self._lock:
+                active = self._active.get(job_id)
+                if active and active[0] == generation:
+                    active[1].set()
+                    cancel_backend = getattr(active[2], "cancel", None)
+                    if callable(cancel_backend):
+                        cancel_backend(job_id)
+            raise EngineeringJobError("repository_permission_revoked")
+
+    def finish(self, principal_id: str, workspace_id: str, job_id: str,
+               generation: int, *, state: str, results: list[dict[str, object]],
+               cleanup_confirmed: bool) -> dict[str, object]:
+        if state not in {"completed", "failed", "cancelled"} or type(results) is not list:
+            raise ValueError("engineering_result_invalid")
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                    (job_id, principal_id, workspace_id),
+                ).fetchone()
+                if row is None:
+                    raise EngineeringJobError("engineering_job_unavailable")
+                if row["worker_generation"] != generation or row["state"] not in {"running", "cancelling"}:
+                    raise EngineeringJobError("stale_engineering_worker")
+                if row["cancel_requested"] or row["state"] == "cancelling":
+                    state = "cancelled" if cleanup_confirmed else "quarantined"
+                    results = []
+                if not cleanup_confirmed:
+                    state = "quarantined"
+                    results = []
+                connection.execute(
+                    "UPDATE engineering_jobs SET state=?,cleanup_state=?,results_json=?,progress_json=?,updated_at=? WHERE id=? AND worker_generation=?",
+                    (state, "clean" if cleanup_confirmed else "quarantined", _json(results),
+                     _json({"phase": "complete", "percent": 100}), _now(), job_id, generation),
+                )
+                fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                self._event(connection, fresh, "job_" + state, {"cleanup_confirmed": str(cleanup_confirmed).lower()})
+                self.db._commit(connection)
+                return self._payload(fresh)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+            finally:
+                with self._lock:
+                    active = self._active.get(job_id)
+                    if active and active[0] == generation:
+                        active[3].set()
+                        self._active.pop(job_id, None)
+
+    def cancel(self, principal_id: str, workspace_id: str, job_id: str,
+               reason: str = "user_cancelled") -> dict[str, object]:
+        if reason not in {"user_cancelled", "permission_revoked", "authorization_expired", "resource_violation"}:
+            reason = "user_cancelled"
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                    (job_id, principal_id, workspace_id),
+                ).fetchone()
+                if row is None:
+                    raise EngineeringJobError("engineering_job_unavailable")
+                if row["state"] in {"completed", "failed", "cancelled", "interrupted", "quarantined"}:
+                    return self._payload(row)
+                state = "cancelling" if row["state"] == "running" else "cancelled"
+                generation = row["worker_generation"] + (1 if state == "cancelled" else 0)
+                connection.execute(
+                    "UPDATE engineering_jobs SET state=?,cancel_requested=1,revocation_reason=?,worker_generation=?,updated_at=? WHERE id=?",
+                    (state, reason, generation, _now(), job_id),
+                )
+                fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                self._event(connection, fresh, "cancellation_requested", {"reason": reason})
+                Database._insert_audit(connection, workspace_id, principal_id,
+                                       "engineering.cancel_requested", "engineering_job", job_id,
+                                       {"reason": reason})
+                payload = self._payload(fresh)
+                self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+        with self._lock:
+            active = self._active.get(job_id)
+            if active:
+                active[1].set()
+                cancel = getattr(active[2], "cancel", None)
+                if callable(cancel):
+                    cancel(job_id)
+        return payload
+
+    def store_artifacts(self, principal_id: str, workspace_id: str, job_id: str,
+                        entries: tuple[ArtifactEntry, ...], allowed_paths: set[str]) -> list[dict[str, object]]:
+        validated = validate_artifacts(entries, allowed_paths=allowed_paths,
+                                       max_files=50, max_file_bytes=262144,
+                                       max_total_bytes=2 * 1024 * 1024)
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                    (job_id, principal_id, workspace_id),
+                ).fetchone()
+                if row is None or row["state"] != "completed" or row["cleanup_state"] != "clean":
+                    raise EngineeringJobError("engineering_artifact_unavailable")
+                Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+                output = []
+                for item in validated:
+                    digest = hashlib.sha256(item.content).hexdigest()
+                    artifact_id = uuid4().hex
+                    connection.execute(
+                        "INSERT INTO engineering_job_artifacts(id,job_id,workspace_id,principal_id,relative_path,content,content_sha256,validated,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (artifact_id, job_id, workspace_id, principal_id, item.path,
+                         item.content, digest, 1, _now()),
+                    )
+                    output.append({"id": artifact_id, "path": item.path, "sha256": digest})
+                self._event(connection, row, "validated_artifacts_saved", {"count": str(len(output))})
+                self.db._commit(connection)
+                return output
+            except Exception:
+                self.db._rollback(connection)
+                raise
+
+    def artifacts(self, principal_id: str, workspace_id: str, job_id: str) -> list[dict[str, object]]:
+        with self.db._connection() as connection:
+            Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+            exists = connection.execute(
+                "SELECT 1 FROM engineering_jobs WHERE id=? AND workspace_id=? AND principal_id=?",
+                (job_id, workspace_id, principal_id),
+            ).fetchone()
+            if not exists:
+                raise EngineeringJobError("engineering_job_unavailable")
+            rows = connection.execute(
+                "SELECT id,relative_path,content,content_sha256 FROM engineering_job_artifacts WHERE job_id=? AND workspace_id=? AND principal_id=? AND validated=1 ORDER BY relative_path",
+                (job_id, workspace_id, principal_id),
+            ).fetchall()
+            output = []
+            for row in rows:
+                content = bytes(row["content"])
+                if hashlib.sha256(content).hexdigest() != row["content_sha256"]:
+                    raise EngineeringJobError("engineering_artifact_integrity_failure")
+                output.append({"id": row["id"], "path": row["relative_path"],
+                               "content": content, "sha256": row["content_sha256"]})
+            return output
+
+    def authorization_current(self, job_id: str, generation: int) -> bool:
+        try:
+            with self.db._connection() as connection:
+                row = connection.execute(
+                    "SELECT j.*,r.head_commit FROM engineering_jobs j "
+                    "JOIN developer_repositories r ON r.id=j.repository_id "
+                    "AND r.workspace_id=j.workspace_id JOIN approved_roots a "
+                    "ON a.id=r.approved_root_id AND a.workspace_id=r.workspace_id "
+                    "WHERE j.id=? AND j.worker_generation=? AND r.revoked_at IS NULL "
+                    "AND a.revoked_at IS NULL",
+                    (job_id, generation),
+                ).fetchone()
+                if (row is None or row["state"] != "running" or row["cancel_requested"]
+                        or row["head_commit"] != row["base_commit"]
+                        or datetime.fromisoformat(row["authorization_expires_at"])
+                        <= datetime.now(timezone.utc)):
+                    return False
+                if connection.execute(
+                    "SELECT 1 FROM workspace_permissions WHERE workspace_id=? AND principal_id=? AND permission=?",
+                    (row["workspace_id"], row["principal_id"], Permission.READ.value),
+                ).fetchone() is None:
+                    return False
+                return CodingCapabilityPolicy.is_granted_in_connection(
+                    connection, row["principal_id"], row["workspace_id"],
+                    row["repository_id"], CodingCapability.READ_INDEXED_SOURCE)
+        except Exception:
+            return False
+
+    def execute_authorized(self, principal_id: str, workspace_id: str, job_id: str,
+                           backend, model: LocalPythonEngineeringAdapter) -> dict[str, object]:
+        """Run one approved job through the fixed supervisor; disabled by default."""
+        if not self.execution_enabled:
+            raise EngineeringJobError("real_execution_disabled")
+        job = self.get(principal_id, workspace_id, job_id)
+        generation, approval_receipt = self.claim(principal_id, workspace_id, job_id)
+        cancelled = threading.Event()
+        self.attach_worker(job_id, generation, cancelled, backend)
+        results = []
+        artifacts: tuple[ArtifactEntry, ...] = ()
+        state = "failed"
+        cleanup_confirmed = False
+        started = False
+        try:
+            coding_task = self.tasks.get_task(principal_id, job["coding_task_id"])
+            with self.db._connection() as connection:
+                hits = connection.execute(
+                    "SELECT relative_path FROM developer_files WHERE workspace_id=? AND repository_id=? AND commit_sha=? ORDER BY relative_path LIMIT 100",
+                    (workspace_id, job["repository_id"], job["base_commit"]),
+                ).fetchall()
+            sources = []
+            total = 0
+            for hit in hits:
+                source = self.tasks._indexed_source(
+                    principal_id, coding_task, hit["relative_path"])
+                size = len(source.content.encode("utf-8"))
+                if size <= 262144 and total + size <= 2 * 1024 * 1024:
+                    sources.append(source)
+                    total += size
+                if len(sources) >= 50:
+                    break
+            if not sources:
+                raise EngineeringJobError("indexed_source_unavailable")
+            manifest = dict(coding_task.manifest)
+            # This execution grant is derived only from the persisted human
+            # approval and remains separate from repository capability grants.
+            manifest["execution_enabled"] = True
+            manifest["process_execution_enabled"] = True
+            budgets = manifest["budgets"]
+            task = AgentTaskInput(
+                coding_task.id, workspace_id, job["repository_id"], job["base_commit"],
+                job["objective"], manifest, tuple(sources),
+                int(budgets["wall_time_seconds"]), int(budgets["max_files"]),
+                int(budgets["max_file_bytes"]), int(budgets["max_diff_bytes"]),
+            )
+            commands_data = job["commands"]
+            commands = tuple(PythonCommandRequest(
+                PythonCommand(item["command"]), tuple(item["arguments"]))
+                for item in commands_data
+            )
+            for command in commands:
+                validate_command(command)
+            if len(commands) > 8 or approval_receipt != job["authorization_sha256"]:
+                raise EngineeringJobError("engineering_approval_invalid")
+            limits = ResourceLimits(**job["limits"])
+            limits.validate()
+            expires = datetime.fromisoformat(job["authorization_expires_at"])
+            remaining = (expires - datetime.now(timezone.utc)).total_seconds()
+            if not 0 < remaining <= 600:
+                raise EngineeringJobError("engineering_authorization_expired")
+            authorization = authorize_execution(
+                confirmed=True, task_id=task.task_id, principal_id=principal_id,
+                task=task, manifest_sha256=hashlib.sha256(_json(manifest).encode()).hexdigest(),
+                commands=commands, expires_monotonic=__import__("time").monotonic() + remaining,
+                limits=limits,
+            )
+            if not self.authorization_current(job_id, generation):
+                raise EngineeringJobError("engineering_authorization_revoked")
+            backend.start(task, limits)
+            started = True
+            self.update_progress(principal_id, workspace_id, job_id, generation,
+                                 {"phase": "testing", "percent": 20})
+            supervisor = EngineeringSupervisor(model, backend, max_repairs=2, limits=limits)
+            execution_results = supervisor.run(
+                task, authorization, cancelled,
+                lambda _auth: self.authorization_current(job_id, generation),
+            )
+            results = [{
+                "exit_code": result.exit_code, "cancelled": result.cancelled,
+                "simulated": result.simulated,
+                "stdout": result.stdout[:12000], "stderr": result.stderr[:12000],
+            } for result in execution_results]
+            if cancelled.is_set() or not self.authorization_current(job_id, generation):
+                raise EngineeringJobError("engineering_authorization_revoked")
+            artifacts = backend.export_artifacts(task.task_id)
+            state = "completed" if execution_results and execution_results[-1].exit_code == 0 else "failed"
+        except Exception as exc:
+            state = "cancelled" if cancelled.is_set() else "failed"
+            detail = str(exc)
+            code = (detail if re.fullmatch(r"[a-zA-Z0-9_]{1,80}", detail)
+                    else type(exc).__name__)
+            results = [{"phase": "execution_failed", "error_code": code}]
+        finally:
+            try:
+                backend.close(job.get("coding_task_id"), quarantine=state != "completed")
+                cleanup_confirmed = getattr(backend, "_container_id", None) is None
+                if not hasattr(backend, "_container_id"):
+                    cleanup_confirmed = True
+            except Exception:
+                cleanup_confirmed = False
+        if not started and getattr(backend, "_container_id", None) is None:
+            cleanup_confirmed = True
+        final = self.finish(
+            principal_id, workspace_id, job_id, generation, state=state,
+            results=results, cleanup_confirmed=cleanup_confirmed,
+        )
+        if final["state"] == "completed" and artifacts:
+            allowed_paths = {source.relative_path for source in sources}
+            self.store_artifacts(principal_id, workspace_id, job_id, artifacts, allowed_paths)
+            final = self.get(principal_id, workspace_id, job_id)
+        return final
+
+    def recover_after_restart(self) -> list[str]:
+        """Fence every active worker; never resume backend execution after restart."""
+        recovered = []
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                rows = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE state IN ('planning','authorized','running','cancelling')"
+                ).fetchall()
+                for row in rows:
+                    state = "quarantined" if row["state"] in {"running", "cancelling"} else "interrupted"
+                    cleanup = "quarantined" if state == "quarantined" else row["cleanup_state"]
+                    generation = row["worker_generation"] + 1
+                    connection.execute(
+                        "UPDATE engineering_jobs SET state=?,cleanup_state=?,cancel_requested=1,worker_generation=?,revocation_reason='backend_restart',updated_at=? WHERE id=?",
+                        (state, cleanup, generation, _now(), row["id"]),
+                    )
+                    fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (row["id"],)).fetchone()
+                    self._event(connection, fresh, "job_recovered_after_restart", {"execution_resumed": "false"})
+                    recovered.append(row["id"])
+                self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+        return recovered
+
+    def events(self, principal_id: str, workspace_id: str, job_id: str) -> list[dict[str, object]]:
+        with self.db._connection() as connection:
+            Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+            rows = connection.execute(
+                "SELECT event_type,metadata_json,created_at FROM engineering_job_events WHERE job_id=? AND workspace_id=? AND principal_id=? ORDER BY id LIMIT 500",
+                (job_id, workspace_id, principal_id),
+            ).fetchall()
+            if not rows:
+                exists = connection.execute("SELECT 1 FROM engineering_jobs WHERE id=? AND workspace_id=? AND principal_id=?",
+                                            (job_id, workspace_id, principal_id)).fetchone()
+                if not exists:
+                    raise EngineeringJobError("engineering_job_unavailable")
+            return [{"event": row["event_type"], "metadata": json.loads(row["metadata_json"]),
+                     "created_at": row["created_at"]} for row in rows]
+
+
+__all__ = ["EngineeringJobError", "EngineeringJobService"]

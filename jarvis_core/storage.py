@@ -20,7 +20,7 @@ from typing import Iterator, Protocol, Sequence
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 REQUIRED_BACKUP_COLUMNS = {
     "workspaces": {"id", "name", "kind", "created_at"},
     "workspace_permissions": {
@@ -1268,6 +1268,73 @@ DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
                    julianday(lease_expires_at) IS NOT NULL))
         )""",
         "CREATE INDEX proactivity_scheduler_due ON proactivity_scheduler_claims(next_check_at,lease_expires_at,workspace_id,principal_id)",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=19,
+    statements=(
+        """CREATE TABLE engineering_jobs (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            workspace_id TEXT NOT NULL,
+            repository_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            coding_task_id TEXT NOT NULL UNIQUE,
+            base_commit TEXT NOT NULL CHECK(length(base_commit) IN (40,64)),
+            objective TEXT NOT NULL CHECK(length(objective) BETWEEN 1 AND 4000),
+            plan_json TEXT CHECK(plan_json IS NULL OR (json_valid(plan_json) AND json_type(plan_json)='object')),
+            plan_sha256 TEXT CHECK(plan_sha256 IS NULL OR length(plan_sha256)=64),
+            commands_json TEXT NOT NULL CHECK(json_valid(commands_json) AND json_type(commands_json)='array'),
+            limits_json TEXT NOT NULL CHECK(json_valid(limits_json) AND json_type(limits_json)='object'),
+            state TEXT NOT NULL CHECK(state IN ('planning','plan_ready','authorized','running','cancelling','completed','failed','cancelled','interrupted','quarantined')),
+            approval_by TEXT,
+            approval_at TEXT,
+            authorization_sha256 TEXT CHECK(authorization_sha256 IS NULL OR length(authorization_sha256)=64),
+            authorization_expires_at TEXT,
+            authorization_consumed_at TEXT,
+            cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+            revocation_reason TEXT,
+            cleanup_state TEXT NOT NULL DEFAULT 'not_started' CHECK(cleanup_state IN ('not_started','clean','quarantined')),
+            worker_generation INTEGER NOT NULL DEFAULT 0 CHECK(worker_generation>=0),
+            progress_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(progress_json) AND json_type(progress_json)='object'),
+            results_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(results_json) AND json_type(results_json)='array'),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(id,workspace_id,principal_id),
+            FOREIGN KEY(coding_task_id,workspace_id,principal_id)
+                REFERENCES coding_tasks(id,workspace_id,principal_id) ON DELETE CASCADE,
+            FOREIGN KEY(repository_id,workspace_id)
+                REFERENCES developer_repositories(id,workspace_id) ON DELETE CASCADE,
+            CHECK((approval_by IS NULL AND approval_at IS NULL AND authorization_sha256 IS NULL)
+               OR (approval_by=principal_id AND approval_at IS NOT NULL AND authorization_sha256 IS NOT NULL))
+        )""",
+        "CREATE INDEX engineering_jobs_scope_state ON engineering_jobs(workspace_id,principal_id,state,updated_at DESC)",
+        """CREATE TABLE engineering_job_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            event_type TEXT NOT NULL CHECK(length(event_type) BETWEEN 1 AND 80),
+            metadata_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(metadata_json) AND json_type(metadata_json)='object' AND length(metadata_json)<=8192),
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(job_id,workspace_id,principal_id)
+                REFERENCES engineering_jobs(id,workspace_id,principal_id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX engineering_job_events_scope ON engineering_job_events(job_id,workspace_id,principal_id,id)",
+        """CREATE TABLE engineering_job_artifacts (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            job_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            relative_path TEXT NOT NULL CHECK(length(relative_path) BETWEEN 1 AND 512),
+            content BLOB NOT NULL CHECK(length(content)<=262144),
+            content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),
+            validated INTEGER NOT NULL CHECK(validated IN (0,1)),
+            created_at TEXT NOT NULL,
+            UNIQUE(job_id,relative_path),
+            FOREIGN KEY(job_id,workspace_id,principal_id)
+                REFERENCES engineering_jobs(id,workspace_id,principal_id) ON DELETE CASCADE
+        )""",
     ),
 ))
 

@@ -107,6 +107,20 @@ const conversationMemoryTurns = $("#conversation-memory-turns");
 const conversationMemoryDetailClose = $("#conversation-memory-detail-close");
 const developerRepoSelect = $("#developer-repo");
 const developerState = $("#developer-state");
+const engineeringForm = $("#engineering-form");
+const engineeringObjective = $("#engineering-objective");
+const engineeringSubmit = $("#engineering-submit");
+const engineeringStatus = $("#engineering-status");
+const engineeringJobList = $("#engineering-job-list");
+const engineeringPlanReview = $("#engineering-plan-review");
+const engineeringPlan = $("#engineering-plan");
+const engineeringPlanDigest = $("#engineering-plan-digest");
+const engineeringAuthorize = $("#engineering-authorize");
+const engineeringCancel = $("#engineering-cancel");
+const engineeringExecute = $("#engineering-execute");
+const engineeringResults = $("#engineering-results");
+const engineeringArtifactReview = $("#engineering-artifact-review");
+const engineeringExport = $("#engineering-export");
 const fileChangePanel = $("#file-change-panel");
 const fileChangeForm = $("#file-change-form");
 const fileChangeModelForm = $("#file-change-model-form");
@@ -217,6 +231,9 @@ let reviewCandidate = null;
 let latestEvidenceResponse = null;
 let developerRepositories = [];
 let activeDeveloperRepoId = null;
+let activeEngineeringJob = null;
+let activeEngineeringEvents = [];
+let engineeringBusy = false;
 let developerBusy = false;
 let developerGraphData = null;
 let developerCommits = [];
@@ -426,6 +443,8 @@ function updateDeveloperControls() {
   developerQuestion.disabled = !enabled;
   developerAsk.disabled = !enabled;
   developerRepoSelect.disabled = !authenticated || !activeWorkspaceId || !developerRepositories.length;
+  engineeringObjective.disabled = !enabled;
+  engineeringSubmit.disabled = !enabled;
   developerCompareBase.disabled = !enabled || developerCommits.length === 0;
   developerCompareTarget.disabled = !enabled || developerCommits.length === 0;
   developerCompareButton.disabled = !enabled || developerCommits.length < 2;
@@ -509,7 +528,201 @@ function selectDeveloperRepository() {
     loadFileChangeList();
   }
   updateDeveloperControls();
+  loadEngineeringJobs();
 }
+
+function setEngineeringStatus(en, ar = en, error = false) {
+  engineeringStatus.dataset.en = en;
+  engineeringStatus.dataset.ar = ar;
+  engineeringStatus.textContent = language === "ar" ? ar : en;
+  engineeringStatus.classList.toggle("error", error);
+}
+
+async function engineeringRequest(path, options = {}) {
+  const response = await fetch(path, {
+    method: options.method || "GET", credentials: "same-origin", cache: "no-store",
+    headers: options.body === undefined ? {} : {
+      "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken,
+    },
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+  });
+  const value = await responseJson(response);
+  if (response.status === 401) {
+    markSessionExpired();
+    throw new Error("authentication_required");
+  }
+  if (!response.ok) throw new Error(value.error || "engineering_service_unavailable");
+  return value;
+}
+
+function resetEngineeringPanel() {
+  activeEngineeringJob = null;
+  activeEngineeringEvents = [];
+  engineeringJobList.replaceChildren();
+  engineeringPlanReview.hidden = true;
+  engineeringArtifactReview.replaceChildren();
+  engineeringResults.replaceChildren();
+  engineeringExport.hidden = true;
+  setEngineeringStatus("", "");
+}
+
+function renderEngineeringJob(job, events = null) {
+  activeEngineeringJob = job;
+  if (Array.isArray(events)) activeEngineeringEvents = events;
+  else if (!job) activeEngineeringEvents = [];
+  engineeringPlanReview.hidden = !job;
+  engineeringAuthorize.disabled = !job || job.state !== "plan_ready" || engineeringBusy;
+  engineeringCancel.disabled = !job || ["completed", "failed", "cancelled", "interrupted", "quarantined"].includes(job.state);
+  engineeringExecute.disabled = true;
+  engineeringPlanDigest.textContent = job?.plan_sha256 || "";
+  engineeringPlan.textContent = job?.plan ? JSON.stringify({
+    summary: job.plan.summary, steps: job.plan.steps, risks: job.plan.risks,
+    test_targets: job.plan.test_targets, base_commit: job.base_commit,
+    commands: job.commands, limits: job.limits,
+  }, null, 2) : "";
+  engineeringResults.textContent = job ? JSON.stringify({
+    state: job.state, progress: job.progress, results: job.results,
+    events: activeEngineeringEvents.map((item) => ({ event: item.event, metadata: item.metadata })),
+    cleanup: job.cleanup_state, authorization_expires_at: job.authorization_expires_at,
+  }, null, 2) : "";
+  if (!job || job.state !== "completed" || job.cleanup_state !== "clean") {
+    engineeringArtifactReview.replaceChildren();
+    engineeringExport.hidden = true;
+  }
+}
+
+async function selectEngineeringJob(jobId) {
+  if (!activeWorkspaceId || !authenticated) return;
+  try {
+    const value = await engineeringRequest("/api/v1/engineering/jobs/" + encodeURIComponent(jobId));
+    if (value.job.workspace_id !== activeWorkspaceId) throw new Error("workspace_unavailable");
+    renderEngineeringJob(value.job, value.events);
+    if (value.job.state === "completed" && value.job.cleanup_state === "clean") {
+      await loadEngineeringArtifacts(value.job.id);
+    }
+  } catch {
+    setEngineeringStatus("Could not load this engineering job.", "تعذر تحميل مهمة الهندسة.", true);
+  }
+}
+
+async function loadEngineeringArtifacts(jobId) {
+  engineeringArtifactReview.replaceChildren();
+  engineeringExport.hidden = true;
+  try {
+    const value = await engineeringRequest("/api/v1/engineering/jobs/" + encodeURIComponent(jobId) + "/artifacts");
+    for (const artifact of value.artifacts || []) {
+      const block = document.createElement("pre");
+      block.className = "file-change-diff";
+      block.dir = "ltr";
+      const bytes = Uint8Array.from(atob(artifact.content_base64), (char) => char.charCodeAt(0));
+      block.textContent = artifact.path + " · SHA-256 " + artifact.sha256 + "\n" + new TextDecoder().decode(bytes);
+      engineeringArtifactReview.append(block);
+    }
+    engineeringExport.hidden = !(value.artifacts && value.artifacts.length);
+  } catch {
+    setEngineeringStatus("Validated patch artifacts are unavailable.", "ملفات التصحيح المتحقق منها غير متاحة.", true);
+  }
+}
+
+async function loadEngineeringJobs() {
+  engineeringJobList.replaceChildren();
+  engineeringPlanReview.hidden = true;
+  activeEngineeringJob = null;
+  if (!authenticated || !activeWorkspaceId) return;
+  try {
+    const value = await engineeringRequest("/api/v1/engineering/jobs");
+    for (const job of value.jobs || []) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "small-action";
+      button.textContent = job.state + " · " + job.objective.slice(0, 100);
+      button.addEventListener("click", () => selectEngineeringJob(job.id));
+      engineeringJobList.append(button);
+    }
+    if (value.jobs && value.jobs.length) await selectEngineeringJob(value.jobs[0].id);
+    else setEngineeringStatus("No engineering jobs in this workspace.", "لا توجد مهام هندسية في مساحة العمل.");
+  } catch {
+    setEngineeringStatus("Engineering jobs are unavailable.", "مهام الهندسة غير متاحة.");
+  }
+}
+
+engineeringForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (engineeringBusy || !activeDeveloperRepoId || !engineeringObjective.value.trim()) {
+    setEngineeringStatus("Select a ready repository and enter an objective.", "اختر مستودعًا جاهزًا وأدخل هدفًا.");
+    return;
+  }
+  engineeringBusy = true;
+  engineeringSubmit.disabled = true;
+  setEngineeringStatus("Creating a commit-bound plan from indexed repository evidence…", "جارٍ إنشاء خطة مرتبطة بالالتزام من أدلة المستودع المفهرسة…");
+  try {
+    const value = await engineeringRequest("/api/v1/engineering/jobs", {
+      method: "POST", body: { repository_id: activeDeveloperRepoId, objective: engineeringObjective.value.trim() },
+    });
+    renderEngineeringJob(value.job);
+    setEngineeringStatus("Review the exact plan before approving it. Execution remains disabled.", "راجع الخطة نفسها قبل الموافقة. يظل التنفيذ معطلًا.");
+    await loadEngineeringJobs();
+    await selectEngineeringJob(value.job.id);
+  } catch (error) {
+    setEngineeringStatus("Engineering plan failed: " + error.message, "فشل إعداد خطة الهندسة: " + error.message, true);
+  } finally {
+    engineeringBusy = false;
+    engineeringSubmit.disabled = !authenticated || !activeWorkspaceId;
+    // Keep approval controls in sync after planning completes; the first render
+    // happens while the submit handler still marks the form busy.
+    if (activeEngineeringJob) renderEngineeringJob(activeEngineeringJob);
+  }
+});
+
+engineeringAuthorize.addEventListener("click", async () => {
+  if (!activeEngineeringJob || !window.confirm(language === "ar"
+    ? "هل توافق على هذه الخطة الدقيقة لهذه المهمة؟"
+    : "Approve this exact plan and bounded task?")) return;
+  engineeringBusy = true;
+  try {
+    const value = await engineeringRequest("/api/v1/engineering/jobs/" + activeEngineeringJob.id + "/authorize", {
+      method: "POST", body: { confirmed: true, plan_sha256: activeEngineeringJob.plan_sha256 },
+    });
+    renderEngineeringJob(value.job);
+    setEngineeringStatus("Approval is recorded and bound to this task. Execution is disabled pending independent review.", "سُجلت الموافقة وربطت بهذه المهمة. التنفيذ معطل إلى حين المراجعة المستقلة.");
+  } catch (error) {
+    setEngineeringStatus("Approval failed: " + error.message, "فشلت الموافقة: " + error.message, true);
+  } finally {
+    engineeringBusy = false;
+    if (activeEngineeringJob) renderEngineeringJob(activeEngineeringJob);
+    loadEngineeringJobs();
+  }
+});
+
+engineeringCancel.addEventListener("click", async () => {
+  if (!activeEngineeringJob || !window.confirm(language === "ar" ? "إلغاء المهمة؟" : "Cancel this engineering job?")) return;
+  try {
+    const value = await engineeringRequest("/api/v1/engineering/jobs/" + activeEngineeringJob.id + "/cancel", {
+      method: "POST", body: { confirmed: true },
+    });
+    renderEngineeringJob(value.job);
+    setEngineeringStatus("Cancellation was recorded. The supervisor must confirm cleanup.", "سُجل الإلغاء. يجب على المشرف تأكيد التنظيف.");
+  } catch (error) {
+    setEngineeringStatus("Cancellation failed: " + error.message, "فشل الإلغاء: " + error.message, true);
+  }
+});
+
+engineeringExport.addEventListener("click", async () => {
+  if (!activeEngineeringJob) return;
+  try {
+    const value = await engineeringRequest("/api/v1/engineering/jobs/" + activeEngineeringJob.id + "/artifacts");
+    for (const artifact of value.artifacts || []) {
+      const bytes = Uint8Array.from(atob(artifact.content_base64), (char) => char.charCodeAt(0));
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([bytes], { type: "text/plain;charset=utf-8" }));
+      link.download = artifact.path.split("/").pop() || "patch.txt";
+      link.click();
+      URL.revokeObjectURL(link.href);
+    }
+  } catch (error) {
+    setEngineeringStatus("Patch export failed: " + error.message, "فشل تصدير التصحيح: " + error.message, true);
+  }
+});
 
 function resetFileChangePanel() {
   fileChangeGeneration += 1;
@@ -1778,6 +1991,7 @@ function clearEphemeralWorkspaceView() {
   clearDeveloperGraph();
   clearTaskControlCenter();
   clearConversationMemoryPanel();
+  resetEngineeringPanel();
   clearProactivityState(proactivityState);
   renderProactivity();
   interruptVoice({ clearReply: true });
