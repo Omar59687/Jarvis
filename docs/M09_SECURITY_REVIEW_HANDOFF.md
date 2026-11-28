@@ -1,6 +1,6 @@
 # M09 — Independent Security Review Handoff
 
-**Status:** Ready for external/independent security review. **Not self-certified.** Production execution remains **disabled by default** (`engineering_execution_enabled=False`, HTTP `423 real_execution_disabled`).
+**Status:** Ready for external/independent human security review. **Not self-certified.** Per the project owner's approved acceptance revision (2026-11-28), merging the disabled implementation to `main` is permitted (**Merge: GO**, subject to CI and final owner approval), while **production execution activation remains NO-GO** (`engineering_execution_enabled=False`, HTTP `423 real_execution_disabled`). Independent human security review is deferred as a merge prerequisite and remains **mandatory** before production execution can be activated. No later milestone may bypass these activation requirements without explicit approval and appropriate security evidence.
 
 ## 1. Scope and Implementation Map
 

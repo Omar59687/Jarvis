@@ -1,12 +1,6 @@
 # M09 — Independent Python Software Engineering
 
-**Status: NO-GO for merge and product execution enablement.** M09 now has
-durable engineering job and approval records, authenticated plan review and
-cancellation routes, a bilingual dashboard workflow, a bounded supervisor
-entry point, and isolated synthetic Qwen repair acceptance. The production
-service keeps execution disabled by default; its dashboard execute action
-reports the host security review gate. Independent Docker Desktop/WSL2 review
-and full authenticated execution wiring remain incomplete.
+**Status: Implementation delivery GO; Merge (with production execution strictly disabled) GO, subject to CI and final owner approval; Production execution activation NO-GO.** Per the project owner's explicit acceptance revision (2026-11-28), M09's implemented engineering functionality may be merged to `main` while production execution remains strictly disabled (`engineering_execution_enabled=False`, HTTP `423 real_execution_disabled`). Independent human security review of the Docker Desktop/WSL2 host boundary is deferred as a merge prerequisite and remains **mandatory** before production execution can be activated.
 
 ## Baseline and environment
 
@@ -301,4 +295,18 @@ EngineeringJobService.execute_authorized connects the durable claim and revocati
 - **Production worker-manager integration (default-disabled):** Added `EngineeringJobWorkerManager` in `jarvis_core/engineering_jobs.py` and wired it into `LocalChatServer` / `make_server` and `POST /api/v1/engineering/jobs/<id>/execute` behind the default-off `engineering_execution_enabled=False` gate (not exposed as a production CLI flag). Enforces bounded concurrency (`max_concurrent_jobs=1`), explicit human-bound one-use approval, permission revocation, cancellation, quarantine, shutdown cleanup, and patch-only delivery.
 - **Security review handoff:** Prepared [M09_SECURITY_REVIEW_HANDOFF.md](M09_SECURITY_REVIEW_HANDOFF.md) with implementation map, threat model, recorded acceptance evidence, and unresolved security questions for an independent reviewer.
 
-Remaining requirement for merge and production execution: independent Docker Desktop/WSL2 host security review. M09 remains NO-GO for production execution and NO-GO for merge until independent host security review is accepted.
+### Approved Acceptance Revision and Final Delivery (2026-11-28)
+
+**Confirmed (project owner decision):**
+
+- **Implementation delivery:** **GO.** M09 delivers durable schema-v19 engineering jobs, authenticated plan/approval/cancellation/patch-review routes, bilingual EN/AR dashboard controls, bounded `EngineeringJobWorkerManager` wired behind the default-off execution lock, opt-in restricted Docker acceptance backend, and validated patch-only delivery.
+- **Merge acceptance (production execution disabled):** **GO**, subject to CI and final owner PR approval. Independent human security review is deferred as a merge prerequisite while production execution remains strictly disabled (`engineering_execution_enabled=False`, no CLI flag/env var/UI/HTTP bypass, `POST /execute` returns HTTP `423 real_execution_disabled`).
+- **Production execution activation:** **NO-GO.** Independent human security review remains mandatory before activating production execution. Docker Desktop/WSL2 host containment is not independently certified; image supply-chain governance, operator activation policy, and quarantine-clearance policy remain outstanding activation requirements. No later milestone may bypass these requirements without explicit approval and appropriate security evidence.
+- **Preserved verification evidence (tested implementation SHA `c14d84c41df5ae84fcde7a1394ad5400492e463a`):**
+  - Full Python regression: **504 run, 494 passed, 10 skipped, 0 failures, 0 errors** in 287.182s (runner exit code `0`; PowerShell 5.1 `Start-Process` serialized `exit_code: null` in `C:\Temp\jarvis-m09-security-review-regression-20261128.exit.json` without a cached `.Handle`, while the runner exited `0` and the full log confirmed `OK (skipped=10)`). All 10 skips were platform/privilege dependent (`WinError 1314` Windows symlink privilege, POSIX descriptor race check, non-Windows host guard).
+  - Node regression: **28/28 passed**.
+  - Targeted post-security-repair tests: **13/13 passed**.
+  - Focused execution-gate verification: **5/5 passed** (`engineering_execution_enabled=False`, restart quarantine/no auto-resume, HTTP 423 lock, fail-closed Docker backend, capability manifest gate).
+  - Live Qwen 3.5 4B authenticated workflow (coding, testing, failure analysis, automatic repair, patch-only export): **PASSED** (`exit_code: 0`).
+  - Authenticated EN/AR browser acceptance: **PASSED**.
+  - Docker containment acceptance (within documented synthetic test scope) and cancellation acceptance (6 cases across 3 consecutive runs): **PASSED**; residual `jarvis-m09-*` containers: **0**.

@@ -420,4 +420,16 @@ completed and reviewed. M08 mission execution remains simulation-only.
 
 **Implemented with a hard gate:** The authenticated dashboard/API can create a commit-bound local model plan, display and authorize its digest, list/cancel jobs, and review/export validated artifacts when present. A fixed supervisor runner accepts an injected backend, while production service instances and the authenticated execute route keep execution disabled pending independent host security review. No arbitrary command interface or canonical checkout writes are added.
 
-**Open:** Independent review of Docker Desktop/WSL2 as a host boundary and production worker-manager wiring behind the default-off gate remain required before enabling real execution. Integrated English/Arabic browser acceptance, authenticated patch review/export, and live Qwen 3.5 4B authenticated workflow acceptance passed on 2026-11-28. M09 remains NO-GO for production execution and NO-GO for merge until independent host security review and final full Python regression confirmation complete.
+**Open:** Independent review of Docker Desktop/WSL2 as a host boundary and production worker-manager wiring behind the default-off gate remain required before enabling real execution. Integrated English/Arabic browser acceptance, authenticated patch review/export, and live Qwen 3.5 4B authenticated workflow acceptance passed on 2026-11-28.
+
+### M09 approved acceptance revision — 2026-11-28
+
+**Confirmed (project owner decision):** Revise M09 acceptance criteria to distinguish implementation completion, merge acceptance with production execution disabled, and production execution activation.
+
+**Decision:**
+1. **Implementation delivery (GO)** and **merge to `main` with production execution strictly disabled (GO, subject to CI and final owner approval)** are permitted. Independent human security review is deferred as a merge prerequisite, not waived.
+2. **Production execution activation remains NO-GO.** `engineering_execution_enabled=False` remains the production default with no CLI flag, environment variable, dashboard control, or HTTP bypass (`POST /api/v1/engineering/jobs/<id>/execute` returns HTTP `423 real_execution_disabled`).
+3. Independent human security review of the Docker Desktop/WSL2 host boundary, image supply-chain governance, operator activation policy, and quarantine-clearance policy remain mandatory prerequisites before production execution can be activated.
+4. No later milestone may bypass these activation requirements without explicit approval and appropriate security evidence.
+
+**Evidence (tested implementation SHA `c14d84c41df5ae84fcde7a1394ad5400492e463a`):** Full Python regression **504 run, 494 passed, 10 skipped, 0 failures, 0 errors** (287.182s); Node regression **28/28 passed**; targeted post-security-repair tests **13/13 passed**; focused execution-gate tests **5/5 passed**; live Qwen 3.5 4B coding/testing/repair workflow **passed**; authenticated EN/AR browser acceptance **passed**; Docker containment and cancellation acceptance (6 cases across 3 consecutive runs) **passed** with **0** residual `jarvis-m09-*` containers. Docker Desktop/WSL2 host containment is **not** independently certified.

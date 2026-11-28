@@ -133,20 +133,26 @@ flowchart TD
 
 The diagram is a target shape, not a statement that these processes exist today.
 
-## 11. M09 Python engineering proposal boundary
+## 11. M09 Python engineering boundary
 
-The M09 branch adds a local provider adapter, durable replay receipts, bounded
-failure analysis and automatic repair through an opt-in Docker backend. It
-reuses `DeveloperRepositoryService`, `CodingTaskService`, and `ModelProvider`;
-the model adapter has no filesystem write or process authority. A digest-pinned
-container acceptance ran actual synthetic code generation, failed tests,
-failure analysis, repair, successful retest, and validated patch export.
+The M09 branch adds a local provider adapter (`LocalPythonEngineeringAdapter`),
+schema-v19 durable workspace-scoped engineering jobs, one-use human-bound plan
+approval, authenticated EN/AR dashboard plan/approval/cancellation/patch-review
+controls, bounded `EngineeringJobWorkerManager` wired behind the default-off
+`engineering_execution_enabled=False` lock, and an opt-in digest-pinned Docker
+acceptance backend. It reuses `DeveloperRepositoryService`, `CodingTaskService`,
+and `ModelProvider`; the model adapter has no filesystem write or process
+authority, and canonical repository checkouts are never mounted or automatically
+modified (patch-only delivery).
 
-The Docker test demonstrated its configured container properties on this host,
-but does not independently establish every Docker Desktop/WSL2 host guarantee.
-No authenticated engineering API/UI, human confirmation flow, production
-permission grant, or patch promotion integration exists. Product execution
-remains disabled pending those gates and independent review. M06-B assessments
-remain non-executing, and M08 missions remain simulation-only. See [M09
-implementation status](M09_IMPLEMENTATION.md) and [M06-B Windows execution
+Per the project owner's approved acceptance revision (2026-11-28), merging this
+disabled implementation is permitted while production execution remains strictly
+disabled (`POST /api/v1/engineering/jobs/<id>/execute` returns HTTP `423
+real_execution_disabled`). Docker Desktop/WSL2 host containment is **not**
+independently certified; independent human security review, image supply-chain
+governance, operator activation policy, and quarantine-clearance policy remain
+mandatory prerequisites before production execution can be activated. M06-B
+assessments remain non-executing, and M08 missions remain simulation-only. See
+[M09 implementation status](M09_IMPLEMENTATION.md), [M09 security review
+handoff](M09_SECURITY_REVIEW_HANDOFF.md), and [M06-B Windows execution
 isolation](M06B_WINDOWS_EXECUTION_ISOLATION.md).
