@@ -391,3 +391,25 @@ resource enforcement, process-tree termination, or safe artifact handling.
 Current diagnostics show a stopped engine, no images, stopped distributions,
 and conflicting virtualization signals. No runtime or image was installed or
 started. The Docker backend remains fail-closed and is not an adopted runtime.
+
+### M09 Docker acceptance update — 2026-11-28
+
+**Decision:** retain the opt-in restricted Docker backend for synthetic M09
+acceptance. The digest-pinned Python image runs without host mounts/socket or
+network, as a non-root UID with dropped capabilities, no-new-privileges, a
+read-only root, bounded tmpfs and resource limits. The supervisor accepts only
+fixed Python compile/unittest commands and validated archive artifacts.
+SQLite replay receipts and bounded analyze/propose/apply/retest behavior are
+implemented.
+
+**Evidence:** actual containment tests passed on Docker Desktop Linux engine
+29.9.3, and live Qwen 3.5 4B acceptance generated and repaired synthetic code
+inside the pinned container. The initial test failed; model analysis and a
+repair proposal followed; the rerun and validated patch export passed.
+
+**Limit:** this does not independently review the Windows/WSL2 host boundary.
+No authenticated engineering UI, real human approval, repository execution
+permission grant, revocation-driven termination, quarantine/rollback, or local
+patch-promotion workflow is wired. Keep product execution disabled; M09 remains
+**NO-GO** for merge and real execution enablement until those gates are
+completed and reviewed. M08 mission execution remains simulation-only.

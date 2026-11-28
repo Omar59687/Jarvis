@@ -3,12 +3,14 @@ from __future__ import annotations
 from threading import Event
 import hashlib
 import json
+from pathlib import Path
+import tempfile
 import time
 import unittest
 
 from jarvis_core.coding_agents import AgentTaskInput, IndexedSourceInput
 from jarvis_core.engineering_runtime import (
-    ArtifactEntry, EngineeringRuntimeError, EngineeringSupervisor,
+    ArtifactEntry, AuthorizationReplayStore, EngineeringRuntimeError, EngineeringSupervisor,
     ExecutionResult, FakeExecutionBackend, PythonCommand,
     PythonCommandRequest, RestrictedDockerBackend, ResourceLimits,
     authorize_execution, validate_artifacts, validate_command,
@@ -29,6 +31,20 @@ def make_task(manifest=None):
 class FakeProvider:
     def generate(self, prompt, model, **kwargs):
         return GenerationResult(model, json.dumps({"analysis": "failure details", "repair_objective": "fix"}), True)
+
+
+class RepairingModel(LocalPythonEngineeringAdapter):
+    def __init__(self):
+        super().__init__(FakeProvider())
+        self.failure_analyses = 0
+
+    def analyze_failure(self, task, failure, cancelled=None):
+        self.failure_analyses += 1
+        return "The first test run failed."
+
+    def propose(self, task, cancelled):
+        from jarvis_core.coding_agents import AgentChange
+        return type("Proposal", (), {"changes": (AgentChange("src/a.py", "def f():\n    return 2\n"),)})()
 
 
 class EngineeringRuntimeTests(unittest.TestCase):
@@ -66,6 +82,30 @@ class EngineeringRuntimeTests(unittest.TestCase):
         self.assertTrue(result[0].simulated)
         with self.assertRaises(EngineeringRuntimeError):
             supervisor.run(task, auth, Event(), lambda _auth: False)
+
+    def test_supervisor_runs_bounded_analysis_repair_and_retest(self):
+        task = make_task()
+        digest = hashlib.sha256(json.dumps(task.capability_manifest, sort_keys=True,
+                                           separators=(",", ":")).encode()).hexdigest()
+        auth = authorize_execution(confirmed=True, task_id="task", principal_id="user", task=task,
+                                   manifest_sha256=digest,
+                                   commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
+                                   expires_monotonic=time.monotonic() + 30)
+        backend = FakeExecutionBackend(ExecutionResult(1, stderr="AssertionError"),
+                                       ExecutionResult(0))
+        model = RepairingModel()
+        with tempfile.TemporaryDirectory() as directory:
+            store = AuthorizationReplayStore(str(Path(directory) / "auth.sqlite"))
+            supervisor = EngineeringSupervisor(model, backend, max_repairs=1,
+                                               replay_store=store)
+            results = supervisor.run(task, auth, Event(), lambda _auth: True)
+            self.assertEqual([result.exit_code for result in results], [1, 0])
+            self.assertTrue(all(result.simulated for result in results))
+            self.assertEqual(model.failure_analyses, 1)
+            self.assertEqual(len(backend.changes), 1)
+            restarted = EngineeringSupervisor(model, backend, replay_store=store)
+            with self.assertRaisesRegex(EngineeringRuntimeError, "authorization_replayed"):
+                restarted.run(task, auth, Event(), lambda _auth: True)
 
     def test_docker_backend_is_fail_closed(self):
         backend = RestrictedDockerBackend("python@sha256:" + "0" * 64)

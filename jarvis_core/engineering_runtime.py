@@ -10,13 +10,15 @@ from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import json
+import os
+import sqlite3
 import re
 import time
 from threading import Event, Lock
 from typing import Protocol
 
 from .coding_agents import AgentTaskInput
-from .python_engineering import LocalPythonEngineeringAdapter
+from .python_engineering import EngineeringModelError, LocalPythonEngineeringAdapter
 
 
 class EngineeringRuntimeError(RuntimeError):
@@ -102,6 +104,47 @@ class FakeExecutionBackend:
         if cancelled.is_set():
             return ExecutionResult(130, cancelled=True)
         return self.results.pop(0) if self.results else ExecutionResult(0)
+
+    def apply_changes(self, task_id: str, changes) -> None:
+        self.changes = tuple(changes)
+
+
+class AuthorizationReplayStore:
+    """SQLite-backed durable one-use authorization receipts."""
+    def __init__(self, database_path: str) -> None:
+        if not isinstance(database_path, str) or not database_path or database_path == ":memory:":
+            raise ValueError("authorization_store_path_invalid")
+        self.database_path = os.path.abspath(database_path)
+        os.makedirs(os.path.dirname(self.database_path), exist_ok=True)
+        connection = sqlite3.connect(self.database_path)
+        try:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS consumed_authorizations ("
+                "digest TEXT PRIMARY KEY, consumed_at REAL NOT NULL, expires_at REAL NOT NULL)"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def consume(self, digest: str, expires_monotonic: float) -> bool:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return False
+        remaining = expires_monotonic - time.monotonic()
+        if remaining <= 0:
+            return False
+        now = time.time()
+        connection = sqlite3.connect(self.database_path, timeout=5)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM consumed_authorizations WHERE expires_at<=?", (now,))
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO consumed_authorizations(digest,consumed_at,expires_at) "
+                "VALUES(?,?,?)", (digest, now, now + remaining),
+            )
+            connection.commit()
+            return cursor.rowcount == 1
+        finally:
+            connection.close()
 
 
 class RestrictedDockerBackend:
@@ -214,13 +257,15 @@ def validate_artifacts(entries: tuple[ArtifactEntry, ...], *, allowed_paths: set
 class EngineeringSupervisor:
     """Bounded fake-verifiable plan/command/repair loop; real backend is opt-in gated."""
     def __init__(self, model: LocalPythonEngineeringAdapter, backend: ExecutionBackend,
-                 *, max_repairs: int = 2, limits: ResourceLimits | None = None) -> None:
+                 *, max_repairs: int = 2, limits: ResourceLimits | None = None,
+                 replay_store: AuthorizationReplayStore | None = None) -> None:
         if type(max_repairs) is not int or not 0 <= max_repairs <= 3:
             raise ValueError("repair_budget_invalid")
         self.model, self.backend, self.max_repairs = model, backend, max_repairs
         self.limits = limits or ResourceLimits()
         self.limits.validate()
         self._consumed_authorizations: set[str] = set()
+        self._replay_store = replay_store
         self._authorization_lock = Lock()
 
     def run(self, task: AgentTaskInput, authorization: ExecutionAuthorization,
@@ -242,9 +287,14 @@ class EngineeringSupervisor:
                     authorization.commands, authorization.expires_monotonic)):
             raise EngineeringRuntimeError("authorization_invalid")
         with self._authorization_lock:
-            if authorization.authorization_sha256 in self._consumed_authorizations:
+            if self._replay_store is not None:
+                fresh = self._replay_store.consume(
+                    authorization.authorization_sha256, authorization.expires_monotonic)
+            else:
+                fresh = authorization.authorization_sha256 not in self._consumed_authorizations
+                self._consumed_authorizations.add(authorization.authorization_sha256)
+            if not fresh:
                 raise EngineeringRuntimeError("authorization_replayed")
-            self._consumed_authorizations.add(authorization.authorization_sha256)
         results: list[ExecutionResult] = []
         attempts = 0
         for command in authorization.commands:
@@ -260,14 +310,48 @@ class EngineeringSupervisor:
                 failure = (result.stdout + "\n" + result.stderr)[:3000]
                 self.model.analyze_failure(task, failure, cancelled)
                 attempts += 1
-                # Code generation must return to the proposal/review flow. The
-                # supervisor never auto-applies a repair or silently reruns it.
-                break
+                if cancelled.is_set() or not permission_check(authorization):
+                    raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+                try:
+                    proposal = self.model.propose(task, cancelled)
+                except EngineeringModelError as exc:
+                    # One bounded format retry is safe because no proposal is
+                    # applied until it passes the exact path/content validator.
+                    if str(exc) not in {"model_output_invalid", "model_output_schema_invalid"}:
+                        raise
+                    if cancelled.is_set() or not permission_check(authorization):
+                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked") from None
+                    proposal = self.model.propose(task, cancelled)
+                if not proposal.changes:
+                    break
+                apply_changes = getattr(self.backend, "apply_changes", None)
+                if not callable(apply_changes):
+                    break
+                entries = tuple(ArtifactEntry(change.relative_path,
+                                              change.new_content.encode("utf-8"))
+                                for change in proposal.changes)
+                allowed_paths = {source.relative_path for source in task.indexed_sources}
+                validate_artifacts(entries, allowed_paths=allowed_paths,
+                                   max_files=50, max_file_bytes=262144,
+                                   max_total_bytes=2 * 1024 * 1024)
+                apply_changes(task.task_id, proposal.changes)
+                source_by_path = {source.relative_path: source for source in task.indexed_sources}
+                for change in proposal.changes:
+                    encoded = change.new_content.encode("utf-8")
+                    previous = source_by_path[change.relative_path]
+                    source_by_path[change.relative_path] = type(previous)(
+                        change.relative_path, hashlib.sha256(encoded).hexdigest(),
+                        change.new_content,
+                    )
+                from dataclasses import replace
+                task = replace(task, indexed_sources=tuple(source_by_path.values()))
+                if cancelled.is_set() or not permission_check(authorization):
+                    raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
         return tuple(results)
 
 
 __all__ = ["ArtifactEntry", "EngineeringRuntimeError", "EngineeringSupervisor",
-           "ExecutionAuthorization", "ExecutionResult", "FakeExecutionBackend",
+           "AuthorizationReplayStore", "ExecutionAuthorization", "ExecutionResult", "FakeExecutionBackend",
            "PythonCommand", "PythonCommandRequest", "ResourceLimits",
            "RestrictedDockerBackend", "authorize_execution", "validate_artifacts",
            "validate_command"]

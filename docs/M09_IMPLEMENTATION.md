@@ -1,12 +1,12 @@
 # M09 — Independent Python Software Engineering
 
-**Status: NO-GO for independent execution and merge.** The branch retains its
-bounded local model adapter for engineering plans and code proposals, and now
-adds fail-closed supervisor contracts, deterministic fake execution, fixed
-Python command identifiers, execution-plan authorization binding, and hostile
-artifact-record validation. No process is launched, no artifact is imported,
-and real execution remains disabled. The required isolation acceptance has not
-passed on this host.
+**Status: NO-GO for merge and product execution enablement.** The branch now
+has a restricted Docker backend and actual synthetic Qwen failure, repair,
+test, and patch-export acceptance in the digest-pinned image. Execution remains
+opt-in at the backend and is not wired into an authenticated Jarvis engineering
+interface. Durable replay receipts and bounded repair are implemented, but
+authenticated approval, independent platform review, and quarantine/promotion
+integration remain incomplete.
 
 ## Baseline and environment
 
@@ -224,3 +224,38 @@ checkout unchanged; reject malicious instructions, stale/replayed authority,
 path escapes, quota excess, cancellation and cleanup faults; run full Python and
 Node regressions; and retain no push, PR, merge, deployment, or automatic
 canonical-repository writes.
+
+## Current implementation and verification (2026-11-28)
+
+The dated sections above record earlier recovery state and are superseded by
+this current verification. `AuthorizationReplayStore` persists consumed
+authorization digests in SQLite across supervisor instances. The supervisor
+checks the trusted permission callback before commands and repairs, performs
+bounded failure analysis and proposal generation, validates proposed artifact
+paths/content, applies through the backend, and reruns only fixed commands.
+
+The opt-in Docker backend uses the pinned image, no mounts/socket, disabled
+network, UID/GID 65532, dropped capabilities, no-new-privileges, read-only root,
+bounded tmpfs and resource limits. It transfers only validated synthetic
+snapshot bytes, executes fixed isolated Python compile/unittest commands, and
+validates archive artifacts without extracting them on the host. Actual tests
+observed the configured containment properties, cancellation of a descendant,
+and container removal. Docker acceptance is not independent review of the
+Windows/WSL2 host boundary.
+
+Actual Qwen 3.5 4B live acceptance passed on 2026-11-28. The plan/proposal-only
+runner generated two files and passed syntax parsing. The end-to-end runner
+produced actual container command exit codes `[0, 1, 0]`: compile passed, the
+initial synthetic unittest failed, Qwen analyzed the failure and generated a
+bounded repair, and the rerun passed. The exact allowed-file patch export was
+validated. Logs are `C:\Temp\jarvis-m09-docker-containment-20261128.log`,
+`C:\Temp\jarvis-m09-live-qwen-proposal-20261128.log`, and
+`C:\Temp\jarvis-m09-live-qwen-docker-20261128.log`.
+
+**Remaining NO-GO gates:** no authenticated engineering API/UI currently
+obtains a real human confirmation, binds it to current repository permission
+and source snapshot, and supplies the durable replay store. Execution grant,
+revocation-to-container termination, quarantine/rollback, approved patch
+promotion, and independent Docker Desktop/WSL2 host review are not integrated
+or accepted. The backend remains opt-in for synthetic acceptance; production
+execution stays disabled. Do not merge M09 or enable product execution yet.
