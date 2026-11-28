@@ -225,6 +225,70 @@ class EngineeringJobServiceTests(unittest.TestCase):
         self.assertEqual(current["state"], "authorized")
         self.assertEqual(current["worker_generation"], 0)
 
+    def test_finish_and_worker_manager_join_watcher_and_exiting_worker_before_return(self):
+        import threading
+        from unittest.mock import patch
+
+        job = self._planned()
+        self.jobs.approve("owner", "workspace", job["id"], job["plan_sha256"])
+        generation, _ = self.jobs.claim("owner", "workspace", job["id"])
+        signal = Event()
+        watcher_entered = Event()
+        watcher_release = Event()
+        original_connection = self.db._connection
+
+        def slow_watcher_connection():
+            if threading.current_thread().name == "jarvis-engineering-job-permission-watch":
+                watcher_entered.set()
+                watcher_release.wait(timeout=3)
+            return original_connection()
+
+        with patch.object(self.db, "_connection", side_effect=slow_watcher_connection):
+            self.jobs.attach_worker(job["id"], generation, signal)
+            watcher = self.jobs._active[job["id"]][4]
+            self.assertTrue(watcher_entered.wait(timeout=2), "watcher did not start polling")
+            finish_done = Event()
+
+            def run_finish():
+                self.jobs.finish(
+                    "owner", "workspace", job["id"], generation,
+                    state="completed", results=[{"exit_code": 0}], cleanup_confirmed=True,
+                )
+                finish_done.set()
+
+            finisher = threading.Thread(target=run_finish, daemon=True)
+            finisher.start()
+            # finish() must wait for the watcher thread to exit and close its DB handle.
+            self.assertFalse(finish_done.wait(timeout=0.1))
+            watcher_release.set()
+            self.assertTrue(finish_done.wait(timeout=3))
+            finisher.join(timeout=2)
+            self.assertFalse(watcher.is_alive())
+
+        # wait_for() and shutdown() must still join a worker thread even after it pops
+        # its concurrency slot from _workers.
+        job2 = self._planned()
+        self.jobs.approve("owner", "workspace", job2["id"], job2["plan_sha256"])
+        runner = EngineeringJobService(self.db, policy=self.policy, execution_enabled=True)
+        workers = EngineeringJobWorkerManager(
+            runner,
+            backend_factory=lambda: object(),
+            model_factory=lambda: LocalPythonEngineeringAdapter(type("P", (), {"timeout": 1})()),
+            max_concurrent_jobs=1,
+        )
+        exiting_release = Event()
+        exiting_thread = threading.Thread(target=lambda: exiting_release.wait(timeout=3), daemon=True)
+        exiting_thread.start()
+        with workers._lock:
+            workers._threads[job2["id"]] = exiting_thread
+        # Not in _workers (simulating post-pop teardown), yet wait_for must not return early.
+        self.assertFalse(workers.wait_for(job2["id"], timeout=0.05))
+        self.assertTrue(exiting_thread.is_alive())
+        exiting_release.set()
+        workers.shutdown(timeout=3)
+        self.assertFalse(exiting_thread.is_alive())
+        self.assertTrue(workers.wait_for(job2["id"], timeout=1))
+
 
 if __name__ == "__main__":
     unittest.main()

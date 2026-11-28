@@ -348,12 +348,13 @@ class EngineeringJobService:
     def attach_worker(self, job_id: str, generation: int, cancel_event: threading.Event,
                       backend: object | None = None) -> None:
         stop = threading.Event()
-        with self._lock:
-            self._active[job_id] = (generation, cancel_event, backend, stop)
-        threading.Thread(
+        watcher = threading.Thread(
             target=self._watch_worker, args=(job_id, generation, cancel_event, stop),
             name="jarvis-engineering-job-permission-watch", daemon=True,
-        ).start()
+        )
+        with self._lock:
+            self._active[job_id] = (generation, cancel_event, backend, stop, watcher)
+        watcher.start()
 
     def _watch_worker(self, job_id: str, generation: int,
                       cancel_event: threading.Event, stop: threading.Event) -> None:
@@ -477,41 +478,46 @@ class EngineeringJobService:
                cleanup_confirmed: bool) -> dict[str, object]:
         if state not in {"completed", "failed", "cancelled"} or type(results) is not list:
             raise ValueError("engineering_result_invalid")
-        with self.db._connection() as connection:
-            self.db._begin(connection)
-            try:
-                row = connection.execute(
-                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
-                    (job_id, principal_id, workspace_id),
-                ).fetchone()
-                if row is None:
-                    raise EngineeringJobError("engineering_job_unavailable")
-                if row["worker_generation"] != generation or row["state"] not in {"running", "cancelling"}:
-                    raise EngineeringJobError("stale_engineering_worker")
-                if row["cancel_requested"] or row["state"] == "cancelling":
-                    state = "cancelled" if cleanup_confirmed else "quarantined"
-                    results = []
-                if not cleanup_confirmed:
-                    state = "quarantined"
-                    results = []
-                connection.execute(
-                    "UPDATE engineering_jobs SET state=?,cleanup_state=?,results_json=?,progress_json=?,updated_at=? WHERE id=? AND worker_generation=?",
-                    (state, "clean" if cleanup_confirmed else "quarantined", _json(results),
-                     _json({"phase": "complete", "percent": 100}), _now(), job_id, generation),
-                )
-                fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
-                self._event(connection, fresh, "job_" + state, {"cleanup_confirmed": str(cleanup_confirmed).lower()})
-                self.db._commit(connection)
-                return self._payload(fresh)
-            except Exception:
-                self.db._rollback(connection)
-                raise
-            finally:
-                with self._lock:
-                    active = self._active.get(job_id)
-                    if active and active[0] == generation:
-                        active[3].set()
-                        self._active.pop(job_id, None)
+        watcher: threading.Thread | None = None
+        try:
+            with self.db._connection() as connection:
+                self.db._begin(connection)
+                try:
+                    row = connection.execute(
+                        "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                        (job_id, principal_id, workspace_id),
+                    ).fetchone()
+                    if row is None:
+                        raise EngineeringJobError("engineering_job_unavailable")
+                    if row["worker_generation"] != generation or row["state"] not in {"running", "cancelling"}:
+                        raise EngineeringJobError("stale_engineering_worker")
+                    if row["cancel_requested"] or row["state"] == "cancelling":
+                        state = "cancelled" if cleanup_confirmed else "quarantined"
+                        results = []
+                    if not cleanup_confirmed:
+                        state = "quarantined"
+                        results = []
+                    connection.execute(
+                        "UPDATE engineering_jobs SET state=?,cleanup_state=?,results_json=?,progress_json=?,updated_at=? WHERE id=? AND worker_generation=?",
+                        (state, "clean" if cleanup_confirmed else "quarantined", _json(results),
+                         _json({"phase": "complete", "percent": 100}), _now(), job_id, generation),
+                    )
+                    fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
+                    self._event(connection, fresh, "job_" + state, {"cleanup_confirmed": str(cleanup_confirmed).lower()})
+                    self.db._commit(connection)
+                    return self._payload(fresh)
+                except Exception:
+                    self.db._rollback(connection)
+                    raise
+        finally:
+            with self._lock:
+                active = self._active.get(job_id)
+                if active and active[0] == generation:
+                    active[3].set()
+                    watcher = active[4] if len(active) > 4 else None
+                    self._active.pop(job_id, None)
+            if watcher is not None and watcher is not threading.current_thread():
+                watcher.join(timeout=5.0)
 
     def cancel(self, principal_id: str, workspace_id: str, job_id: str,
                reason: str = "user_cancelled") -> dict[str, object]:
@@ -805,6 +811,7 @@ class EngineeringJobWorkerManager:
         self._max_concurrent_jobs = max_concurrent_jobs
         self._lock = threading.RLock()
         self._workers: dict[str, tuple[threading.Thread, str, str]] = {}
+        self._threads: dict[str, threading.Thread] = {}
         self._closing = False
 
     @property
@@ -833,6 +840,9 @@ class EngineeringJobWorkerManager:
                 raise EngineeringJobError("engineering_job_already_running")
             if len(self._workers) >= self._max_concurrent_jobs:
                 raise EngineeringJobError("engineering_worker_busy")
+            for finished_id, finished_thread in list(self._threads.items()):
+                if finished_id not in self._workers and not finished_thread.is_alive():
+                    self._threads.pop(finished_id, None)
             thread = threading.Thread(
                 target=self._run_worker,
                 args=(principal_id, workspace_id, job_id),
@@ -840,6 +850,7 @@ class EngineeringJobWorkerManager:
                 daemon=True,
             )
             self._workers[job_id] = (thread, principal_id, workspace_id)
+            self._threads[job_id] = thread
             active_count = len(self._workers)
         thread.start()
         return {"job_id": job_id, "dispatched": True, "active_workers": active_count}
@@ -860,23 +871,41 @@ class EngineeringJobWorkerManager:
 
     def wait_for(self, job_id: str, timeout: float = 10.0) -> bool:
         with self._lock:
-            entry = self._workers.get(job_id)
-        if entry is None:
+            thread = self._threads.get(job_id)
+            if thread is None:
+                entry = self._workers.get(job_id)
+                thread = entry[0] if entry is not None else None
+        if thread is None:
             return True
-        entry[0].join(timeout=timeout)
-        return not entry[0].is_alive()
+        if thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        if not thread.is_alive():
+            with self._lock:
+                if self._threads.get(job_id) is thread and job_id not in self._workers:
+                    self._threads.pop(job_id, None)
+            return True
+        return False
 
     def shutdown(self, timeout: float = 5.0) -> None:
+        deadline = __import__("time").monotonic() + max(0.0, timeout)
         with self._lock:
             self._closing = True
             active = list(self._workers.items())
+            threads = list(self._threads.items())
         for job_id, (_thread, principal_id, workspace_id) in active:
             try:
                 self.service.cancel(principal_id, workspace_id, job_id, reason="user_cancelled")
             except Exception:
                 pass
-        for _job_id, (thread, _principal_id, _workspace_id) in active:
-            thread.join(timeout=timeout)
+        for job_id, thread in threads:
+            if thread is threading.current_thread():
+                continue
+            remaining = max(0.0, deadline - __import__("time").monotonic())
+            thread.join(timeout=remaining)
+            if not thread.is_alive():
+                with self._lock:
+                    if self._threads.get(job_id) is thread and job_id not in self._workers:
+                        self._threads.pop(job_id, None)
 
 
 __all__ = ["EngineeringJobError", "EngineeringJobService", "EngineeringJobWorkerManager"]
