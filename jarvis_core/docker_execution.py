@@ -345,7 +345,7 @@ class RestrictedDockerBackend:
             if limits != self._limits:
                 raise EngineeringRuntimeError("execution_limits_changed")
         if cancelled.is_set():
-            self._kill(container_id)
+            self.close(task.task_id, quarantine=True)
             return ExecutionResult(130, cancelled=True, simulated=False)
         if request.command is PythonCommand.COMPILE:
             source_path = request.arguments[0]
@@ -392,15 +392,15 @@ class RestrictedDockerBackend:
             while process.poll() is None:
                 if cancelled.is_set():
                     reason = "cancelled"
-                    self._kill(container_id)
+                    self.close(task.task_id, quarantine=True)
                     break
                 if overflow.is_set():
                     reason = "output_limit"
-                    self._kill(container_id)
+                    self.close(task.task_id, quarantine=True)
                     break
                 if time.monotonic() >= deadline:
                     reason = "timeout"
-                    self._kill(container_id)
+                    self.close(task.task_id, quarantine=True)
                     break
                 time.sleep(0.05)
             try:
@@ -521,6 +521,22 @@ class RestrictedDockerBackend:
             # terminate the container and all its namespace processes.
             pass
 
+    def _verify_container_absent(self, container_id: str, timeout: float) -> bool:
+        """Return true only when the exact owned container ID no longer exists."""
+        try:
+            result = subprocess.run(
+                [self.docker, "inspect", container_id], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=max(0.1, timeout), check=False,
+                env=self._docker_env(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if result.returncode == 0:
+            return False
+        diagnostic = result.stderr.decode("utf-8", "replace").casefold()
+        return (result.returncode == 1 and container_id.casefold() in diagnostic
+                and ("no such object" in diagnostic or "no such container" in diagnostic))
+
     def close(self, task_id: str, *, quarantine: bool = False) -> None:
         """Kill and remove only the inspected task-labeled container.
 
@@ -535,6 +551,7 @@ class RestrictedDockerBackend:
             if quarantine:
                 self._quarantined_task_ids.add(task_id)
             container_id = self._container_id
+            deadline = time.monotonic() + 10.0
             try:
                 raw = self._cli(["inspect", container_id], output_limit=64 * 1024)
                 record = json.loads(raw.decode("utf-8"))[0]
@@ -549,12 +566,16 @@ class RestrictedDockerBackend:
             except EngineeringRuntimeError:
                 self._quarantined_task_ids.add(task_id)
                 raise
-            self._kill(container_id)
             try:
-                self._cli(["rm", "-f", container_id], timeout=15, output_limit=4096)
+                self._cli(["rm", "-f", container_id],
+                          timeout=max(0.1, min(8.0, deadline - time.monotonic())),
+                          output_limit=4096)
             except EngineeringRuntimeError:
                 self._quarantined_task_ids.add(task_id)
                 raise EngineeringRuntimeError("container_cleanup_failed") from None
+            if not self._verify_container_absent(container_id, deadline - time.monotonic()):
+                self._quarantined_task_ids.add(task_id)
+                raise EngineeringRuntimeError("container_termination_unconfirmed")
             self._container_id = None
             self._task_id = None
             self._task_label_digest = None

@@ -144,16 +144,26 @@ class DockerExecutionAcceptanceTests(unittest.TestCase):
         worker = Thread(target=execute)
         worker.start()
         deadline = time.monotonic() + 10
+        child_pid = None
         while time.monotonic() < deadline:
             try:
                 files = self.backend.export_artifacts(task.task_id)
                 pid_file = next((x for x in files if x.path == "child.pid"), None)
-                if pid_file:
-                    break
+                raw_pid = pid_file.content.decode("ascii").strip() if pid_file else ""
+                if raw_pid.isdigit() and 1 < int(raw_pid) < 2**31:
+                    candidate = int(raw_pid)
+                    try:
+                        self.backend._cli(["exec", report.container_id, "python", "-I", "-c",
+                                           "import os,sys; os.kill(int(sys.argv[1]),0)", raw_pid],
+                                          timeout=3)
+                        child_pid = candidate
+                        break
+                    except EngineeringRuntimeError:
+                        pass
             except EngineeringRuntimeError:
                 pass
             time.sleep(0.2)
-        else:
+        if child_pid is None:
             self.fail("synthetic child process did not start")
         top = None
         descendant_pids = []
@@ -167,6 +177,9 @@ class DockerExecutionAcceptanceTests(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertGreaterEqual(len(descendant_pids), 3, top.stdout)
+        self.backend._cli(["exec", report.container_id, "python", "-I", "-c",
+                           "import os,sys; os.kill(int(sys.argv[1]),0)", str(child_pid)],
+                          timeout=5)
         cancel_started = time.monotonic()
         cancelled.set()
         worker.join(timeout=12)
@@ -177,19 +190,28 @@ class DockerExecutionAcceptanceTests(unittest.TestCase):
         inspect = subprocess.run(["docker", "inspect", report.container_id,
                                   "--format", "{{.State.Status}}"],
                                  capture_output=True, text=True, timeout=5, check=False)
-        self.assertNotEqual(inspect.stdout.strip(), "running")
-        self.backend.close(task.task_id, quarantine=True)
-        for pid in descendant_pids:
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                alive = subprocess.run(["wsl", "-d", "docker-desktop", "--", "sh", "-c",
-                                        f"test -e /proc/{pid}"],
-                                       capture_output=True, timeout=5, check=False)
-                if alive.returncode != 0:
-                    break
-                time.sleep(0.1)
-            self.assertNotEqual(alive.returncode, 0,
-                                f"container process {pid} survived cancellation bound")
+        self.assertNotEqual(inspect.returncode, 0,
+                            "cancelled task container and its process namespace still exist")
+        task_label = hashlib.sha256(task.task_id.encode()).hexdigest()
+        remaining = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", "label=com.jarvis.m09.owner=jarvis",
+             "--filter", f"label=com.jarvis.m09.task={task_label}"],
+            capture_output=True, text=True, timeout=5, check=True)
+        self.assertEqual(remaining.stdout.strip(), "",
+                         "owned task container remained after cancellation")
+
+    def test_cancellation_already_set_removes_container_before_return(self):
+        task = _task()
+        report = self.backend.start(task, self.limits)
+        cancelled = Event()
+        cancelled.set()
+        result = self.backend.execute(
+            task, PythonCommandRequest(PythonCommand.UNITTEST), self.limits, cancelled)
+        self.assertTrue(result.cancelled)
+        self.assertIn(task.task_id, self.backend._quarantined_task_ids)
+        inspection = subprocess.run(["docker", "inspect", report.container_id],
+                                    capture_output=True, timeout=5, check=False)
+        self.assertNotEqual(inspection.returncode, 0, "cancelled container still exists")
 
     def test_cleanup_failure_retains_owned_container_and_quarantines_task(self):
         task_id = "cleanup-task"
