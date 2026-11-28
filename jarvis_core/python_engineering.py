@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from threading import Event
+import ast
 import hashlib
 import json
 from typing import Any
 
+from .answer_validation import check_python_syntax_only
 from .coding_agents import AgentChange, AgentProposal, AgentTaskInput, CodingTaskService
 from .model_provider import ModelProvider, ProviderError
 
@@ -239,7 +241,115 @@ class LocalPythonEngineeringAdapter:
         return _bounded_text(value["analysis"], 4000, "failure_analysis_invalid")
 
 
+@dataclass(frozen=True)
+class StaticPythonAnalysis:
+    """Non-executing AST-based analysis of a Python source file."""
+
+    relative_path: str
+    syntax_valid: bool
+    syntax_error: str | None
+    imports: tuple[str, ...]
+    classes: tuple[str, ...]
+    functions: tuple[str, ...]
+    call_targets: tuple[str, ...]
+    unsupported_assumptions: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "relative_path": self.relative_path,
+            "syntax_valid": self.syntax_valid,
+            "syntax_error": self.syntax_error,
+            "imports": list(self.imports),
+            "classes": list(self.classes),
+            "functions": list(self.functions),
+            "call_targets": list(self.call_targets),
+            "unsupported_assumptions": list(self.unsupported_assumptions),
+        }
+
+
+def analyze_python_source(source_text: str, relative_path: str = "<snippet>") -> StaticPythonAnalysis:
+    """Parse Python source statically via AST to trace symbols, imports, and call flow.
+
+    Never executes code. Explicitly notes static-analysis limitations.
+    """
+    ok, err = check_python_syntax_only(source_text)
+    if not ok:
+        return StaticPythonAnalysis(
+            relative_path=relative_path,
+            syntax_valid=False,
+            syntax_error=err,
+            imports=(),
+            classes=(),
+            functions=(),
+            call_targets=(),
+            unsupported_assumptions=("Source failed static AST parsing; call flow and runtime behavior are unknown.",),
+        )
+    tree = ast.parse(source_text)
+    imports: list[str] = []
+    classes: list[str] = []
+    functions: list[str] = []
+    calls: list[str] = []
+    assumptions: list[str] = [
+        "Static AST inspection verifies syntax and declared symbols only; runtime behavior is unexecuted.",
+    ]
+    has_dynamic_eval = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                imports.append(f"{mod}.{alias.name}" if mod else alias.name)
+        elif isinstance(node, ast.ClassDef):
+            classes.append(node.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.append(node.name)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                calls.append(node.func.id)
+                if node.func.id in {"eval", "exec", "__import__", "getattr"}:
+                    has_dynamic_eval = True
+            elif isinstance(node.func, ast.Attribute):
+                calls.append(node.func.attr)
+    if has_dynamic_eval:
+        assumptions.append("Dynamic dispatch or eval/exec/getattr detected; static call graph is incomplete.")
+    return StaticPythonAnalysis(
+        relative_path=relative_path,
+        syntax_valid=True,
+        syntax_error=None,
+        imports=tuple(dict.fromkeys(imports))[:100],
+        classes=tuple(dict.fromkeys(classes))[:100],
+        functions=tuple(dict.fromkeys(functions))[:100],
+        call_targets=tuple(dict.fromkeys(calls))[:100],
+        unsupported_assumptions=tuple(assumptions),
+    )
+
+
+def validate_proposed_python_changes(proposal: AgentProposal) -> dict[str, Any]:
+    """Validate syntax of proposed Python edits without executing them."""
+    checked: list[dict[str, Any]] = []
+    all_valid = True
+    for change in proposal.changes:
+        if change.relative_path.endswith(".py"):
+            ok, err = check_python_syntax_only(change.new_content)
+            if not ok:
+                all_valid = False
+            checked.append({
+                "path": change.relative_path,
+                "syntax_valid": ok,
+                "syntax_error": err,
+                "functional_correctness_verified": False,
+            })
+    return {
+        "all_python_syntax_valid": all_valid,
+        "functional_correctness_verified": False,
+        "checked_files": checked,
+    }
+
+
 __all__ = [
     "DEFAULT_ENGINEERING_MODEL", "ENGINEERING_MODELS", "EngineeringModelError",
-    "EngineeringPlan", "LocalPythonEngineeringAdapter",
+    "EngineeringPlan", "LocalPythonEngineeringAdapter", "StaticPythonAnalysis",
+    "analyze_python_source", "validate_proposed_python_changes",
 ]
