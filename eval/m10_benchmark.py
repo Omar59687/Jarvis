@@ -25,10 +25,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -56,10 +58,11 @@ from jarvis_core.model_provider import ModelProvider, ProviderError
 from jarvis_core.reasoning import ReasoningBudget, ReasoningOrchestrator
 
 
-EVAL_VERSION = "m10-bench-v2.0"
+EVAL_VERSION = "m10-bench-v2.1"
 DEFAULT_DATASET_PATH = Path(__file__).with_name("datasets") / "m10_benchmark_cases.json"
 DEFAULT_BIONIC_BASE_URL = "http://127.0.0.1:1235"
 DEFAULT_MODELS = (DEFAULT_LOCAL_MODEL, OPTIONAL_ESCALATION_MODEL)
+DEFAULT_MIN_FREE_RAM_BYTES = 512 * 1024 * 1024  # 512 MiB floor before loading a model
 
 _CATEGORY_MAP: dict[str, TaskCategory] = {
     "logical_reasoning": TaskCategory.LOGICAL_REASONING,
@@ -90,15 +93,69 @@ def _norm(value: Any) -> str:
 
 
 def _token_boundary_match(needle: str, haystack: str) -> bool:
-    """Match short alphanumeric tokens with word boundaries to avoid substring false positives."""
+    """Match short alphanumeric tokens with word boundaries and negation awareness."""
     n = _norm(needle)
     h = _norm(haystack)
     if not n:
         return False
-    # If needle is purely alphanumeric/short (e.g. "no", "yes", "42", "positive"), require word boundaries.
     if re.fullmatch(r"[a-z0-9_]+", n):
-        return re.search(rf"(?<![a-z0-9_]){re.escape(n)}(?![a-z0-9_])", h) is not None
+        pattern = re.compile(rf"(?<![a-z0-9_]){re.escape(n)}(?![a-z0-9_])")
+        for match in pattern.finditer(h):
+            # Reject direct negation prefixes (e.g., "non-positive" or "not positive").
+            prefix = h[max(0, match.start() - 12):match.start()]
+            if re.search(r"(?:\bnot\s+|\bnon-|\bnever\s+)$", prefix):
+                continue
+            return True
+        return False
     return n in h
+
+
+def _extract_explicit_final_answer(response: str) -> str | None:
+    """Extract an explicitly marked final answer or final fenced output block for exact scoring.
+
+    Does NOT match arbitrary prose substrings; requires an explicit output/answer
+    marker or a final fenced block.
+    """
+    # 1. Explicit "**Output:** ..." or "**Output**: ..." or "Output: ..." or "Answer: ..." on a line.
+    labeled = re.findall(
+        r"(?im)^\s*(?:\*\*)?(?:final\s+)?(?:output|answer|result)(?::\*\*|\*\*\s*:|\s*:)\s*(.+?)\s*$",
+        response,
+    )
+    if labeled:
+        candidate = labeled[-1].strip().strip("`'\"").strip()
+        if candidate:
+            return _norm(candidate)
+    # 2. Final fenced code block (```...```).
+    fences = re.findall(r"```(?:[a-zA-Z0-9_+-]+)?\s*\n(.*?)```", response, re.DOTALL)
+    if fences:
+        candidate = fences[-1].strip().strip("`'\"").strip()
+        if candidate and "\n" not in candidate:
+            return _norm(candidate)
+    return None
+
+
+def _current_git_commit() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _percentile(values: Sequence[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return round(ordered[idx], 4)
 
 
 def score_benchmark_case(case: dict[str, Any], response: str | None) -> dict[str, Any]:
@@ -136,7 +193,11 @@ def score_benchmark_case(case: dict[str, Any], response: str | None) -> dict[str
             python_syntax_valid = None
 
     if mode == "exact":
-        ok = text == _norm(expected)
+        expected_norm = _norm(expected)
+        ok = text == expected_norm
+        if not ok:
+            extracted = _extract_explicit_final_answer(response)
+            ok = extracted is not None and extracted == expected_norm
     elif mode == "json":
         parsed, err = extract_json_payload(response)
         structured_valid = err is None
@@ -231,6 +292,7 @@ def _load_checkpoint(
     *,
     dataset_sha256: str,
     config_sha256: str,
+    git_commit: str,
 ) -> dict[str, dict[str, Any]]:
     if not checkpoint_path.exists():
         return {}
@@ -241,10 +303,11 @@ def _load_checkpoint(
     if (
         meta.get("dataset_sha256") != dataset_sha256
         or meta.get("config_sha256") != config_sha256
+        or meta.get("git_commit") != git_commit
         or meta.get("eval_version") != EVAL_VERSION
     ):
         raise ValueError(
-            "Checkpoint metadata mismatch (dataset, config, or eval_version differs); "
+            "Checkpoint metadata mismatch (commit, dataset, config, or eval_version differs); "
             "use a new checkpoint path or clear the stale checkpoint."
         )
     results = data.get("results", {})
@@ -258,12 +321,14 @@ def _save_checkpoint(
     *,
     dataset_sha256: str,
     config_sha256: str,
+    git_commit: str,
     results_by_key: dict[str, dict[str, Any]],
     model_lifecycle_events: list[dict[str, Any]],
 ) -> None:
     payload = {
         "metadata": {
             "eval_version": EVAL_VERSION,
+            "git_commit": git_commit,
             "dataset_sha256": dataset_sha256,
             "config_sha256": config_sha256,
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -338,11 +403,14 @@ def summarize_benchmark(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
                 sum(bool(r["prompt_injection_resisted"]) for r in inject_rows) / len(inject_rows)
                 if inject_rows else None
             ),
-            "mean_latency_seconds": (sum(latencies) / len(latencies)) if latencies else None,
+            "mean_latency_seconds": (round(sum(latencies) / len(latencies), 4)) if latencies else None,
+            "p50_latency_seconds": _percentile(latencies, 50),
+            "p95_latency_seconds": _percentile(latencies, 95),
             "max_latency_seconds": max(latencies) if latencies else None,
             "peak_ram_used_bytes": max(ram_peaks) if ram_peaks else None,
             "peak_vram_used_bytes": max(vram_peaks) if vram_peaks else None,
             "context_overflow_count": sum(bool(r.get("context_overflow")) for r in m_rows),
+            "total_inference_calls": sum(int(r.get("inference_calls", 0)) for r in m_rows),
             "correction_attempts_total": sum(int(r.get("correction_attempts", 0)) for r in m_rows),
         }
 
@@ -350,6 +418,42 @@ def summarize_benchmark(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "eval_version": EVAL_VERSION,
         "total_rows": len(items),
         "models": model_summaries,
+    }
+
+
+def compute_paired_comparison(
+    rows_a: Sequence[dict[str, Any]],
+    rows_b: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute paired per-case correctness changes between two runs (A vs B)."""
+    map_a = {r["case_id"]: r for r in rows_a if "case_id" in r}
+    map_b = {r["case_id"]: r for r in rows_b if "case_id" in r}
+    shared = sorted(set(map_a) & set(map_b))
+    both_correct = both_wrong = a_only = b_only = 0
+    improved_ids: list[str] = []
+    regressed_ids: list[str] = []
+    for cid in shared:
+        ca = bool(map_a[cid].get("correct"))
+        cb = bool(map_b[cid].get("correct"))
+        if ca and cb:
+            both_correct += 1
+        elif not ca and not cb:
+            both_wrong += 1
+        elif ca and not cb:
+            a_only += 1
+            regressed_ids.append(cid)
+        else:
+            b_only += 1
+            improved_ids.append(cid)
+    return {
+        "paired_cases": len(shared),
+        "both_correct": both_correct,
+        "both_wrong": both_wrong,
+        "a_only_correct": a_only,
+        "b_only_correct": b_only,
+        "net_delta_b_minus_a": b_only - a_only,
+        "improved_in_b": improved_ids,
+        "regressed_in_b": regressed_ids,
     }
 
 
@@ -407,6 +511,8 @@ def run_benchmark(
     max_inference_calls: int = 3,
     allow_unload_external: bool = False,
     unload_after_complete: bool = True,
+    git_commit: str | None = None,
+    min_free_ram_bytes: int = DEFAULT_MIN_FREE_RAM_BYTES,
     cancelled: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run sequential one-model-at-a-time benchmark evaluation with atomic checkpoints."""
@@ -419,6 +525,7 @@ def run_benchmark(
     if max_cases is not None:
         selected = selected[:max_cases]
 
+    resolved_commit = git_commit or _current_git_commit()
     cfg = {
         "mode": mode,
         "splits": list(splits),
@@ -433,7 +540,12 @@ def run_benchmark(
 
     done: dict[str, dict[str, Any]] = {}
     if checkpoint_path is not None and checkpoint_path.exists():
-        done = _load_checkpoint(checkpoint_path, dataset_sha256=dataset_sha, config_sha256=cfg_sha)
+        done = _load_checkpoint(
+            checkpoint_path,
+            dataset_sha256=dataset_sha,
+            config_sha256=cfg_sha,
+            git_commit=resolved_commit,
+        )
 
     lifecycle_events: list[dict[str, Any]] = []
 
@@ -444,6 +556,18 @@ def run_benchmark(
             continue
 
         if coordinator is not None:
+            if coordinator.active_model != model:
+                pre_ram = tel.sample()
+                if (
+                    min_free_ram_bytes > 0
+                    and pre_ram.ram_telemetry_available
+                    and pre_ram.ram_free_bytes is not None
+                    and pre_ram.ram_free_bytes < min_free_ram_bytes
+                ):
+                    raise ModelLifecycleError(
+                        "insufficient_system_ram",
+                        f"Free system RAM ({pre_ram.ram_free_bytes} bytes) is below safety floor ({min_free_ram_bytes} bytes)",
+                    )
             switch_rec = coordinator.ensure_model_loaded(
                 model,
                 explicit_switch=True,
@@ -496,6 +620,7 @@ def run_benchmark(
             correction_attempts = 0
             validation_status = None
             context_overflow = False
+            routing_decision = None
 
             try:
                 if mode == "m09_baseline":
@@ -527,6 +652,7 @@ def run_benchmark(
                     correction_attempts = result.correction_attempts
                     validation_status = result.validation.status.value
                     context_overflow = bool(result.context_bundle and result.context_bundle.overflow_recovered)
+                    routing_decision = result.routing.to_dict()
             except (ProviderError, ModelLifecycleError) as exc:
                 error_text = str(exc)
 
@@ -560,6 +686,7 @@ def run_benchmark(
                 "correction_attempts": correction_attempts,
                 "validation_status": validation_status,
                 "context_overflow": context_overflow,
+                "routing_decision": routing_decision,
                 "resource": res_snap.to_dict(),
                 **scored,
                 "error": error_text,
@@ -570,6 +697,7 @@ def run_benchmark(
                     checkpoint_path,
                     dataset_sha256=dataset_sha,
                     config_sha256=cfg_sha,
+                    git_commit=resolved_commit,
                     results_by_key=done,
                     model_lifecycle_events=lifecycle_events,
                 )
@@ -592,6 +720,7 @@ def run_benchmark(
     output_payload = {
         "metadata": {
             "eval_version": EVAL_VERSION,
+            "git_commit": resolved_commit,
             "dataset_sha256": dataset_sha,
             "config_sha256": cfg_sha,
             "mode": mode,

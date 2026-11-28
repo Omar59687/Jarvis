@@ -13,6 +13,7 @@ import unittest
 from eval.m10_benchmark import (
     DEFAULT_DATASET_PATH,
     atomic_write_json,
+    compute_paired_comparison,
     load_benchmark_cases,
     run_benchmark,
     score_benchmark_case,
@@ -424,9 +425,25 @@ class BenchmarkIntegrationTests(unittest.TestCase):
         self.assertEqual(len({c["category"] for c in cases}), 9)
         self.assertEqual(len(digest), 64)
 
-        # Hardened word-boundary: "know" must NOT match expected "no"!
+        # Hardened word-boundary + negation guard: "know" must NOT match "no", "non-positive" must NOT match "positive".
         self.assertFalse(score_benchmark_case({"expected": "no", "scoring": {"mode": "contains"}, "category": "logical_reasoning"}, "I know the answer is yes")["correct"])
         self.assertTrue(score_benchmark_case({"expected": "no", "scoring": {"mode": "contains"}, "category": "logical_reasoning"}, "No, it is not certain.")["correct"])
+        self.assertFalse(score_benchmark_case({"expected": "positive", "scoring": {"mode": "contains"}, "category": "source_code_comprehension"}, "It sums non-positive values only.")["correct"])
+
+        # Exact mode extracts explicit Output / final fenced block, never arbitrary prose substrings.
+        rev_case = {"expected": "ab", "scoring": {"mode": "exact"}, "category": "python_reverse_engineering"}
+        self.assertTrue(score_benchmark_case(rev_case, "Step 1...\n**Output:** `ab`")["correct"])
+        self.assertTrue(score_benchmark_case(rev_case, "Reasoning...\n```\nab\n```")["correct"])
+        self.assertFalse(score_benchmark_case(rev_case, "The string contains ab somewhere in prose")["correct"])
+        self.assertFalse(score_benchmark_case(rev_case, "**Output:** `a1b2`")["correct"])
+
+        # Paired comparison and p50/p95 latency metrics.
+        paired = compute_paired_comparison(
+            [{"case_id": "1", "correct": True}, {"case_id": "2", "correct": False}],
+            [{"case_id": "1", "correct": True}, {"case_id": "2", "correct": True}],
+        )
+        self.assertEqual(paired["net_delta_b_minus_a"], 1)
+        self.assertEqual(paired["improved_in_b"], ["2"])
 
         # Syntactically invalid Python code must fail coding case even if keyword appears.
         bad_code = score_benchmark_case(
