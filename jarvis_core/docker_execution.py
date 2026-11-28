@@ -172,6 +172,8 @@ class RestrictedDockerBackend:
         self._allowed_paths: set[str] = set()
         self._limits: ResourceLimits | None = None
         self._last_report: DockerContainmentReport | None = None
+        self._task_label_digest: str | None = None
+        self._quarantined_task_ids: set[str] = set()
 
     @staticmethod
     def _docker_env() -> dict[str, str]:
@@ -216,11 +218,17 @@ class RestrictedDockerBackend:
         if not isinstance(values, list) or self.image not in values:
             raise EngineeringRuntimeError("container_image_digest_mismatch")
 
-    def _inspect_and_validate(self, container_id: str, limits: ResourceLimits) -> DockerContainmentReport:
+    def _inspect_and_validate(self, container_id: str, limits: ResourceLimits,
+                              task_id: str) -> DockerContainmentReport:
         raw = self._cli(["inspect", container_id], output_limit=64 * 1024)
         try:
             record = json.loads(raw.decode("utf-8"))[0]
             config, host = record["Config"], record["HostConfig"]
+            labels = config.get("Labels") or {}
+            expected_label = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+            if (labels.get("com.jarvis.m09.owner") != "jarvis"
+                    or labels.get("com.jarvis.m09.task") != expected_label):
+                raise EngineeringRuntimeError("container_ownership_unverified")
             mounts = record.get("Mounts", [])
             binds = tuple(m["Source"] for m in mounts if m.get("Type") == "bind")
             tmpfs = host.get("Tmpfs", {})
@@ -268,11 +276,16 @@ class RestrictedDockerBackend:
                 raise EngineeringRuntimeError("real_execution_disabled")
             if self._container_id is not None:
                 raise EngineeringRuntimeError("docker_backend_busy")
+            if task.task_id in self._quarantined_task_ids:
+                raise EngineeringRuntimeError("task_environment_quarantined")
             archive = _validate_snapshot(task)
             self._check_image()
             name = CONTAINER_NAME_PREFIX + uuid4().hex
             command = [
                 "create", "--name", name, "--network", "none",
+                "--label", "com.jarvis.m09.owner=jarvis",
+                "--label", "com.jarvis.m09.task=" + hashlib.sha256(
+                    task.task_id.encode("utf-8")).hexdigest(),
                 "--memory", str(limits.memory_bytes), "--memory-swap", str(limits.memory_bytes),
                 "--cpus", "1", "--pids-limit", str(limits.process_count),
                 "--ulimit", f"cpu={limits.cpu_seconds}:{limits.cpu_seconds}",
@@ -290,9 +303,10 @@ class RestrictedDockerBackend:
             if not re.fullmatch(r"[0-9a-f]{64}", container_id):
                 raise EngineeringRuntimeError("container_create_invalid")
             self._container_id, self._task_id, self._limits = container_id, task.task_id, limits
+            self._task_label_digest = hashlib.sha256(task.task_id.encode("utf-8")).hexdigest()
             self._allowed_paths = {s.relative_path for s in task.indexed_sources}
             try:
-                self._last_report = self._inspect_and_validate(container_id, limits)
+                self._last_report = self._inspect_and_validate(container_id, limits, task.task_id)
                 self._cli(["start", container_id], timeout=30, output_limit=4096)
                 self._import_archive(container_id, archive)
                 return self._last_report
@@ -508,23 +522,46 @@ class RestrictedDockerBackend:
             pass
 
     def close(self, task_id: str, *, quarantine: bool = False) -> None:
-        """Kill and remove container; quarantine is a state label, never a host artifact."""
+        """Kill and remove only the inspected task-labeled container.
+
+        A failed inspection/removal retains the container identity and marks
+        the task quarantined so callers cannot silently recycle its backend.
+        """
         with self._lock:
             if self._container_id is None:
                 return
             if self._task_id != task_id:
                 raise EngineeringRuntimeError("execution_container_task_mismatch")
+            if quarantine:
+                self._quarantined_task_ids.add(task_id)
             container_id = self._container_id
+            try:
+                raw = self._cli(["inspect", container_id], output_limit=64 * 1024)
+                record = json.loads(raw.decode("utf-8"))[0]
+                labels = record.get("Config", {}).get("Labels") or {}
+                if (labels.get("com.jarvis.m09.owner") != "jarvis"
+                        or labels.get("com.jarvis.m09.task") != self._task_label_digest):
+                    self._quarantined_task_ids.add(task_id)
+                    raise EngineeringRuntimeError("container_ownership_unverified")
+            except (ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError):
+                self._quarantined_task_ids.add(task_id)
+                raise EngineeringRuntimeError("container_cleanup_unverified") from None
+            except EngineeringRuntimeError:
+                self._quarantined_task_ids.add(task_id)
+                raise
             self._kill(container_id)
             try:
                 self._cli(["rm", "-f", container_id], timeout=15, output_limit=4096)
-            finally:
-                self._container_id = None
-                self._task_id = None
-                self._allowed_paths = set()
-                self._limits = None
-                if quarantine:
-                    self._last_report = None
+            except EngineeringRuntimeError:
+                self._quarantined_task_ids.add(task_id)
+                raise EngineeringRuntimeError("container_cleanup_failed") from None
+            self._container_id = None
+            self._task_id = None
+            self._task_label_digest = None
+            self._allowed_paths = set()
+            self._limits = None
+            if quarantine:
+                self._last_report = None
 
 
 def _build_archive(entries: tuple[ArtifactEntry, ...]) -> bytes:

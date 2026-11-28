@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+from threading import Thread
 import time
 import unittest
 
@@ -67,6 +68,32 @@ class EngineeringRuntimeTests(unittest.TestCase):
                                 commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
                                 expires_monotonic=time.monotonic() + 30)
 
+    def test_authorization_binds_exact_source_and_resource_limits(self):
+        from dataclasses import replace
+        from jarvis_core.coding_agents import IndexedSourceInput
+
+        task = make_task()
+        digest = hashlib.sha256(json.dumps(task.capability_manifest, sort_keys=True,
+                                           separators=(",", ":")).encode()).hexdigest()
+        limits = ResourceLimits(memory_bytes=256 * 1024 * 1024)
+        auth = authorize_execution(confirmed=True, task_id="task", principal_id="user", task=task,
+                                   manifest_sha256=digest,
+                                   commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
+                                   expires_monotonic=time.monotonic() + 30, limits=limits)
+        changed_content = "def f():\n    return 2\n"
+        changed = replace(task, indexed_sources=(IndexedSourceInput(
+            "src/a.py", hashlib.sha256(changed_content.encode()).hexdigest(), changed_content),))
+        backend = FakeExecutionBackend(ExecutionResult(0))
+        supervisor = EngineeringSupervisor(LocalPythonEngineeringAdapter(FakeProvider()), backend,
+                                           limits=limits)
+        with self.assertRaisesRegex(EngineeringRuntimeError, "authorization_snapshot_mismatch"):
+            supervisor.run(changed, auth, Event(), lambda _auth: True)
+        mismatched_limits = EngineeringSupervisor(
+            LocalPythonEngineeringAdapter(FakeProvider()), backend,
+            limits=ResourceLimits(memory_bytes=512 * 1024 * 1024))
+        with self.assertRaisesRegex(EngineeringRuntimeError, "authorization_snapshot_mismatch"):
+            mismatched_limits.run(task, auth, Event(), lambda _auth: True)
+
     def test_fake_supervisor_and_permission_revocation(self):
         task = make_task()
         digest = hashlib.sha256(json.dumps(task.capability_manifest, sort_keys=True,
@@ -106,6 +133,50 @@ class EngineeringRuntimeTests(unittest.TestCase):
             restarted = EngineeringSupervisor(model, backend, replay_store=store)
             with self.assertRaisesRegex(EngineeringRuntimeError, "authorization_replayed"):
                 restarted.run(task, auth, Event(), lambda _auth: True)
+
+    def test_permission_revocation_during_execution_cancels_before_success_publication(self):
+        from threading import Event as ThreadEvent
+
+        task = make_task()
+        digest = hashlib.sha256(json.dumps(task.capability_manifest, sort_keys=True,
+                                           separators=(",", ":")).encode()).hexdigest()
+        auth = authorize_execution(confirmed=True, task_id="task", principal_id="user", task=task,
+                                   manifest_sha256=digest,
+                                   commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
+                                   expires_monotonic=time.monotonic() + 30)
+
+        class BlockingBackend(FakeExecutionBackend):
+            def __init__(self):
+                super().__init__()
+                self.started = ThreadEvent()
+
+            def execute(self, task, request, limits, cancelled):
+                self.started.set()
+                deadline = time.monotonic() + 2
+                while not cancelled.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                return ExecutionResult(130, cancelled=cancelled.is_set())
+
+        backend = BlockingBackend()
+        supervisor = EngineeringSupervisor(LocalPythonEngineeringAdapter(FakeProvider()), backend)
+        revoked = ThreadEvent()
+        outcomes = []
+
+        def run_task():
+            try:
+                outcomes.append(supervisor.run(task, auth, Event(), lambda _auth: not revoked.is_set()))
+            except Exception as exc:
+                outcomes.append(exc)
+
+        worker = Thread(target=run_task)
+        worker.start()
+        self.assertTrue(backend.started.wait(2))
+        revoked.set()
+        worker.join(1)
+        self.assertFalse(worker.is_alive(), "revocation did not stop the active command promptly")
+        self.assertEqual(len(outcomes), 1)
+        self.assertIsInstance(outcomes[0], EngineeringRuntimeError)
+        self.assertIn("permission_revoked", str(outcomes[0]))
 
     def test_docker_backend_is_fail_closed(self):
         backend = RestrictedDockerBackend("python@sha256:" + "0" * 64)

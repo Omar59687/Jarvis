@@ -3,10 +3,12 @@ from __future__ import annotations
 from threading import Event, Thread
 import hashlib
 import json
+from dataclasses import replace
 import socket
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 
 from jarvis_core.coding_agents import AgentChange, AgentTaskInput, IndexedSourceInput
 from jarvis_core.docker_execution import (
@@ -165,9 +167,12 @@ class DockerExecutionAcceptanceTests(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertGreaterEqual(len(descendant_pids), 3, top.stdout)
+        cancel_started = time.monotonic()
         cancelled.set()
         worker.join(timeout=12)
+        cancel_elapsed = time.monotonic() - cancel_started
         self.assertFalse(worker.is_alive(), "cancel did not return")
+        self.assertLessEqual(cancel_elapsed, 12, "cancellation exceeded its acceptance bound")
         self.assertTrue(outcome and outcome[0].cancelled)
         inspect = subprocess.run(["docker", "inspect", report.container_id,
                                   "--format", "{{.State.Status}}"],
@@ -175,10 +180,43 @@ class DockerExecutionAcceptanceTests(unittest.TestCase):
         self.assertNotEqual(inspect.stdout.strip(), "running")
         self.backend.close(task.task_id, quarantine=True)
         for pid in descendant_pids:
-            alive = subprocess.run(["wsl", "-d", "docker-desktop", "--", "sh", "-c",
-                                    f"test -e /proc/{pid}"],
-                                   capture_output=True, timeout=5, check=False)
-            self.assertNotEqual(alive.returncode, 0, f"container process {pid} survived cancellation")
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                alive = subprocess.run(["wsl", "-d", "docker-desktop", "--", "sh", "-c",
+                                        f"test -e /proc/{pid}"],
+                                       capture_output=True, timeout=5, check=False)
+                if alive.returncode != 0:
+                    break
+                time.sleep(0.1)
+            self.assertNotEqual(alive.returncode, 0,
+                                f"container process {pid} survived cancellation bound")
+
+    def test_cleanup_failure_retains_owned_container_and_quarantines_task(self):
+        task_id = "cleanup-task"
+        backend = RestrictedDockerBackend(PINNED_PYTHON_IMAGE, enabled=True)
+        backend._container_id = "a" * 64
+        backend._task_id = task_id
+        backend._task_label_digest = hashlib.sha256(task_id.encode()).hexdigest()
+        inspect = json.dumps([{"Config": {"Labels": {
+            "com.jarvis.m09.owner": "jarvis",
+            "com.jarvis.m09.task": backend._task_label_digest,
+        }}}]).encode()
+
+        def fake_cli(args, **_kwargs):
+            if args[0] == "inspect":
+                return inspect
+            if args[0] == "rm":
+                raise EngineeringRuntimeError("docker_engine_unavailable")
+            return b""
+
+        with patch.object(backend, "_cli", side_effect=fake_cli):
+            with self.assertRaisesRegex(EngineeringRuntimeError, "container_cleanup_failed"):
+                backend.close(task_id, quarantine=True)
+        self.assertEqual(backend._container_id, "a" * 64)
+        self.assertIn(task_id, backend._quarantined_task_ids)
+        backend._container_id = None
+        with self.assertRaisesRegex(EngineeringRuntimeError, "task_environment_quarantined"):
+            backend.start(replace(_task(), task_id=task_id), self.limits)
 
 
 class ArtifactArchiveValidationTests(unittest.TestCase):

@@ -6,7 +6,7 @@ acceptance has been recorded by a trusted deployment process.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 import hashlib
 import json
@@ -14,7 +14,7 @@ import os
 import sqlite3
 import re
 import time
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from typing import Protocol
 
 from .coding_agents import AgentTaskInput
@@ -174,6 +174,8 @@ class ExecutionAuthorization:
     repository_id: str
     base_commit: str
     manifest_sha256: str
+    source_snapshot_sha256: str
+    resource_policy_sha256: str
     commands: tuple[PythonCommandRequest, ...]
     expires_monotonic: float
     authorization_sha256: str
@@ -182,8 +184,9 @@ class ExecutionAuthorization:
 def authorize_execution(*, confirmed: bool, task_id: str, principal_id: str,
                         task: AgentTaskInput, manifest_sha256: str,
                         commands: tuple[PythonCommandRequest, ...],
-                        expires_monotonic: float) -> ExecutionAuthorization:
-    """Create a plan-bound authorization only after a trusted host confirmation."""
+                        expires_monotonic: float,
+                        limits: ResourceLimits | None = None) -> ExecutionAuthorization:
+    """Bind trusted confirmation to task identity, exact source, commands and limits."""
     if confirmed is not True or not all(isinstance(x, str) and x for x in (task_id, principal_id)):
         raise EngineeringRuntimeError("trusted_confirmation_required")
     expected_manifest = hashlib.sha256(json.dumps(
@@ -199,26 +202,60 @@ def authorize_execution(*, confirmed: bool, task_id: str, principal_id: str,
         validate_command(command)
     if len(commands) > 8:
         raise EngineeringRuntimeError("command_budget_exceeded")
+    limits = limits or ResourceLimits()
+    limits.validate()
+    source_digest = _source_snapshot_digest(task)
+    policy_digest = _resource_policy_digest(limits)
     if (type(expires_monotonic) not in (float, int)
             or not time.monotonic() < expires_monotonic <= time.monotonic() + 600):
         raise EngineeringRuntimeError("authorization_invalid")
     digest = _authorization_digest(task_id, principal_id, task.workspace_id,
                                    task.repository_id, task.base_commit,
-                                   manifest_sha256, commands, float(expires_monotonic))
+                                   manifest_sha256, source_digest, policy_digest,
+                                   commands, float(expires_monotonic))
     return ExecutionAuthorization(task_id, principal_id, task.workspace_id, task.repository_id,
-                                  task.base_commit, manifest_sha256, commands,
+                                  task.base_commit, manifest_sha256, source_digest,
+                                  policy_digest, commands,
                                   float(expires_monotonic), digest)
 
 
 def _authorization_digest(task_id: str, principal_id: str, workspace_id: str,
                            repository_id: str, base_commit: str, manifest_sha256: str,
+                           source_snapshot_sha256: str, resource_policy_sha256: str,
                            commands: tuple[PythonCommandRequest, ...], expires: float) -> str:
     payload = {"task": task_id, "principal": principal_id, "workspace": workspace_id,
                "repository": repository_id, "base": base_commit,
                "manifest": manifest_sha256,
+               "source_snapshot": source_snapshot_sha256,
+               "resource_policy": resource_policy_sha256,
                "commands": [[c.command.value, *c.arguments] for c in commands],
                "expires": expires}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _source_snapshot_digest(task: AgentTaskInput) -> str:
+    if not isinstance(task, AgentTaskInput) or not task.indexed_sources:
+        raise EngineeringRuntimeError("source_snapshot_missing")
+    snapshot = []
+    seen = set()
+    for source in task.indexed_sources:
+        if (not _safe_repo_path(source.relative_path) or source.relative_path.casefold() in seen
+                or not isinstance(source.content, str)):
+            raise EngineeringRuntimeError("source_snapshot_invalid")
+        encoded = source.content.encode("utf-8", errors="strict")
+        digest = hashlib.sha256(encoded).hexdigest()
+        if digest != source.content_sha256:
+            raise EngineeringRuntimeError("source_snapshot_digest_mismatch")
+        seen.add(source.relative_path.casefold())
+        snapshot.append((source.relative_path, digest))
+    canonical = json.dumps(sorted(snapshot), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _resource_policy_digest(limits: ResourceLimits) -> str:
+    limits.validate()
+    return hashlib.sha256(json.dumps(asdict(limits), sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -268,11 +305,32 @@ class EngineeringSupervisor:
         self._replay_store = replay_store
         self._authorization_lock = Lock()
 
+    @staticmethod
+    def _permission_monitor(authorization: ExecutionAuthorization, cancelled: Event,
+                           permission_check):
+        stop = Event()
+
+        def monitor() -> None:
+            while not stop.wait(0.1):
+                try:
+                    if permission_check(authorization) is not True:
+                        cancelled.set()
+                        return
+                except Exception:
+                    cancelled.set()
+                    return
+
+        worker = Thread(target=monitor, name="jarvis-engineering-permission-watch", daemon=True)
+        worker.start()
+        return stop, worker
+
     def run(self, task: AgentTaskInput, authorization: ExecutionAuthorization,
             cancelled: Event, permission_check) -> tuple[ExecutionResult, ...]:
         if (authorization.task_id != task.task_id or authorization.workspace_id != task.workspace_id
                 or authorization.repository_id != task.repository_id
                 or authorization.base_commit != task.base_commit
+                or authorization.source_snapshot_sha256 != _source_snapshot_digest(task)
+                or authorization.resource_policy_sha256 != _resource_policy_digest(self.limits)
                 or authorization.manifest_sha256 != hashlib.sha256(json.dumps(
                     task.capability_manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()):
             raise EngineeringRuntimeError("authorization_snapshot_mismatch")
@@ -284,6 +342,8 @@ class EngineeringSupervisor:
                     authorization.task_id, authorization.principal_id,
                     authorization.workspace_id, authorization.repository_id,
                     authorization.base_commit, authorization.manifest_sha256,
+                    authorization.source_snapshot_sha256,
+                    authorization.resource_policy_sha256,
                     authorization.commands, authorization.expires_monotonic)):
             raise EngineeringRuntimeError("authorization_invalid")
         with self._authorization_lock:
@@ -295,59 +355,84 @@ class EngineeringSupervisor:
                 self._consumed_authorizations.add(authorization.authorization_sha256)
             if not fresh:
                 raise EngineeringRuntimeError("authorization_replayed")
+        try:
+            allowed = permission_check(authorization) is True
+        except Exception:
+            allowed = False
+        if not allowed or cancelled.is_set():
+            cancelled.set()
+            raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+        monitor_stop, monitor_thread = self._permission_monitor(
+            authorization, cancelled, permission_check)
         results: list[ExecutionResult] = []
         attempts = 0
-        for command in authorization.commands:
-            while True:
-                if cancelled.is_set() or not permission_check(authorization):
-                    raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
-                result = self.backend.execute(task, command, self.limits, cancelled)
-                results.append(result)
-                if result.cancelled or result.exit_code == 0:
-                    break
-                if attempts >= self.max_repairs:
-                    break
-                failure = (result.stdout + "\n" + result.stderr)[:3000]
-                self.model.analyze_failure(task, failure, cancelled)
-                attempts += 1
-                if cancelled.is_set() or not permission_check(authorization):
-                    raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
-                try:
-                    proposal = self.model.propose(task, cancelled)
-                except EngineeringModelError as exc:
-                    # One bounded format retry is safe because no proposal is
-                    # applied until it passes the exact path/content validator.
-                    if str(exc) not in {"model_output_invalid", "model_output_schema_invalid"}:
-                        raise
-                    if cancelled.is_set() or not permission_check(authorization):
-                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked") from None
-                    proposal = self.model.propose(task, cancelled)
-                if not proposal.changes:
-                    break
-                apply_changes = getattr(self.backend, "apply_changes", None)
-                if not callable(apply_changes):
-                    break
-                entries = tuple(ArtifactEntry(change.relative_path,
-                                              change.new_content.encode("utf-8"))
-                                for change in proposal.changes)
-                allowed_paths = {source.relative_path for source in task.indexed_sources}
-                validate_artifacts(entries, allowed_paths=allowed_paths,
-                                   max_files=50, max_file_bytes=262144,
-                                   max_total_bytes=2 * 1024 * 1024)
-                apply_changes(task.task_id, proposal.changes)
-                source_by_path = {source.relative_path: source for source in task.indexed_sources}
-                for change in proposal.changes:
-                    encoded = change.new_content.encode("utf-8")
-                    previous = source_by_path[change.relative_path]
-                    source_by_path[change.relative_path] = type(previous)(
-                        change.relative_path, hashlib.sha256(encoded).hexdigest(),
-                        change.new_content,
-                    )
-                from dataclasses import replace
-                task = replace(task, indexed_sources=tuple(source_by_path.values()))
-                if cancelled.is_set() or not permission_check(authorization):
-                    raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
-        return tuple(results)
+        try:
+            for command in authorization.commands:
+                while True:
+                    if cancelled.is_set():
+                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+                    result = self.backend.execute(task, command, self.limits, cancelled)
+                    if cancelled.is_set():
+                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+                    results.append(result)
+                    if result.cancelled or result.exit_code == 0:
+                        break
+                    if attempts >= self.max_repairs:
+                        break
+                    failure = (result.stdout + "\n" + result.stderr)[:3000]
+                    self.model.analyze_failure(task, failure, cancelled)
+                    attempts += 1
+                    if cancelled.is_set():
+                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+                    try:
+                        proposal = self.model.propose(task, cancelled)
+                    except EngineeringModelError as exc:
+                        # One bounded format retry is safe because no proposal is
+                        # applied until it passes the exact path/content validator.
+                        if str(exc) not in {"model_output_invalid", "model_output_schema_invalid"}:
+                            raise
+                        if cancelled.is_set():
+                            raise EngineeringRuntimeError("task_cancelled_or_permission_revoked") from None
+                        proposal = self.model.propose(task, cancelled)
+                    if cancelled.is_set():
+                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+                    if not proposal.changes:
+                        break
+                    apply_changes = getattr(self.backend, "apply_changes", None)
+                    if not callable(apply_changes):
+                        break
+                    entries = tuple(ArtifactEntry(change.relative_path,
+                                                  change.new_content.encode("utf-8"))
+                                    for change in proposal.changes)
+                    allowed_paths = {source.relative_path for source in task.indexed_sources}
+                    validate_artifacts(entries, allowed_paths=allowed_paths,
+                                       max_files=50, max_file_bytes=262144,
+                                       max_total_bytes=2 * 1024 * 1024)
+                    if cancelled.is_set():
+                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+                    apply_changes(task.task_id, proposal.changes)
+                    source_by_path = {source.relative_path: source for source in task.indexed_sources}
+                    for change in proposal.changes:
+                        encoded = change.new_content.encode("utf-8")
+                        previous = source_by_path[change.relative_path]
+                        source_by_path[change.relative_path] = type(previous)(
+                            change.relative_path, hashlib.sha256(encoded).hexdigest(),
+                            change.new_content,
+                        )
+                    task = replace(task, indexed_sources=tuple(source_by_path.values()))
+            if cancelled.is_set():
+                raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+            try:
+                allowed = permission_check(authorization) is True
+            except Exception:
+                allowed = False
+            if not allowed:
+                cancelled.set()
+                raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+            return tuple(results)
+        finally:
+            monitor_stop.set()
+            monitor_thread.join(timeout=0.5)
 
 
 __all__ = ["ArtifactEntry", "EngineeringRuntimeError", "EngineeringSupervisor",

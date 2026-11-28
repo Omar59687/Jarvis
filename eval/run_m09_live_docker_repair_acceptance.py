@@ -102,6 +102,7 @@ def main() -> int:
             commands=(PythonCommandRequest(PythonCommand.COMPILE, ("src/summary.py",)),
                       PythonCommandRequest(PythonCommand.UNITTEST)),
             expires_monotonic=time.monotonic() + 300,
+            limits=limits,
         )
         with tempfile.TemporaryDirectory(prefix="jarvis-m09-auth-") as directory:
             stage = "supervised_execution_and_repair"
