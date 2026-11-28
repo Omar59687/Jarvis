@@ -433,3 +433,15 @@ completed and reviewed. M08 mission execution remains simulation-only.
 4. No later milestone may bypass these activation requirements without explicit approval and appropriate security evidence.
 
 **Evidence (tested implementation SHA `c14d84c41df5ae84fcde7a1394ad5400492e463a`):** Full Python regression **504 run, 494 passed, 10 skipped, 0 failures, 0 errors** (287.182s); Node regression **28/28 passed**; targeted post-security-repair tests **13/13 passed**; focused execution-gate tests **5/5 passed**; live Qwen 3.5 4B coding/testing/repair workflow **passed**; authenticated EN/AR browser acceptance **passed**; Docker containment and cancellation acceptance (6 cases across 3 consecutive runs) **passed** with **0** residual `jarvis-m09-*` containers. Docker Desktop/WSL2 host containment is **not** independently certified.
+
+### M10 exclusive local model lifecycle, routing, and bounded reasoning — 2026-11-28
+
+**Confirmed:** Never intentionally load both local LLMs (`qwen3.5-4b` and `prism-ml/bonsai-27b`) simultaneously on 8 GB VRAM / 16 GB RAM hardware. Keep `qwen3.5-4b` as default and require measured per-category benchmark evidence before optional Bonsai escalation. Keep M09 production engineering execution strictly disabled (`HTTP 423 real_execution_disabled`).
+
+**Implemented:**
+- Centralized 9-step exclusive model lifecycle coordination (`jarvis_core/model_lifecycle.py`) with Bionic REST v1 residency verification, real RAM/VRAM telemetry (`GlobalMemoryStatusEx` + `nvidia-smi`), `auto_switch_enabled=False` by default, external-application conflict blocking, and honest `machine_wide_exclusivity_enforceable=False` disclosure.
+- Deterministic task classification and evidence-based routing (`jarvis_core/intelligence_router.py`), task-aware workspace-isolated context assembly with explicitly labeled token estimates (`jarvis_core/context_intelligence.py`), deterministic validation with static Python `ast.parse` only (`jarvis_core/answer_validation.py`), and hard-bounded reasoning orchestration capped at 3 inference calls (`jarvis_core/reasoning.py`).
+- Consolidated 100-case M10 benchmark (`eval/m10_benchmark.py`) fixing per-question model alternation, missing unload verification, checkpoint key mismatch, default endpoint/model IDs, weak substring scoring, missing VRAM telemetry, and non-atomic writes.
+- Authenticated read-only `GET /api/v1/intelligence/status` and bilingual EN/AR dashboard panel without exposing unrestricted model-management endpoints.
+
+**Evidence:** Full Python regression **530 run, 520 passed, 10 skipped, 0 failures, 0 errors**; Node regression **32/32 passed**; live sequential smoke evaluation verified exclusive load/unload of `qwen3.5-4b` (6.33 GiB peak VRAM, 5/6 accuracy, 1.81s–2.37s mean latency) and `prism-ml/bonsai-27b` (6.31 GiB peak VRAM, 5/6 accuracy, 5.00s–6.84s mean latency) with verified `idle` residency between batches. Full 70-dev / 30-held-out live evaluation remains a follow-up benchmark run; no intelligence gain over M09 is claimed from the 6-case smoke slice.
