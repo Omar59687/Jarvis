@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "array",
+  "minItems": 100,
+  "items": {
+    "type": "object",
+    "required": [
+      "id",
+      "split",
+      "category",
+      "difficulty",
+      "prompt",
+      "context",
+      "expected",
+      "scoring",
+      "validation",
+      "explanation"
+    ],
+    "properties": {
+      "id": {
+        "type": "string",
+        "pattern": "^M10-[A-Z]+-[0-9]{3}$"
+      },
+      "split": {
+        "enum": [
+          "development",
+          "held_out"
+        ]
+      },
+      "category": {
+        "type": "string"
+      },
+      "difficulty": {
+        "enum": [
+          "easy",
+          "medium",
+          "hard"
+        ]
+      },
+      "prompt": {
+        "type": "string",
+        "minLength": 1
+      },
+      "context": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "expected": {},
+      "scoring": {
+        "type": "object"
+      },
+      "validation": {
+        "type": "object"
+      },
+      "explanation": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "additionalProperties": false
+  }
+}
