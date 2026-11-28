@@ -27,7 +27,7 @@
 - **Regression suites:**
   - Node (`node --test tests/*.test.mjs`): **28/28 passed**.
   - Targeted Python M09/developer/Docker suites: **64 run, 62 passed, 2 skipped, 0 failures** (`C:\Temp\jarvis-m09-targeted-suite.log`), plus updated job/HTTP/worker-manager tests.
-  - Full Python regression: **502 run, 488 passed, 10 skipped** (`C:\Temp\jarvis-m09-python-regression-final-20261128.log`), with 4 schema-v18-vs-v19 assertion failures in `tests/test_proactivity_storage.py` and `tests/test_missions.py` subsequently repaired and verified (**27/27 passed** in 5.381s).
+  - Full Python regression on `c14d84c` (`python -m unittest discover -s tests -v`, Conda `jarvis-ai`, Python 3.12.16): **504 run, 494 passed, 10 skipped, 0 failures, 0 errors** in 287.182s (runner exit code `0`; `C:\Temp\jarvis-m09-security-review-regression-20261128.log`, `.exit.json`; zero remaining `jarvis-m09-*` containers). Skips remain platform/privilege dependent (Windows symlink privilege `WinError 1314`, POSIX race check, non-Windows host check).
 
 ## 4. Unresolved Security Questions for Independent Reviewer
 
