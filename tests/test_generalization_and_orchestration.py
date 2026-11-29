@@ -355,5 +355,47 @@ class TestProductionServiceOrchestration(unittest.TestCase):
             server.server_close()
 
 
+class TestEngineeringFixesAndBudgets(unittest.TestCase):
+    def test_analyze_failure_bounded_repair_and_single_shot_default(self) -> None:
+        import hashlib
+        from jarvis_core.coding_agents import AgentTaskInput, IndexedSourceInput
+        from jarvis_core.python_engineering import EngineeringModelError, LocalPythonEngineeringAdapter
+
+        src = "def divide(a, b):\n    return a / b\n"
+        digest = hashlib.sha256(src.encode("utf-8")).hexdigest()
+        task = AgentTaskInput(
+            "t1", "ws1", "repo1", "a" * 40, "Fix division by zero in math_ops.py",
+            {}, (IndexedSourceInput("math_ops.py", digest, src),), 30, 5, 65536, 131072,
+        )
+        # Default max_attempts=1 fails closed on malformed JSON.
+        p1 = _RecordingProvider(["not valid json at all"])
+        with self.assertRaises(EngineeringModelError):
+            LocalPythonEngineeringAdapter(p1).analyze_failure(task, "ZeroDivisionError: division by zero")
+        self.assertEqual(len(p1.calls), 1)
+
+        # Opt-in max_attempts=2 repairs malformed JSON on attempt 2 with feedback.
+        p2 = _RecordingProvider([
+            "not valid json at all",
+            json.dumps({"analysis": "Division by zero when b==0.", "repair_objective": "Guard b == 0."}),
+        ])
+        analysis = LocalPythonEngineeringAdapter(p2, max_attempts=2).analyze_failure(
+            task, "ZeroDivisionError: division by zero"
+        )
+        self.assertIn("Division by zero", analysis)
+        self.assertEqual(len(p2.calls), 2)
+        self.assertIn("previous_validation_error", str(p2.calls[1]["prompt"]))
+
+    def test_task_output_token_budgets_scale_by_complexity(self) -> None:
+        from jarvis_core.intelligence_router import TaskComplexity
+        from jarvis_core.reasoning import DEFAULT_MAX_OUTPUT_TOKENS, task_output_token_budget
+
+        self.assertEqual(DEFAULT_MAX_OUTPUT_TOKENS, 1024)
+        self.assertEqual(task_output_token_budget(TaskComplexity.SIMPLE, 1536), 192)
+        self.assertEqual(task_output_token_budget(TaskComplexity.MODERATE, 1536), 640)
+        self.assertEqual(task_output_token_budget(TaskComplexity.COMPLEX, 1024), 1024)
+        self.assertEqual(task_output_token_budget(TaskComplexity.COMPLEX, 1536), 1536)
+        self.assertEqual(task_output_token_budget(TaskComplexity.COMPLEX, 2048), 1536)
+
+
 if __name__ == "__main__":
     unittest.main()

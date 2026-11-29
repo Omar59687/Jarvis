@@ -1605,8 +1605,8 @@ class DeveloperRepositoryService:
                *, max_output_tokens: int = 384, max_attempts: int = 1) -> DeveloperAnswer:
         if not isinstance(question, str) or not question.strip() or len(question) > MAX_QUESTION_CHARS or "\x00" in question:
             raise ValueError("invalid developer question")
-        if type(max_output_tokens) is not int or not 192 <= max_output_tokens <= 1024:
-            raise ValueError("max_output_tokens must be between 192 and 1024")
+        if type(max_output_tokens) is not int or not 192 <= max_output_tokens <= 1536:
+            raise ValueError("max_output_tokens must be between 192 and 1536")
         if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
             raise ValueError("max_attempts must be between 1 and 3")
         hits = self.search(actor_id, workspace_id, repository_id, question,
@@ -1660,6 +1660,13 @@ class DeveloperRepositoryService:
                         "functions": list(ast_summary.functions[:15]),
                         "call_targets": list(ast_summary.call_targets[:20]),
                     }
+            indexed_imports = [
+                str(imp.get("target") or imp.get("module") or "")
+                for imp in (source.get("imports") or ())
+                if isinstance(imp, dict) and (imp.get("target") or imp.get("module"))
+            ][:20]
+            if indexed_imports:
+                record_entry["indexed_imports"] = indexed_imports
             records.append(record_entry)
         for item in change_items:
             label = f"R{len(evidence) + 1}"

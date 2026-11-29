@@ -45,7 +45,7 @@ from .model_provider import ModelProvider, ProviderError
 DEFAULT_MAX_INFERENCE_CALLS = 3
 HARD_MAX_INFERENCE_CALLS = 3
 DEFAULT_MAX_CONTEXT_CHARS = 8_000
-DEFAULT_MAX_OUTPUT_TOKENS = 768
+DEFAULT_MAX_OUTPUT_TOKENS = 1024
 DEFAULT_MAX_ELAPSED_SECONDS = 120.0
 
 
@@ -140,8 +140,8 @@ def task_output_token_budget(complexity: TaskComplexity, max_budget: int = DEFAU
     if complexity is TaskComplexity.SIMPLE:
         return min(max_budget, 192)
     if complexity is TaskComplexity.MODERATE:
-        return min(max_budget, 512)
-    return min(max_budget, 768)
+        return min(max_budget, 640)
+    return min(max_budget, 1536)
 
 
 def decompose_problem(

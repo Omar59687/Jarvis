@@ -701,7 +701,7 @@ class LocalChatServer(ThreadingHTTPServer):
             router=self.intelligence_router,
             validator=self.answer_validator,
             coordinator=self.model_lifecycle,
-            budget=ReasoningBudget(max_inference_calls=3, max_output_tokens=768),
+            budget=ReasoningBudget(max_inference_calls=3, max_output_tokens=1024),
         )
         self._last_intelligence_turn: dict[str, object] | None = None
         self.actor_id = configured_actor

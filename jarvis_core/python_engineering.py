@@ -277,6 +277,7 @@ class LocalPythonEngineeringAdapter:
 
     def analyze_failure(self, task: AgentTaskInput, failure: str,
                         cancelled: Event | None = None) -> str:
+        ev = cancelled or Event()
         failure_limit = min(3000, 4000 - len(task.request_text) - 40)
         safe_failure = _bounded_text(failure, failure_limit, "failure_output_invalid")
         task_with_failure = AgentTaskInput(
@@ -285,13 +286,29 @@ class LocalPythonEngineeringAdapter:
             task.capability_manifest, task.indexed_sources, task.timeout_seconds,
             task.max_files, task.max_file_bytes, task.max_diff_bytes,
         )
-        value = _parse_json(self._generate(
-            "analyze_failure", task_with_failure, cancelled or Event(),
-            '{"analysis":string,"repair_objective":string}',
-            output_tokens=min(self.max_output_tokens, 1024),
-        ), {"analysis", "repair_objective"})
-        _bounded_text(value["repair_objective"], 2000, "repair_objective_invalid")
-        return _bounded_text(value["analysis"], 4000, "failure_analysis_invalid")
+        last_err: EngineeringModelError | None = None
+        feedback: str | None = None
+        for _ in range(self.max_attempts):
+            try:
+                value = _parse_json(self._generate(
+                    "analyze_failure", task_with_failure, ev,
+                    '{"analysis":string,"repair_objective":string}',
+                    output_tokens=min(self.max_output_tokens, 1024),
+                    repair_feedback=feedback,
+                ), {"analysis", "repair_objective"})
+                _bounded_text(value["repair_objective"], 2000, "repair_objective_invalid")
+                return _bounded_text(value["analysis"], 4000, "failure_analysis_invalid")
+            except EngineeringModelError as exc:
+                last_err = exc
+                if str(exc) in {"task_cancelled", "local_model_unavailable", "engineering_input_invalid",
+                                "engineering_evidence_digest_mismatch", "engineering_input_limit"}:
+                    raise
+                feedback = (
+                    f"Previous response failed deterministic validation ({exc}); "
+                    "return valid JSON matching {\"analysis\":string,\"repair_objective\":string}."
+                )
+        assert last_err is not None
+        raise last_err
 
 
 @dataclass(frozen=True)
