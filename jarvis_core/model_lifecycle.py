@@ -535,6 +535,11 @@ class ModelLifecycleCoordinator:
         with self._lock:
             return self._active_model
 
+    def current_telemetry(self) -> ResourceSnapshot | None:
+        """Return the latest recorded hardware telemetry snapshot without blocking."""
+        with self._lock:
+            return self._last_telemetry
+
     def refresh_status(self, *, timeout: float = 10.0) -> dict[str, Any]:
         """Inspect provider residency and hardware telemetry without mutating models."""
         with self._lock:

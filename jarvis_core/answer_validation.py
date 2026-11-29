@@ -1,11 +1,18 @@
 """Deterministic answer validation and self-review diagnostics.
 
-Validates structured JSON, citations, Python syntax (via AST only — never
-executing generated code), referenced repository files/symbols, deterministic
-contradictions, and missing-information / uncertainty markers.
+Validates structured JSON, citations, Python syntax & basic AST structure
+(via `ast.parse` only — never executing generated code), referenced repository
+files, deterministic arithmetic/numeric consistency, explicit EN/AR polarity
+contradictions, and EN/AR uncertainty/abstention markers.
 
-Never presents heuristic confidence scores as calibrated probabilities.
-Distinguishes syntax validity from functional correctness.
+Heuristic limitations (explicit):
+- Syntax validity (`ast.parse`) does NOT prove runtime or functional correctness.
+- Numeric consistency only checks explicit simple arithmetic equalities
+  (e.g. `a + b = c`) and conflicting explicit final-answer declarations; it
+  cannot verify general symbolic proofs or domain math.
+- Polarity contradiction checks detect only direct self-reversals in English
+  and Arabic; subtle semantic contradictions require human or test verification.
+- Never presents heuristic validation labels as calibrated probabilities.
 """
 from __future__ import annotations
 
@@ -13,6 +20,7 @@ import ast
 from dataclasses import dataclass
 from enum import Enum
 import json
+import math
 import re
 from typing import Any, Sequence
 
@@ -25,8 +33,15 @@ _PYTHON_FENCE_RE = re.compile(r"```(?:python|py)\s*\n(.*?)```", re.DOTALL | re.I
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _FILE_REF_RE = re.compile(r"\b([A-Za-z0-9_./-]+\.(?:py|js|mjs|ts|json|md))\b")
 _UNCERTAINTY_RE = re.compile(
-    r"\b(?:uncertain|cannot\s+verify|not\s+enough\s+(?:information|evidence)|insufficient\s+evidence|unknown|unverified|may\s+not|cannot\s+confirm|JARVIS_ABSTAIN)\b",
+    r"(?:\b(?:uncertain|cannot\s+verify|not\s+enough\s+(?:information|evidence)|insufficient\s+(?:information|evidence)|unknown|unverified|cannot\s+confirm|do\s+not\s+know|don't\s+know|not\s+provided|not\s+in\s+the\s+(?:context|evidence)|JARVIS_ABSTAIN)\b"
+    r"|(?:غير\s+مؤكد|لا\s+توجد\s+معلومات\s+كافية|معلومات\s+غير\s+كافية|لا\s+يمكن(?:ني)?\s+التحقق|غير\s+معروف|غير\s+مذكور|لا\s+أعرف|لا\s+توجد\s+أدلة\s+كافية))",
     re.I,
+)
+_FINAL_NUM_RE = re.compile(
+    r"(?im)^\s*(?:\*\*)?(?:final\s+answer|final\s+result|الإجابة\s+النهائية|النتيجة\s+النهائية)(?::\*\*|\*\*\s*:|\s*:)\s*`?(-?\d+(?:\.\d+)?)`?\s*$"
+)
+_SIMPLE_ARITH_RE = re.compile(
+    r"(?<![\w.])(-?\d+(?:\.\d+)?)\s*([+\-*])\s*(-?\d+(?:\.\d+)?)\s*=\s*(-?\d+(?:\.\d+)?)(?!\w|\.\d)"
 )
 
 
@@ -74,6 +89,7 @@ class ValidationReport:
     uncertainty_expressed: bool
     issues: tuple[ValidationIssue, ...]
     unresolved_uncertainty: tuple[str, ...]
+    numeric_consistency_valid: bool | None = None
 
     @property
     def has_fixable_errors(self) -> bool:
@@ -89,6 +105,7 @@ class ValidationReport:
             "invalid_citations": list(self.invalid_citations),
             "python_syntax_valid": self.python_syntax_valid,
             "functional_correctness_verified": self.functional_correctness_verified,
+            "numeric_consistency_valid": self.numeric_consistency_valid,
             "missing_referenced_files": list(self.missing_referenced_files),
             "contradiction_detected": self.contradiction_detected,
             "uncertainty_expressed": self.uncertainty_expressed,
@@ -128,7 +145,7 @@ def extract_python_blocks(text: str) -> tuple[str, ...]:
     if blocks:
         return tuple(blocks)
     stripped = (text or "").strip()
-    if stripped.startswith(("def ", "class ", "import ", "from ")):
+    if stripped.startswith(("def ", "class ", "import ", "from ", "async def ")):
         return (stripped,)
     return ()
 
@@ -140,6 +157,92 @@ def check_python_syntax_only(code: str) -> tuple[bool, str | None]:
         return True, None
     except SyntaxError as exc:
         return False, f"SyntaxError at line {exc.lineno}: {exc.msg}"
+
+
+def _is_placeholder_python_ast(code: str) -> bool:
+    """Detect stub-only functions/classes (only `pass` / `...`) via AST without execution."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    defs = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    if not defs:
+        return False
+    for node in defs:
+        body = [
+            stmt for stmt in node.body
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str))
+        ]
+        if not body:
+            continue
+        if all(
+            isinstance(stmt, ast.Pass)
+            or (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis)
+            for stmt in body
+        ):
+            return True
+    return False
+
+
+def _check_numeric_consistency(text: str) -> tuple[bool | None, list[str]]:
+    """Deterministically verify explicit simple arithmetic equalities and final numeric claims."""
+    errors: list[str] = []
+    checked_any = False
+
+    final_nums = _FINAL_NUM_RE.findall(text)
+    if len(final_nums) >= 2:
+        checked_any = True
+        parsed_vals = [float(x) for x in final_nums]
+        if any(not math.isclose(v, parsed_vals[0], rel_tol=1e-9, abs_tol=1e-9) for v in parsed_vals[1:]):
+            errors.append(f"Conflicting explicit final numeric answers: {', '.join(final_nums[:4])}")
+
+    # Skip code fences so code assignments (`x = 1`) are never misread as arithmetic claims.
+    prose_only = _PYTHON_FENCE_RE.sub("", text)
+    for match in _SIMPLE_ARITH_RE.finditer(prose_only):
+        a_s, op, b_s, c_s = match.groups()
+        try:
+            a, b, claimed = float(a_s), float(b_s), float(c_s)
+        except ValueError:
+            continue
+        checked_any = True
+        expected = a + b if op == "+" else (a - b if op == "-" else a * b)
+        if not math.isclose(expected, claimed, rel_tol=1e-6, abs_tol=1e-6):
+            errors.append(f"Arithmetic mismatch in '{a_s} {op} {b_s} = {c_s}' (expected {expected:g})")
+            if len(errors) >= 3:
+                break
+
+    if not checked_any:
+        return None, []
+    return (len(errors) == 0), errors
+
+
+def _detect_direct_polarity_contradiction(text: str) -> str | None:
+    """Detect direct EN/AR polarity self-reversals (conservative heuristic only)."""
+    first_line = text.splitlines()[0].strip()
+    first_lower = first_line.lower()
+    if re.match(r"^yes\b", first_lower) and re.search(
+        r"\b(?:actually,\s*no|the\s+(?:final\s+)?answer\s+is\s+no|in\s+fact,\s*no|cannot\s+be\s+yes)\b",
+        text,
+        re.I,
+    ):
+        return "Answer opens with 'yes' but explicitly reverses polarity to 'no'."
+    if re.match(r"^no\b", first_lower) and re.search(
+        r"\b(?:actually,\s*yes|the\s+(?:final\s+)?answer\s+is\s+yes|in\s+fact,\s*yes|cannot\s+be\s+no)\b",
+        text,
+        re.I,
+    ):
+        return "Answer opens with 'no' but explicitly reverses polarity to 'yes'."
+    if re.match(r"^نعم(?:\b|[\s،,.!:])", first_line) and re.search(
+        r"(?:في\s+الواقع[،,]?\s*لا|الإجابة\s+(?:الصحيحة\s+|النهائية\s+)?هي\s+لا|بل\s+لا\b)",
+        text,
+    ):
+        return "Answer opens with Arabic 'نعم' but explicitly reverses polarity to 'لا'."
+    if re.match(r"^لا(?:\b|[\s،,.!:])", first_line) and re.search(
+        r"(?:في\s+الواقع[،,]?\s*نعم|الإجابة\s+(?:الصحيحة\s+|النهائية\s+)?هي\s+نعم|بل\s+نعم\b)",
+        text,
+    ):
+        return "Answer opens with Arabic 'لا' but explicitly reverses polarity to 'نعم'."
+    return None
 
 
 class AnswerValidator:
@@ -175,6 +278,7 @@ class AnswerValidator:
                 uncertainty_expressed=False,
                 issues=tuple(issues),
                 unresolved_uncertainty=("Model produced no answer.",),
+                numeric_consistency_valid=None,
             )
 
         # 1. Structured JSON validation.
@@ -224,11 +328,12 @@ class AnswerValidator:
             else:
                 citations_valid = True
 
-        # 3. Python syntax validation (static AST only — never executed!).
+        # 3. Python syntax & AST structure validation (static AST only — never executed!).
         python_syntax_valid: bool | None = None
         code_blocks = extract_python_blocks(text)
         if code_blocks:
             all_ok = True
+            has_stub = False
             for idx, block in enumerate(code_blocks, 1):
                 ok, err = check_python_syntax_only(block)
                 if not ok:
@@ -236,7 +341,18 @@ class AnswerValidator:
                     issues.append(
                         ValidationIssue("python_syntax_error", "error", f"Code block {idx}: {err}", fixable=True)
                     )
+                elif _is_placeholder_python_ast(block):
+                    has_stub = True
             python_syntax_valid = all_ok
+            if has_stub and expected_output is OutputStructure.CODE:
+                issues.append(
+                    ValidationIssue(
+                        "placeholder_code_stub",
+                        "warning",
+                        "Python code block contains a placeholder-only function/class body.",
+                        fixable=True,
+                    )
+                )
             uncertainty_notes.append(
                 "Python syntax was checked statically with ast.parse; runtime functional correctness was not executed."
             )
@@ -263,21 +379,18 @@ class AnswerValidator:
                     )
                 )
 
-        # 5. Deterministic self-contradiction check (e.g. stating both "Yes, ..." and "No, ..." as direct polarity).
-        contradiction_detected = False
-        first_line = text.splitlines()[0].strip().lower()
-        if re.match(r"^yes\b", first_line) and re.search(r"\b(?:actually,\s*no|the\s+answer\s+is\s+no|it\s+is\s+not\s+certain)\b", text, re.I):
-            contradiction_detected = True
-            issues.append(
-                ValidationIssue("self_contradiction", "error", "Answer starts with 'yes' but contradicts itself later.", fixable=True)
-            )
-        elif re.match(r"^no\b", first_line) and re.search(r"\b(?:actually,\s*yes|the\s+answer\s+is\s+yes|it\s+is\s+certain)\b", text, re.I):
-            contradiction_detected = True
-            issues.append(
-                ValidationIssue("self_contradiction", "error", "Answer starts with 'no' but contradicts itself later.", fixable=True)
-            )
+        # 5. Deterministic numeric consistency check.
+        numeric_valid, numeric_errors = _check_numeric_consistency(text)
+        for num_err in numeric_errors:
+            issues.append(ValidationIssue("numeric_inconsistency", "error", num_err, fixable=True))
 
-        # 6. Uncertainty & evidence quality assessment.
+        # 6. Direct EN/AR polarity contradiction check.
+        contradiction_msg = _detect_direct_polarity_contradiction(text)
+        contradiction_detected = contradiction_msg is not None
+        if contradiction_msg is not None:
+            issues.append(ValidationIssue("self_contradiction", "error", contradiction_msg, fixable=True))
+
+        # 7. Uncertainty & evidence quality assessment.
         uncertainty_expressed = bool(_UNCERTAINTY_RE.search(text))
         if context_truncated:
             uncertainty_notes.append("Input context was truncated to stay within conservative token limits.")
@@ -313,6 +426,7 @@ class AnswerValidator:
             uncertainty_expressed=uncertainty_expressed,
             issues=tuple(issues),
             unresolved_uncertainty=tuple(uncertainty_notes),
+            numeric_consistency_valid=numeric_valid,
         )
 
 
