@@ -17,6 +17,7 @@ Security and resource invariants:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import ipaddress
 import json
 import socket
@@ -195,9 +196,15 @@ class LlamaServerClient:
         system_prompt: str | None = None,
         temperature: float = 0.3,
         max_output_tokens: int = 192,
+        timeout: float | None = None,
     ) -> GenerationResult:
         validate_generation_options(temperature=temperature, max_output_tokens=max_output_tokens)
         self.validate_model(model)
+        effective_timeout = self.timeout
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0.1 <= timeout <= 300:
+                raise ProviderConfigurationError("timeout must be between 0.1 and 300 seconds")
+            effective_timeout = min(self.timeout, float(timeout))
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS or "\x00" in prompt:
             raise ProviderConfigurationError("prompt must be non-empty and within the input limit")
         if system_prompt is not None and (
@@ -235,7 +242,7 @@ class LlamaServerClient:
             raise ProviderConfigurationError("request contains invalid text") from exc
 
         status, response_body = self._transport.request(
-            self._endpoint, body, self.timeout, MAX_RESPONSE_BYTES
+            self._endpoint, body, effective_timeout, MAX_RESPONSE_BYTES
         )
         if 300 <= status < 400:
             raise ProviderHTTPError("Local model service returned a redirect")
@@ -474,14 +481,134 @@ class LlamaServerLifecycleAdapter:
             time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
 
 
+@dataclass(frozen=True)
+class LocalEngineeringProfile:
+    """Explicitly selectable, portable local engineering inference profile.
+
+    Contains no machine-specific paths and never activates automatically or
+    overrides production defaults without explicit caller selection.
+    """
+
+    profile_id: str
+    model_id: str
+    expected_model_sha256: str
+    runtime_name: str
+    verified_runtime_build: str
+    context_size: int
+    kv_cache_type: str
+    flash_attention: bool
+    parallel_slots: int
+    cache_ram_mib: int
+    ctx_checkpoints: int
+    cache_prompt: bool
+    reasoning_budget: int
+    text_only: bool
+    gpu_layers: int
+    models_max: int
+    auto_load: bool
+    auto_escalation: bool
+    auto_download: bool
+    cloud_inference: bool
+    min_free_ram_bytes: int
+    min_free_vram_bytes: int
+    max_external_vram_used_bytes: int
+    request_timeout_seconds: float
+    output_budgets: tuple[tuple[str, int], ...]
+
+    def render_models_preset_ini(self, model_path: str) -> str:
+        """Render a bounded llama-server router preset INI for an operator-supplied GGUF path."""
+        if (
+            not isinstance(model_path, str)
+            or not model_path.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in model_path)
+        ):
+            raise ProviderConfigurationError("An explicit, single-line local model path is required")
+        lines = [
+            f"[{self.model_id}]",
+            f"model = {model_path.strip()}",
+            f"no-mmproj = {'true' if self.text_only else 'false'}",
+            f"ctx-size = {self.context_size}",
+            f"parallel = {self.parallel_slots}",
+            f"cache-ram = {self.cache_ram_mib}",
+            f"ctx-checkpoints = {self.ctx_checkpoints}",
+            f"no-cache-prompt = {'true' if not self.cache_prompt else 'false'}",
+            f"cache-type-k = {self.kv_cache_type}",
+            f"cache-type-v = {self.kv_cache_type}",
+            f"flash-attn = {'on' if self.flash_attention else 'off'}",
+            f"reasoning-budget = {self.reasoning_budget}",
+            f"n-gpu-layers = {self.gpu_layers}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def server_args(self, preset_ini_path: str, *, host: str = "127.0.0.1", port: int = 1236) -> tuple[str, ...]:
+        """Return bounded loopback-only llama-server CLI arguments (caller starts/stops explicitly)."""
+        _validate_loopback_origin(f"http://{host}:{port}", allowed_paths=("",))
+        if (
+            not isinstance(preset_ini_path, str)
+            or not preset_ini_path.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in preset_ini_path)
+        ):
+            raise ProviderConfigurationError("An explicit preset INI path is required")
+        args = [
+            "--host", host,
+            "--port", str(port),
+            "--no-webui",
+            "--models-preset", preset_ini_path.strip(),
+            "--models-max", str(self.models_max),
+            "--jinja",
+        ]
+        if not self.auto_load:
+            args.append("--no-models-autoload")
+        return tuple(args)
+
+
+def qwen4b_local_engineering_profile() -> LocalEngineeringProfile:
+    """Return the M10-verified Qwen3.5-4B Q4_K_M + llama.cpp b12843 profile (opt-in only)."""
+    return LocalEngineeringProfile(
+        profile_id="local-engineering-qwen4b-llamacpp",
+        model_id="qwen3.5-4b",
+        expected_model_sha256="25082A7DD3776CC3C741C6347D3BD04523F05796607B3FBC32FA3A25DFA1418C",
+        runtime_name="llama.cpp",
+        verified_runtime_build="b12843",
+        context_size=8192,
+        kv_cache_type="q8_0",
+        flash_attention=True,
+        parallel_slots=1,
+        cache_ram_mib=0,
+        ctx_checkpoints=0,
+        cache_prompt=False,
+        reasoning_budget=0,
+        text_only=True,
+        gpu_layers=99,
+        models_max=1,
+        auto_load=False,
+        auto_escalation=False,
+        auto_download=False,
+        cloud_inference=False,
+        min_free_ram_bytes=2 * 1024 * 1024 * 1024,
+        min_free_vram_bytes=4 * 1024 * 1024 * 1024,
+        max_external_vram_used_bytes=1536 * 1024 * 1024,
+        request_timeout_seconds=120.0,
+        output_budgets=(
+            ("simple", 192),
+            ("moderate", 640),
+            ("complex", 1536),
+            ("engineering_proposal", 2048),
+            ("mission_plan", 1024),
+        ),
+    )
+
+
 __all__ = [
     "HTTPTransport",
     "LlamaServerClient",
     "LlamaServerLifecycleAdapter",
+    "LocalEngineeringProfile",
     "MAX_MODEL_ID_CHARS",
     "MAX_OUTPUT_CHARS",
     "MAX_PROMPT_CHARS",
     "MAX_RESPONSE_BYTES",
     "MAX_SYSTEM_CHARS",
     "UrllibTransport",
+    "qwen4b_local_engineering_profile",
 ]

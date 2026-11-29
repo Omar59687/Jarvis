@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -308,8 +309,19 @@ class MissionPlanningService:
         if fallback is None:
             assert self.provider is not None and self.model is not None
             last_plan_error: str | None = None
+            try:
+                sig = inspect.signature(self.provider.generate)
+                supports_call_timeout = "timeout" in sig.parameters
+            except (TypeError, ValueError):
+                supports_call_timeout = False
             for attempt in range(self.config.max_attempts):
-                if attempt > 0 and (time.monotonic() - planning_started) >= self.config.planning_timeout_seconds:
+                remaining = self.config.planning_timeout_seconds - (time.monotonic() - planning_started)
+                if remaining < 0.1:
+                    fallback = fallback or "provider_timeout"
+                    break
+                if attempt > 0 and not supports_call_timeout and provider_timeout > remaining:
+                    # Provider cannot enforce a shorter per-call timeout than its fixed
+                    # client timeout; refuse retry rather than risk overshooting the deadline.
                     fallback = fallback or "provider_timeout"
                     break
                 if before_attempt is not None:
@@ -321,10 +333,14 @@ class MissionPlanningService:
                     else f"{prompt}\n\nPrevious plan failed deterministic validation ({last_plan_error}). Return valid JSON matching the exact schema with required_capabilities=[]."
                 )
                 try:
-                    result = self.provider.generate(
-                        call_prompt, self.model, system_prompt=system, temperature=0.0,
-                        max_output_tokens=self.config.max_output_tokens,
-                    )
+                    gen_kwargs: dict[str, Any] = {
+                        "system_prompt": system,
+                        "temperature": 0.0,
+                        "max_output_tokens": self.config.max_output_tokens,
+                    }
+                    if supports_call_timeout:
+                        gen_kwargs["timeout"] = min(float(provider_timeout), max(0.1, remaining))
+                    result = self.provider.generate(call_prompt, self.model, **gen_kwargs)
                     if (time.monotonic() - started > self.config.planning_timeout_seconds
                             or time.monotonic() - planning_started > self.config.planning_timeout_seconds):
                         raise ProviderTimeout("Planning exceeded its configured deadline")

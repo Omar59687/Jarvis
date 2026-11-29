@@ -451,6 +451,89 @@ class TestEngineeringFixesAndBudgets(unittest.TestCase):
         self.assertTrue(res.validation.python_syntax_valid)
         self.assertEqual(res.validation.status, ValidationStatus.VALID)
 
+    def test_mission_planner_enforces_remaining_deadline_and_cancellation(self) -> None:
+        from jarvis_core.mission_planning import MissionPlanningConfig, MissionPlanningService, TaskPlanningRequest
+
+        # 1. Timeout-capable provider receives bounded remaining timeout on retry and falls back on exhaustion.
+        class _TimeoutCapableProvider:
+            timeout = 10.0
+
+            def __init__(self) -> None:
+                self.timeouts: list[float | None] = []
+
+            def generate(self, prompt, model, *, system_prompt=None, temperature=0.0,
+                         max_output_tokens=192, timeout=None):
+                self.timeouts.append(timeout)
+                return GenerationResult(model, "not-json", True)
+
+        tp = _TimeoutCapableProvider()
+        req = TaskPlanningRequest("t-dl", "ws1", None, None, "Inspect module", (), ())
+        res = MissionPlanningService(
+            tp, model=DEFAULT_LOCAL_MODEL,
+            config=MissionPlanningConfig(planning_timeout_seconds=10.0, max_attempts=2),
+        ).plan("actor-1", req)
+        self.assertEqual(res.planner, "deterministic_fallback")
+        self.assertEqual(res.fallback_reason, "malformed_json")
+        self.assertEqual(len(tp.timeouts), 2)
+        self.assertTrue(all(t is not None and 0.1 <= t <= 10.0 for t in tp.timeouts))
+
+        # 2. Provider without per-call timeout skips retry when fixed timeout exceeds remaining budget.
+        class _FixedTimeoutProvider:
+            timeout = 10.0
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate(self, prompt, model, *, system_prompt=None, temperature=0.0, max_output_tokens=192):
+                self.calls += 1
+                time.sleep(0.05)
+                return GenerationResult(model, "not-json", True)
+
+        fp = _FixedTimeoutProvider()
+        res_fixed = MissionPlanningService(
+            fp, model=DEFAULT_LOCAL_MODEL,
+            config=MissionPlanningConfig(planning_timeout_seconds=10.0, max_attempts=2),
+        ).plan("actor-1", req)
+        self.assertEqual(fp.calls, 1)
+        self.assertEqual(res_fixed.planner, "deterministic_fallback")
+
+        # 3. Cancellation in before_attempt propagates cleanly.
+        class _Cancelled(RuntimeError):
+            pass
+
+        with self.assertRaises(_Cancelled):
+            MissionPlanningService(
+                tp, model=DEFAULT_LOCAL_MODEL,
+                config=MissionPlanningConfig(planning_timeout_seconds=10.0, max_attempts=2),
+            ).plan("actor-1", req, before_attempt=lambda: (_ for _ in ()).throw(_Cancelled()))
+
+    def test_selectable_local_engineering_profile_is_portable_and_bounded(self) -> None:
+        from jarvis_core.llamacpp import qwen4b_local_engineering_profile
+        from jarvis_core.model_provider import ProviderConfigurationError
+
+        prof = qwen4b_local_engineering_profile()
+        self.assertEqual(prof.model_id, "qwen3.5-4b")
+        self.assertEqual(prof.context_size, 8192)
+        self.assertEqual(prof.kv_cache_type, "q8_0")
+        self.assertEqual(prof.models_max, 1)
+        self.assertFalse(prof.auto_load)
+        self.assertFalse(prof.auto_escalation)
+        self.assertFalse(prof.auto_download)
+        self.assertFalse(prof.cloud_inference)
+
+        ini = prof.render_models_preset_ini("/models/qwen.gguf")
+        self.assertIn("ctx-size = 8192", ini)
+        self.assertIn("cache-type-k = q8_0", ini)
+        self.assertIn("no-cache-prompt = true", ini)
+
+        args = prof.server_args("/etc/jarvis/models.ini")
+        self.assertIn("--no-models-autoload", args)
+        self.assertIn("--models-max", args)
+        with self.assertRaises(ProviderConfigurationError):
+            prof.server_args("/etc/jarvis/models.ini", host="0.0.0.0")
+        with self.assertRaises(ProviderConfigurationError):
+            prof.render_models_preset_ini("")
+
 
 if __name__ == "__main__":
     unittest.main()
