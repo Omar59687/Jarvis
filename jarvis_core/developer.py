@@ -1601,9 +1601,14 @@ class DeveloperRepositoryService:
 
     def answer(self, actor_id: str, workspace_id: str, repository_id: str,
                question: str, provider: ModelProvider, model: str,
-               comparison: tuple[str, str] | None = None) -> DeveloperAnswer:
+               comparison: tuple[str, str] | None = None,
+               *, max_output_tokens: int = 384, max_attempts: int = 1) -> DeveloperAnswer:
         if not isinstance(question, str) or not question.strip() or len(question) > MAX_QUESTION_CHARS or "\x00" in question:
             raise ValueError("invalid developer question")
+        if type(max_output_tokens) is not int or not 192 <= max_output_tokens <= 1024:
+            raise ValueError("max_output_tokens must be between 192 and 1024")
+        if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
+            raise ValueError("max_attempts must be between 1 and 3")
         hits = self.search(actor_id, workspace_id, repository_id, question,
                            limit=3 if comparison else 5)
         change_items: list[dict[str, object]] = []
@@ -1637,12 +1642,25 @@ class DeveloperRepositoryService:
                 str(source["commit_sha"]), str(source["relative_path"]),
                 int(source["start_line"]) + start - 1, int(source["start_line"]) + end - 1,
                 excerpt, symbol))
-            records.append({"label": f"[{label}]", "path": source["relative_path"],
-                            "evidence_type": evidence_type, "language": source["language"],
-                            "analysis_status": source["analysis_status"],
-                            "start_line": evidence[-1].start_line,
-                            "end_line": evidence[-1].end_line, "symbol": symbol,
-                            "content": excerpt})
+            record_entry: dict[str, object] = {
+                "label": f"[{label}]", "path": source["relative_path"],
+                "evidence_type": evidence_type, "language": source["language"],
+                "analysis_status": source["analysis_status"],
+                "start_line": evidence[-1].start_line,
+                "end_line": evidence[-1].end_line, "symbol": symbol,
+                "content": excerpt,
+            }
+            if source["language"] == "python":
+                from .python_engineering import analyze_python_source
+                ast_summary = analyze_python_source(excerpt, str(source["relative_path"]))
+                if ast_summary.syntax_valid:
+                    record_entry["static_ast"] = {
+                        "imports": list(ast_summary.imports[:15]),
+                        "classes": list(ast_summary.classes[:15]),
+                        "functions": list(ast_summary.functions[:15]),
+                        "call_targets": list(ast_summary.call_targets[:20]),
+                    }
+            records.append(record_entry)
         for item in change_items:
             label = f"R{len(evidence) + 1}"
             evidence.append(DeveloperEvidence(label, repository_id, workspace_id, repo.name,
@@ -1656,37 +1674,45 @@ class DeveloperRepositoryService:
                 "symbol_hints": item.get("symbol_hints", []),
                 "symbol_status": item.get("symbol_status", "unavailable"),
                 "untrusted_diff_hunk": item["excerpt"]})
-        prompt = json.dumps({"question": question, "untrusted_repository_evidence": records},
-                            ensure_ascii=False)
-        generated = provider.generate(prompt, model, system_prompt=_SYSTEM,
-                                      temperature=0.0, max_output_tokens=384)
-        if (type(generated.done) is not bool or generated.done is not True
-                or generated.model != model or not isinstance(generated.text, str)
-                or len(generated.text) > MAX_ANSWER_CHARS or "\x00" in generated.text):
-            return DeveloperAnswer("I couldn't complete a source-grounded repository answer.", "incomplete_generation", ())
-        # Authorization and snapshot are rechecked after generation so a revoke
-        # or repository update during inference cannot release stale evidence.
-        current = self._repository(actor_id, workspace_id, repository_id)
-        self.db.require_access(actor_id, workspace_id, Permission.READ)
-        if current.head_commit != repo.head_commit:
-            raise StaleRepository()
-        self._ensure_current(actor_id, workspace_id, current)
-        text = generated.text.strip()
-        if not text or text == "JARVIS_ABSTAIN":
-            return DeveloperAnswer("I couldn't answer that from the indexed repository evidence.", "model_abstention", ())
-        try:
-            text.encode("utf-8", "strict")
-        except UnicodeEncodeError:
-            return DeveloperAnswer("I couldn't complete a source-grounded repository answer.", "incomplete_generation", ())
-        labels = _CITATION.findall(text)
-        without_valid = _CITATION.sub("", text)
-        invalid = _UNBRACKETED.search(without_valid) or _has_invalid_citation_brackets(text)
+        base_payload = {"question": question, "untrusted_repository_evidence": records}
         available = {item.label[1:]: item for item in evidence}
-        if not labels or invalid or any(label not in available for label in labels):
-            return DeveloperAnswer("The model response was withheld because its repository citation was invalid.",
-                                   "invalid_citations", ())
-        citations = tuple(available[label] for label in dict.fromkeys(labels))
-        return DeveloperAnswer(text, "valid_citations", citations)
+        valid_labels_text = ", ".join(f"[{item.label}]" for item in evidence)
+        for attempt in range(max_attempts):
+            payload = dict(base_payload)
+            if attempt > 0:
+                payload["citation_repair_note"] = (
+                    f"Previous response had missing or invalid citations. Cite only exact labels ({valid_labels_text}) "
+                    "or return JARVIS_ABSTAIN if evidence is insufficient."
+                )
+            prompt = json.dumps(payload, ensure_ascii=False)
+            generated = provider.generate(prompt, model, system_prompt=_SYSTEM,
+                                          temperature=0.0, max_output_tokens=max_output_tokens)
+            if (type(generated.done) is not bool or generated.done is not True
+                    or generated.model != model or not isinstance(generated.text, str)
+                    or len(generated.text) > MAX_ANSWER_CHARS or "\x00" in generated.text):
+                return DeveloperAnswer("I couldn't complete a source-grounded repository answer.", "incomplete_generation", ())
+            # Authorization and snapshot are rechecked after generation so a revoke
+            # or repository update during inference cannot release stale evidence.
+            current = self._repository(actor_id, workspace_id, repository_id)
+            self.db.require_access(actor_id, workspace_id, Permission.READ)
+            if current.head_commit != repo.head_commit:
+                raise StaleRepository()
+            self._ensure_current(actor_id, workspace_id, current)
+            text = generated.text.strip()
+            if not text or text == "JARVIS_ABSTAIN":
+                return DeveloperAnswer("I couldn't answer that from the indexed repository evidence.", "model_abstention", ())
+            try:
+                text.encode("utf-8", "strict")
+            except UnicodeEncodeError:
+                return DeveloperAnswer("I couldn't complete a source-grounded repository answer.", "incomplete_generation", ())
+            labels = _CITATION.findall(text)
+            without_valid = _CITATION.sub("", text)
+            invalid = _UNBRACKETED.search(without_valid) or _has_invalid_citation_brackets(text)
+            if labels and not invalid and all(label in available for label in labels):
+                citations = tuple(available[label] for label in dict.fromkeys(labels))
+                return DeveloperAnswer(text, "valid_citations", citations)
+        return DeveloperAnswer("The model response was withheld because its repository citation was invalid.",
+                               "invalid_citations", ())
 
     def revoke(self, actor_id: str, workspace_id: str, repository_id: str) -> None:
         self.db.initialize()

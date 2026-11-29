@@ -701,7 +701,7 @@ class LocalChatServer(ThreadingHTTPServer):
             router=self.intelligence_router,
             validator=self.answer_validator,
             coordinator=self.model_lifecycle,
-            budget=ReasoningBudget(max_inference_calls=3, max_output_tokens=192),
+            budget=ReasoningBudget(max_inference_calls=3, max_output_tokens=768),
         )
         self._last_intelligence_turn: dict[str, object] | None = None
         self.actor_id = configured_actor
@@ -3243,7 +3243,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     raw_context=history_context,
                     system_prompt=system_prompt,
                     temperature=None,
-                    max_output_tokens=192,
+                    max_output_tokens=None,
                     raise_provider_errors=True,
                 )
                 rag_result = None

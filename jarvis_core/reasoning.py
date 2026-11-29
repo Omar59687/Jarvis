@@ -135,6 +135,15 @@ class ReasoningResult:
         }
 
 
+def task_output_token_budget(complexity: TaskComplexity, max_budget: int = DEFAULT_MAX_OUTPUT_TOKENS) -> int:
+    """Return a bounded, task-appropriate output token limit (keeps simple chat compact)."""
+    if complexity is TaskComplexity.SIMPLE:
+        return min(max_budget, 192)
+    if complexity is TaskComplexity.MODERATE:
+        return min(max_budget, 512)
+    return min(max_budget, 768)
+
+
 def decompose_problem(
     prompt: str,
     category: TaskCategory,
@@ -265,13 +274,6 @@ class ReasoningOrchestrator:
         raise_provider_errors: bool = False,
     ) -> ReasoningResult:
         started = self._clock()
-        per_call_output_limit = min(self.budget.max_output_tokens, max_output_tokens or self.budget.max_output_tokens)
-        cumulative_output_cap = (
-            self.budget.max_cumulative_output_tokens
-            if self.budget.max_cumulative_output_tokens is not None
-            else per_call_output_limit * self.budget.max_inference_calls
-        )
-
         # Gather lifecycle & live hardware telemetry without mutating loaded models.
         available_models: set[str] | None = None
         active_model: str | None = None
@@ -297,6 +299,16 @@ class ReasoningOrchestrator:
             active_model=active_model,
             telemetry=telemetry,
             remaining_inference_budget=self.budget.max_inference_calls,
+        )
+        per_call_output_limit = (
+            min(self.budget.max_output_tokens, max_output_tokens)
+            if max_output_tokens is not None
+            else task_output_token_budget(routing.classification.complexity, self.budget.max_output_tokens)
+        )
+        cumulative_output_cap = (
+            self.budget.max_cumulative_output_tokens
+            if self.budget.max_cumulative_output_tokens is not None
+            else per_call_output_limit * self.budget.max_inference_calls
         )
         plan = decompose_problem(
             prompt,

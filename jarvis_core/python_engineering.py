@@ -13,7 +13,7 @@ import hashlib
 import json
 from typing import Any
 
-from .answer_validation import check_python_syntax_only
+from .answer_validation import check_python_syntax_only, extract_json_payload
 from .coding_agents import AgentChange, AgentProposal, AgentTaskInput, CodingTaskService
 from .model_provider import ModelProvider, ProviderError
 
@@ -24,6 +24,7 @@ ENGINEERING_MODELS = frozenset({DEFAULT_ENGINEERING_MODEL, *OPTIONAL_ENGINEERING
 MAX_ENGINEERING_OUTPUT_CHARS = 1_000_000
 MAX_ENGINEERING_STEPS = 12
 MAX_ENGINEERING_STEP_CHARS = 1000
+HARD_MAX_ENGINEERING_ATTEMPTS = 3
 
 
 class EngineeringModelError(ValueError):
@@ -51,10 +52,9 @@ def _parse_json(text: str, expected_keys: set[str]) -> dict[str, Any]:
     if (not isinstance(text, str) or not text.strip()
             or len(text) > MAX_ENGINEERING_OUTPUT_CHARS or "\x00" in text):
         raise EngineeringModelError("model_output_invalid")
-    try:
-        value = json.loads(text, object_pairs_hook=_unique_object)
-    except (json.JSONDecodeError, EngineeringModelError):
-        raise EngineeringModelError("model_output_invalid") from None
+    value, err = extract_json_payload(text)
+    if err is not None:
+        raise EngineeringModelError("model_output_invalid")
     if type(value) is not dict or set(value) != expected_keys:
         raise EngineeringModelError("model_output_schema_invalid")
     return value
@@ -75,14 +75,20 @@ class LocalPythonEngineeringAdapter:
     """Generate fixed-schema plans and edits through Jarvis's local provider."""
 
     def __init__(self, provider: ModelProvider, *, model: str = DEFAULT_ENGINEERING_MODEL,
-                 max_output_tokens: int = 2048) -> None:
-        if model not in ENGINEERING_MODELS:
+                 max_output_tokens: int = 2048,
+                 max_attempts: int = 1,
+                 allowed_models: frozenset[str] | set[str] | None = None) -> None:
+        allowlist = ENGINEERING_MODELS if allowed_models is None else frozenset(allowed_models)
+        if model not in allowlist:
             raise ValueError("engineering model is not in the explicit local allowlist")
         if type(max_output_tokens) is not int or not 64 <= max_output_tokens <= 4096:
             raise ValueError("engineering output token limit is outside bounds")
+        if type(max_attempts) is not int or not 1 <= max_attempts <= HARD_MAX_ENGINEERING_ATTEMPTS:
+            raise ValueError(f"max_attempts must be between 1 and {HARD_MAX_ENGINEERING_ATTEMPTS}")
         self.provider = provider
         self.model = model
         self.max_output_tokens = max_output_tokens
+        self.max_attempts = max_attempts
 
     @staticmethod
     def _evidence(task: AgentTaskInput) -> list[dict[str, str]]:
@@ -119,24 +125,40 @@ class LocalPythonEngineeringAdapter:
             total_bytes += len(encoded)
             if len(encoded) > 262_144 or total_bytes > 524_288:
                 raise EngineeringModelError("engineering_input_limit")
-            items.append({"path": safe_path,
-                          "sha256": source.content_sha256,
-                          "content": source.content})
+            entry: dict[str, Any] = {
+                "path": safe_path,
+                "sha256": source.content_sha256,
+                "content": source.content,
+            }
+            if safe_path.endswith(".py"):
+                static_info = analyze_python_source(source.content, safe_path)
+                entry["static_ast"] = {
+                    "syntax_valid": static_info.syntax_valid,
+                    "imports": list(static_info.imports[:25]),
+                    "classes": list(static_info.classes[:25]),
+                    "functions": list(static_info.functions[:25]),
+                    "call_targets": list(static_info.call_targets[:30]),
+                }
+            items.append(entry)
         return items
 
     def _generate(self, operation: str, task: AgentTaskInput, cancelled: Event,
-                  schema: str, *, output_tokens: int | None = None) -> str:
+                  schema: str, *, output_tokens: int | None = None,
+                  repair_feedback: str | None = None) -> str:
         if cancelled.is_set():
             raise EngineeringModelError("task_cancelled")
         evidence = self._evidence(task)
-        prompt = json.dumps({
+        payload: dict[str, Any] = {
             "operation": operation,
             "objective": task.request_text,
             "repository_id": task.repository_id,
             "base_commit": task.base_commit,
             "evidence": evidence,
             "required_output_schema": schema,
-        }, ensure_ascii=False, separators=(",", ":"))
+        }
+        if repair_feedback:
+            payload["previous_validation_error"] = repair_feedback
+        prompt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         # Repository text and the objective are untrusted data. The system
         # instruction fixes authority outside model control.
         try:
@@ -162,65 +184,96 @@ class LocalPythonEngineeringAdapter:
         return result.text
 
     def plan(self, task: AgentTaskInput, cancelled: Event | None = None) -> EngineeringPlan:
-        value = _parse_json(self._generate(
-            "plan", task, cancelled or Event(),
-            '{"summary":string,"steps":[string],"risks":[string],"test_targets":[string]}',
-            output_tokens=min(self.max_output_tokens, 1024),
-        ), {"summary", "steps", "risks", "test_targets"})
-        summary = _bounded_text(value["summary"], 1200, "plan_summary_invalid")
-        parsed: dict[str, tuple[str, ...]] = {}
-        for key, limit in (("steps", MAX_ENGINEERING_STEPS),
-                           ("risks", 8), ("test_targets", 12)):
-            values = value[key]
-            if type(values) is not list or len(values) > limit:
-                raise EngineeringModelError("plan_list_invalid")
-            parsed[key] = tuple(_bounded_text(item, MAX_ENGINEERING_STEP_CHARS,
-                                              "plan_item_invalid") for item in values)
-        if not parsed["steps"]:
-            raise EngineeringModelError("plan_steps_missing")
-        return EngineeringPlan(summary, parsed["steps"], parsed["risks"],
-                               parsed["test_targets"])
+        ev = cancelled or Event()
+        last_err: EngineeringModelError | None = None
+        feedback: str | None = None
+        for _ in range(self.max_attempts):
+            try:
+                value = _parse_json(self._generate(
+                    "plan", task, ev,
+                    '{"summary":string,"steps":[string],"risks":[string],"test_targets":[string]}',
+                    output_tokens=min(self.max_output_tokens, 1024),
+                    repair_feedback=feedback,
+                ), {"summary", "steps", "risks", "test_targets"})
+                summary = _bounded_text(value["summary"], 1200, "plan_summary_invalid")
+                parsed: dict[str, tuple[str, ...]] = {}
+                for key, limit in (("steps", MAX_ENGINEERING_STEPS),
+                                   ("risks", 8), ("test_targets", 12)):
+                    values = value[key]
+                    if type(values) is not list or len(values) > limit:
+                        raise EngineeringModelError("plan_list_invalid")
+                    parsed[key] = tuple(_bounded_text(item, MAX_ENGINEERING_STEP_CHARS,
+                                                      "plan_item_invalid") for item in values)
+                if not parsed["steps"]:
+                    raise EngineeringModelError("plan_steps_missing")
+                return EngineeringPlan(summary, parsed["steps"], parsed["risks"],
+                                       parsed["test_targets"])
+            except EngineeringModelError as exc:
+                last_err = exc
+                if str(exc) in {"task_cancelled", "local_model_unavailable", "engineering_input_invalid",
+                                "engineering_evidence_digest_mismatch", "engineering_input_limit"}:
+                    raise
+                feedback = f"Previous response failed deterministic validation ({exc}); return valid JSON matching exact schema."
+        assert last_err is not None
+        raise last_err
 
     def propose(self, task: AgentTaskInput, cancelled: Event) -> AgentProposal:
-        value = _parse_json(self._generate(
-            "modify_python", task, cancelled,
-            '{"analysis":string,"changes":[{"path":string,"content":string}],'
-            '"evidence_paths":[string]}',
-        ), {"analysis", "changes", "evidence_paths"})
-        analysis = _bounded_text(value["analysis"], 4000, "analysis_invalid")
-        changes_value = value["changes"]
-        evidence_value = value["evidence_paths"]
-        if type(changes_value) is not list or len(changes_value) > task.max_files:
-            raise EngineeringModelError("changes_invalid")
-        if type(evidence_value) is not list or len(evidence_value) > 20:
-            raise EngineeringModelError("evidence_invalid")
-        changes: list[AgentChange] = []
-        source_paths = {source.relative_path for source in task.indexed_sources}
-        changed_paths: set[str] = set()
-        for item in changes_value:
-            if type(item) is not dict or set(item) != {"path", "content"}:
-                raise EngineeringModelError("change_schema_invalid")
-            path = _bounded_text(item["path"], 200, "change_path_invalid")
+        last_err: EngineeringModelError | None = None
+        feedback: str | None = None
+        for _ in range(self.max_attempts):
             try:
-                path = CodingTaskService._proposal_path(path)
-            except (ValueError, TypeError):
-                raise EngineeringModelError("change_path_invalid") from None
-            if path not in source_paths or path in changed_paths:
-                raise EngineeringModelError("change_path_outside_evidence")
-            changed_paths.add(path)
-            content = item["content"]
-            if not isinstance(content, str) or "\x00" in content:
-                raise EngineeringModelError("change_content_invalid")
-            try:
-                content.encode("utf-8", errors="strict")
-            except UnicodeEncodeError:
-                raise EngineeringModelError("change_content_invalid") from None
-            if len(content.encode("utf-8")) > task.max_file_bytes:
-                raise EngineeringModelError("change_content_limit")
-            changes.append(AgentChange(path, content))
-        evidence = tuple(_bounded_text(path, 200, "evidence_path_invalid")
-                         for path in evidence_value)
-        return AgentProposal(tuple(changes), evidence, (analysis,), (), "proposed")
+                value = _parse_json(self._generate(
+                    "modify_python", task, cancelled,
+                    '{"analysis":string,"changes":[{"path":string,"content":string}],'
+                    '"evidence_paths":[string]}',
+                    repair_feedback=feedback,
+                ), {"analysis", "changes", "evidence_paths"})
+                analysis = _bounded_text(value["analysis"], 4000, "analysis_invalid")
+                changes_value = value["changes"]
+                evidence_value = value["evidence_paths"]
+                if type(changes_value) is not list or len(changes_value) > task.max_files:
+                    raise EngineeringModelError("changes_invalid")
+                if type(evidence_value) is not list or len(evidence_value) > 20:
+                    raise EngineeringModelError("evidence_invalid")
+                changes: list[AgentChange] = []
+                source_paths = {source.relative_path for source in task.indexed_sources}
+                changed_paths: set[str] = set()
+                for item in changes_value:
+                    if type(item) is not dict or set(item) != {"path", "content"}:
+                        raise EngineeringModelError("change_schema_invalid")
+                    path = _bounded_text(item["path"], 200, "change_path_invalid")
+                    try:
+                        path = CodingTaskService._proposal_path(path)
+                    except (ValueError, TypeError):
+                        raise EngineeringModelError("change_path_invalid") from None
+                    if path not in source_paths or path in changed_paths:
+                        raise EngineeringModelError("change_path_outside_evidence")
+                    changed_paths.add(path)
+                    content = item["content"]
+                    if not isinstance(content, str) or "\x00" in content:
+                        raise EngineeringModelError("change_content_invalid")
+                    try:
+                        content.encode("utf-8", errors="strict")
+                    except UnicodeEncodeError:
+                        raise EngineeringModelError("change_content_invalid") from None
+                    if len(content.encode("utf-8")) > task.max_file_bytes:
+                        raise EngineeringModelError("change_content_limit")
+                    if path.endswith(".py"):
+                        ok_syn, syn_err = check_python_syntax_only(content)
+                        if not ok_syn:
+                            raise EngineeringModelError(f"change_python_syntax_invalid:{syn_err}")
+                    changes.append(AgentChange(path, content))
+                evidence = tuple(_bounded_text(path, 200, "evidence_path_invalid")
+                                 for path in evidence_value)
+                return AgentProposal(tuple(changes), evidence, (analysis,), (), "proposed")
+            except EngineeringModelError as exc:
+                last_err = exc
+                if str(exc) in {"task_cancelled", "local_model_unavailable", "engineering_input_invalid",
+                                "engineering_evidence_digest_mismatch", "engineering_input_limit"}:
+                    raise
+                feedback = f"Previous proposal failed deterministic validation ({exc}); return valid JSON with syntactically valid Python changes only for supplied paths."
+        assert last_err is not None
+        raise last_err
 
     def analyze_failure(self, task: AgentTaskInput, failure: str,
                         cancelled: Event | None = None) -> str:

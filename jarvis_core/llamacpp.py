@@ -20,6 +20,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import socket
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Protocol
@@ -402,23 +403,75 @@ class LlamaServerLifecycleAdapter:
 
     def load_model(self, model_id: str, *, timeout: float = 120.0) -> str | None:
         LlamaServerClient.validate_model(model_id)
-        status, data = self._json_request("POST", "/models/load", {"model": model_id}, timeout)
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        status, data = self._json_request("POST", "/models/load", {"model": model_id}, min(30.0, max(1.0, float(timeout))))
         if status in (400, 404, 422, 501):
             raise ProviderModelUnavailable("Model could not be loaded or format is unsupported")
         if not 200 <= status < 300:
             raise ProviderHTTPError(f"Model load rejected with HTTP {status}")
         if data.get("success") is not True:
             raise ProviderModelUnavailable("Provider did not confirm model load success")
-        return model_id
+        # `llama-server` router mode loads asynchronously: poll `/models` until
+        # the target leaves `loading` and reaches `loaded`, or fail closed on timeout.
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderTimeout("Timed out waiting for llama-server model load to complete")
+            _, catalog = self._json_request("GET", "/models", None, min(10.0, max(1.0, remaining)))
+            entries = catalog.get("data")
+            if not isinstance(entries, list):
+                raise ProviderProtocolError("llama-server /models endpoint unavailable or invalid")
+            target_state: str | None = None
+            for entry in entries:
+                if isinstance(entry, dict) and str(entry.get("id") or "").strip() == model_id:
+                    raw_status = entry.get("status")
+                    if isinstance(raw_status, dict):
+                        target_state = str(raw_status.get("value") or "").strip().lower()
+                    elif isinstance(raw_status, str):
+                        target_state = raw_status.strip().lower()
+                    break
+            if target_state == "loaded":
+                return model_id
+            if target_state != "loading":
+                raise ProviderModelUnavailable("Model failed to reach loaded state in llama-server")
+            time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
 
     def unload_model(self, instance_id: str, *, timeout: float = 60.0) -> None:
         LlamaServerClient.validate_model(instance_id)
-        status, data = self._json_request("POST", "/models/unload", {"model": instance_id}, timeout)
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        status, data = self._json_request(
+            "POST", "/models/unload", {"model": instance_id}, min(30.0, max(1.0, float(timeout)))
+        )
         if not 200 <= status < 300 or data.get("success") is False:
             raise UnloadVerificationError(
                 "unload_rejected",
                 f"Provider rejected model unload for '{instance_id}' (HTTP {status})",
             )
+        # `llama-server` router mode unloads asynchronously: wait briefly until
+        # `/models` confirms `unloaded`, or raise UnloadVerificationError on timeout.
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UnloadVerificationError(
+                    "unload_timeout",
+                    f"Timed out waiting for '{instance_id}' to reach unloaded state",
+                )
+            _, catalog = self._json_request("GET", "/models", None, min(10.0, max(1.0, remaining)))
+            entries = catalog.get("data")
+            if not isinstance(entries, list):
+                raise ProviderProtocolError("llama-server /models endpoint unavailable or invalid")
+            target_state: str | None = None
+            for entry in entries:
+                if isinstance(entry, dict) and str(entry.get("id") or "").strip() == instance_id:
+                    raw_status = entry.get("status")
+                    if isinstance(raw_status, dict):
+                        target_state = str(raw_status.get("value") or "").strip().lower()
+                    elif isinstance(raw_status, str):
+                        target_state = raw_status.strip().lower()
+                    break
+            if target_state == "unloaded" or target_state is None:
+                return
+            time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
 
 
 __all__ = [

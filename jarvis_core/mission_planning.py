@@ -308,14 +308,19 @@ class MissionPlanningService:
             fallback = "context_budget_exceeded"
         if fallback is None:
             assert self.provider is not None and self.model is not None
+            last_plan_error: str | None = None
             for attempt in range(self.config.max_attempts):
                 if before_attempt is not None:
                     before_attempt()
                 attempts = attempt + 1
                 started = time.monotonic()
+                call_prompt = (
+                    prompt if not last_plan_error
+                    else f"{prompt}\n\nPrevious plan failed deterministic validation ({last_plan_error}). Return valid JSON matching the exact schema with required_capabilities=[]."
+                )
                 try:
                     result = self.provider.generate(
-                        prompt, self.model, system_prompt=system, temperature=0.0,
+                        call_prompt, self.model, system_prompt=system, temperature=0.0,
                         max_output_tokens=self.config.max_output_tokens,
                     )
                     if (time.monotonic() - started > self.config.planning_timeout_seconds
@@ -331,6 +336,7 @@ class MissionPlanningService:
                     break
                 except MissionPlanningError as exc:
                     fallback = exc.code
+                    last_plan_error = exc.code
                 except ProviderTimeout:
                     fallback = "provider_timeout"
                 except Exception:

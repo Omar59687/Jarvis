@@ -325,7 +325,7 @@ class TestLlamaServerLifecycleAndGuards(unittest.TestCase):
             telemetry=_FakeTelemetry(_make_snapshot()),
         )
         with self.assertRaises(UnloadVerificationError):
-            coord_sticky.ensure_model_loaded("bonsai-9b", explicit_switch=True, allow_unload_external=True)
+            coord_sticky.ensure_model_loaded("bonsai-9b", explicit_switch=True, allow_unload_external=True, timeout=0.05)
 
     def test_transitional_or_missing_residency_fails_closed(self) -> None:
         opener = _FakeLifecycleOpener([{"id": "qwen3.5-4b", "status": {"value": "loading"}}])
@@ -438,6 +438,44 @@ class TestLlamaServerLifecycleAndGuards(unittest.TestCase):
                 coord2.ensure_model_loaded("bonsai-9b", explicit_switch=True, allow_unload_external=True, timeout=0.1)
         finally:
             coord2.release_inference()
+
+    def test_async_loading_and_unloading_poll_transitions(self) -> None:
+        state = {"val": "unloaded", "polls": 0}
+
+        def async_opener(req: urllib.request.Request, timeout: float) -> tuple[int, bytes]:
+            method = req.get_method()
+            path = "/" + req.full_url.split("://", 1)[1].split("/", 1)[1]
+            if method == "GET" and path == "/models":
+                if state["val"] == "loading":
+                    state["polls"] += 1
+                    if state["polls"] >= 2:
+                        state["val"] = "loaded"
+                elif state["val"] == "unloading":
+                    state["polls"] += 1
+                    if state["polls"] >= 2:
+                        state["val"] = "unloaded"
+                return 200, json.dumps({
+                    "object": "list",
+                    "data": [{"id": "qwen3.5-4b", "status": {"value": "loaded" if state["val"] == "unloading" else state["val"]}}],
+                }).encode("utf-8")
+            if method == "POST" and path == "/models/load":
+                state["val"] = "loading"
+                state["polls"] = 0
+                return 200, json.dumps({"success": True}).encode("utf-8")
+            if method == "POST" and path == "/models/unload":
+                state["val"] = "unloading"
+                state["polls"] = 0
+                return 200, json.dumps({"success": True}).encode("utf-8")
+            return 404, b"{}"
+
+        backend = LlamaServerLifecycleAdapter("http://127.0.0.1:1236", opener=async_opener)
+        coord = ModelLifecycleCoordinator(backend, telemetry=_FakeTelemetry(_make_snapshot()))
+        rec = coord.ensure_model_loaded("qwen3.5-4b", explicit_switch=True, timeout=5.0)
+        self.assertIsNotNone(rec)
+        self.assertEqual(coord.active_model, "qwen3.5-4b")
+        coord.unload_active_model(timeout=5.0)
+        self.assertIsNone(coord.active_model)
+        self.assertEqual(coord.state, ModelLifecycleState.IDLE)
 
     def test_existing_provider_compatibility_in_make_server(self) -> None:
         srv_llama = make_server(
