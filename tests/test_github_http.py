@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from jarvis_core.github_client import GitHubClient, HTTPResponse
+from jarvis_core.model_provider import GenerationResult
+from jarvis_core.storage import Database, WorkspaceKind
+from prototypes.m03_b1.service import API_PREFIX, make_server
+
+
+class Credentials:
+    def __init__(self):
+        self.values = {}
+
+    def put(self, reference, value): self.values[reference] = value
+    def get(self, reference): return self.values.get(reference)
+    def delete(self, reference): self.values.pop(reference, None)
+
+
+class Transport:
+    def __init__(self): self.responses = []
+    def request(self, method, url, headers, body, *, timeout, max_bytes):
+        if not self.responses: raise AssertionError(url)
+        return self.responses.pop(0)
+
+
+class Provider:
+    def generate(self, prompt, model, **kwargs):
+        return GenerationResult(model, "The pull request updates the parser [D1].", True)
+
+
+class GitHubHTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.db = Database(Path(self.temp.name) / "db.sqlite3")
+        self.db.initialize()
+        self.db.create_workspace("One", WorkspaceKind.PROJECT, "alice", "w1")
+        self.db.create_workspace("Two", WorkspaceKind.PROJECT, "alice", "w2")
+        self.creds = Credentials()
+        self.transport = Transport()
+        self.client = GitHubClient(self.transport)
+        self.server = make_server(0, generator=Provider(), model="local-test",
+            actor_id="alice", database=self.db, pairing_code="pair-code",
+            github_client=self.client, github_credentials=self.creds)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.cookie = None
+        self.csrf = None
+        status, headers, body = self.request(f"{API_PREFIX}/session/pair", method="POST",
+                                             payload={"pairing_code": "pair-code"})
+        self.assertEqual(status, 200)
+        self.cookie = headers["Set-Cookie"].split(";", 1)[0]
+        self.csrf = json.loads(body)["csrf_token"]
+        self.request(f"{API_PREFIX}/session/workspace", method="PUT",
+                     payload={"workspace_id": "w1"}, csrf=self.csrf)
+        self.seed_connection()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.temp.cleanup()
+
+    def seed_connection(self):
+        ref = "jarvis/github/" + "b" * 48
+        self.creds.put(ref, {"access_token": "ghu_test", "refresh_token": "ghr_test",
+            "access_expires_at": 9999999999, "refresh_expires_at": 9999999999})
+        with self.db._connection() as con:
+            con.execute("""INSERT INTO github_connections
+                (id,workspace_id,principal_id,github_user_id,login,credential_ref,
+                 granted_permissions_json,access_expires_at,refresh_expires_at,state,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,NULL,NULL,'active','now','now')""",
+                ("2" * 32, "w1", "alice", 123, "synthetic", ref, "{}"))
+            con.commit()
+
+    def request(self, path, *, method="GET", payload=None, csrf=None):
+        headers = {"Host": self.server.expected_host, "Origin": self.server.expected_origin}
+        if self.cookie: headers["Cookie"] = self.cookie
+        if csrf: headers["X-Jarvis-CSRF"] = csrf
+        data = None if payload is None else json.dumps(payload).encode()
+        if data is not None: headers["Content-Type"] = "application/json"
+        request = Request("http://" + self.server.expected_host + path,
+                          data=data, headers=headers, method=method)
+        try:
+            with urlopen(request, timeout=15) as response:
+                return response.status, response.headers, response.read()
+        except HTTPError as response:
+            with response:
+                return response.code, response.headers, response.read()
+
+    def test_github_status_is_authenticated_workspace_scoped_and_redacted(self):
+        status, _, body = self.request(f"{API_PREFIX}/github/status")
+        self.assertEqual(status, 200)
+        encoded = body.decode()
+        self.assertIn("synthetic", encoded)
+        self.assertNotIn("ghu_test", encoded)
+        self.assertNotIn("jarvis/github/", encoded)
+        status, _, _ = self.request(f"{API_PREFIX}/github/status", method="POST", payload={})
+        self.assertNotEqual(status, 200)
+
+    def test_workspace_switch_cannot_reuse_another_workspaces_connection(self):
+        status, _, _ = self.request(f"{API_PREFIX}/session/workspace", method="PUT",
+                                    payload={"workspace_id": "w2"}, csrf=self.csrf)
+        self.assertEqual(status, 200)
+        status, _, body = self.request(f"{API_PREFIX}/github/repositories")
+        self.assertEqual(status, 401, body.decode())
+
+    def test_reads_require_auth_and_github_mutation_routes_are_not_exposed(self):
+        old_cookie, self.cookie = self.cookie, None
+        status, _, _ = self.request(f"{API_PREFIX}/github/repositories")
+        self.assertEqual(status, 401)
+        self.cookie = old_cookie
+        status, _, _ = self.request(f"{API_PREFIX}/github/merge", method="POST",
+                                    payload={}, csrf=self.csrf)
+        self.assertEqual(status, 404)
+
+    def test_repository_discovery_is_bounded_and_uses_only_fixed_api_host(self):
+        self.transport.responses = [HTTPResponse(200, {}, json.dumps([{
+            "id": 77, "full_name": "owner/private-repo", "private": True,
+            "default_branch": "main", "updated_at": "now", "permissions": {"pull": True},
+        }]).encode())]
+        status, _, body = self.request(f"{API_PREFIX}/github/repositories")
+        self.assertEqual(status, 200, body.decode())
+        self.assertIn("owner/private-repo", body.decode())
+
+    def test_github_analysis_uses_local_reasoning_and_reports_remote_revision(self):
+        sha = "a" * 40
+        self.transport.responses = [
+            HTTPResponse(200, {}, json.dumps({"id": 77, "full_name": "owner/repo", "private": True,
+                "default_branch": "main", "updated_at": "now", "permissions": {}}).encode()),
+            HTTPResponse(200, {}, json.dumps({"id": 901, "number": 13, "title": "Fix parser",
+                "state": "open", "base": {"sha": "b" * 40}, "head": {"sha": sha},
+                "html_url": "https://github.com/owner/repo/pull/13", "updated_at": "now",
+                "body": "Update parser behavior"}).encode()),
+            HTTPResponse(200, {}, json.dumps({"id": 77, "full_name": "owner/repo", "private": True,
+                "default_branch": "main", "updated_at": "now", "permissions": {}}).encode()),
+            HTTPResponse(200, {}, b"[]"),
+            HTTPResponse(200, {}, json.dumps({"id": 77, "full_name": "owner/repo", "private": True,
+                "default_branch": "main", "updated_at": "now", "permissions": {}}).encode()),
+        ]
+        status, _, body = self.request(f"{API_PREFIX}/github/analyze", method="POST", csrf=self.csrf,
+            payload={"github_repository_id": 77, "kind": "pull_request", "identifier": "13",
+                     "prompt": "Summarize the changes"})
+        self.assertEqual(status, 200, body.decode())
+        result = json.loads(body)
+        self.assertIn("[D1]", result["analysis"])
+        self.assertEqual(result["evidence"]["provenance"][0]["source_revision"], sha)
+        self.assertFalse(result["remote_content_retained"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -465,3 +465,10 @@ completed and reviewed. M08 mission execution remains simulation-only.
 - Original M10 v1 30-case held-out split (`eval/datasets/m10_benchmark_cases.json`) scored `17/30` M10 vs `12/30` M09; rigid exact-substring scoring rules and omitted raw responses prevented retrospective semantic classification. A separately prepared advanced V2 benchmark is **unavailable** in the current repository.
 
 **Open / Preserved Gates:** Production code execution remains disabled (`HTTP 423 real_execution_disabled`) pending independent host-isolation security review; Zen + VS Code simultaneous multitasking remains pending; Jarvis is not hallucination-proof or fully autonomous in production; original 170 frozen checkpoints and backup remain preserved.
+# M11-A GitHub engineering intelligence (2026-11-29)
+
+**Confirmed by owner:** Python backend; read-only GitHub in M11-A; least-privilege GitHub App user authorization; Windows Credential Manager persistence with no plaintext fallback; GitHub metadata/logs ephemeral; VS Code first IDE (future M11-B TypeScript extension, private VSIX); local proposals bind to explicitly selected commits; remote evidence binds to fetched revisions; synthetic live acceptance; production execution remains disabled.
+
+**Implemented:** Standard-library HTTPS client with fixed GitHub endpoints, redirects/proxies disabled for API requests, bounded reads/retries and validated short-lived Actions log download redirects; device flow without a client secret; additive workspace/principal-scoped metadata tables; existing Jarvis workspace authorization; read-only REST surface and provenance-aware local evidence/proposals. See [M11-A design](M11_A_GITHUB.md).
+
+**Open:** Owner must register/configure the GitHub App and provide its public Client ID to the local backend. Live auth and real Windows Credential Manager validation remain pending. Reconfirm GitHub permission behavior and approved blob redirect domains against current official documentation before deployment. Discussion-specific GraphQL is not included. Independent security review remains required before any production execution activation.

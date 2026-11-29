@@ -63,6 +63,9 @@ class ContextCandidate:
     end_line: int | None = None
     source_sha256: str | None = None
     base_score: float = 1.0
+    source_namespace: str | None = None
+    source_revision: str | None = None
+    source_identifier: str | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,9 @@ class SelectedContextItem:
     start_line: int | None = None
     end_line: int | None = None
     content_sha256: str = ""
+    source_namespace: str | None = None
+    source_revision: str | None = None
+    source_identifier: str | None = None
 
     def to_provenance_dict(self) -> dict[str, Any]:
         return {
@@ -99,6 +105,9 @@ class SelectedContextItem:
             "original_chars": self.original_chars,
             "included_chars": len(self.content),
             "content_sha256": self.content_sha256,
+            "source_namespace": self.source_namespace,
+            "source_revision": self.source_revision,
+            "source_identifier": self.source_identifier,
         }
 
 
@@ -296,6 +305,9 @@ class ContextIntelligenceEngine:
                     start_line=cand.start_line,
                     end_line=cand.end_line,
                     content_sha256=digest,
+                    source_namespace=cand.source_namespace,
+                    source_revision=cand.source_revision,
+                    source_identifier=cand.source_identifier,
                 )
             )
             remaining -= len(raw_content)
