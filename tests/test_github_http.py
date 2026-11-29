@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import io
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import tempfile
 import threading
 import unittest
+import zipfile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from jarvis_core.github_client import GitHubClient, HTTPResponse
+from jarvis_core.github_client import (GitHubClient, GitHubError, HTTPResponse,
+                                       MAX_LOG_ARCHIVE, UrllibTransport)
+from jarvis_core.github_service import GitHubService
 from jarvis_core.model_provider import GenerationResult
 from jarvis_core.storage import Database, WorkspaceKind
 from prototypes.m03_b1.service import API_PREFIX, make_server
@@ -24,8 +29,11 @@ class Credentials:
 
 
 class Transport:
-    def __init__(self): self.responses = []
+    def __init__(self):
+        self.responses = []
+        self.calls = []
     def request(self, method, url, headers, body, *, timeout, max_bytes):
+        self.calls.append((method, url, dict(headers), body, max_bytes))
         if not self.responses: raise AssertionError(url)
         return self.responses.pop(0)
 
@@ -36,6 +44,104 @@ class Provider:
 
 
 class GitHubHTTPTests(unittest.TestCase):
+    def test_urllib_transport_preserves_redirect_and_http_error_responses(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "https://abc.blob.core.windows.net/log.zip")
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b"missing")
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        transport = UrllibTransport()
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        redirect = transport.request("GET", base + "/redirect", {}, None,
+                                     timeout=2, max_bytes=128)
+        self.assertEqual(redirect.status, 302)
+        self.assertEqual(redirect.headers["Location"],
+                         "https://abc.blob.core.windows.net/log.zip")
+        missing = transport.request("GET", base + "/missing", {}, None,
+                                    timeout=2, max_bytes=128)
+        self.assertEqual(missing.status, 404)
+        self.assertEqual(missing.body, b"missing")
+
+    def test_urllib_transport_rejects_oversized_success_body(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"123456")
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        with self.assertRaisesRegex(GitHubError, "github_response_too_large"):
+            UrllibTransport().request("GET", f"http://127.0.0.1:{server.server_port}/",
+                                      {}, None, timeout=2, max_bytes=4)
+
+    def test_workflow_log_redirect_download_is_bounded_and_drops_bearer(self):
+        archive_out = io.BytesIO()
+        with zipfile.ZipFile(archive_out, "w") as archive:
+            archive.writestr("job/step.log", "bounded log")
+        archive_bytes = archive_out.getvalue()
+        transport = Transport()
+        transport.responses = [
+            HTTPResponse(302, {
+                "Location": "https://abc.blob.core.windows.net/logs?sig=temporary",
+                "Content-Type": "application/zip",
+            }, b""),
+            HTTPResponse(200, {"Content-Type": "application/zip"}, archive_bytes),
+        ]
+        client = GitHubClient(transport)
+        url, content_type = client.request_log_redirect(
+            "/repos/owner/repo/actions/runs/1/logs", "ghu_not-for-output")
+        fetched = client.fetch_log_archive(url, content_type=content_type)
+        self.assertEqual(fetched, archive_bytes)
+        self.assertLessEqual(len(fetched), MAX_LOG_ARCHIVE)
+        self.assertEqual(transport.calls[0][2]["Authorization"],
+                         "Bearer ghu_not-for-output")
+        self.assertNotIn("Authorization", transport.calls[1][2])
+        self.assertEqual(transport.calls[1][4], MAX_LOG_ARCHIVE)
+        logs = GitHubService._extract_zip_logs(fetched)
+        self.assertEqual(logs[0]["content"], "bounded log")
+
+    def test_workflow_log_invalid_redirect_and_api_redirect_are_rejected(self):
+        transport = Transport()
+        transport.responses = [HTTPResponse(302, {
+            "Location": "https://evil.example/log.zip",
+        }, b"")]
+        client = GitHubClient(transport)
+        with self.assertRaisesRegex(GitHubError, "unsafe_download_url"):
+            client.request_log_redirect(
+                "/repos/owner/repo/actions/runs/1/logs", "ghu_not-for-output")
+        transport.responses = [HTTPResponse(302, {"Location": "https://evil.example/"}, b"")]
+        with self.assertRaises(GitHubError) as caught:
+            client.request_json("GET", "/user", "ghu_not-for-output")
+        self.assertEqual(caught.exception.status, 302)
+
+    def test_malformed_log_archive_fails_closed(self):
+        with self.assertRaisesRegex(GitHubError, "github_log_archive_invalid"):
+            GitHubService._extract_zip_logs(b"not a zip archive")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

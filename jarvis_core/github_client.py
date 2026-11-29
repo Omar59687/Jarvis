@@ -61,8 +61,10 @@ class UrllibTransport:
         request = Request(url, data=body, headers=dict(headers), method=method)
         try:
             response = self._opener.open(request, timeout=timeout)
-        except HTTPError as response:
-            pass
+        except HTTPError as exc:
+            # Exception target names are cleared when the except block exits.
+            # Keep the response in a separate local for the shared bounded read.
+            response = exc
         except (URLError, TimeoutError, OSError, http.client.HTTPException):
             raise GitHubError("github_transport_error") from None
         with response:
@@ -77,7 +79,8 @@ def validate_download_url(value: str, *, allowed_hosts: tuple[str, ...] = ("blob
     """Check the documented Azure Blob Actions-log destination family.
 
     The returned URL is fetched without GitHub Authorization and automatic
-    redirects are disabled. Host suffixes are label-boundary checked.
+    redirects are disabled. Host suffixes are label-boundary checked. GitHub's
+    documented Actions log receiver is allowed as one exact host.
     """
     try:
         parsed = urlsplit(value)
@@ -85,7 +88,8 @@ def validate_download_url(value: str, *, allowed_hosts: tuple[str, ...] = ("blob
         port = parsed.port
     except ValueError:
         raise GitHubError("unsafe_download_url") from None
-    allowed = any(host.endswith("." + suffix) for suffix in allowed_hosts)
+    allowed = (host == "results-receiver.actions.githubusercontent.com"
+               or any(host.endswith("." + suffix) for suffix in allowed_hosts))
     if (parsed.scheme != "https" or not host or parsed.username or parsed.password
             or port not in (None, 443) or not allowed or parsed.fragment
             or len(value) > 8192):

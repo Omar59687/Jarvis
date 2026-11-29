@@ -98,9 +98,13 @@ class GitHubClientTests(unittest.TestCase):
     def test_log_redirect_is_https_allowlisted_and_token_is_not_forwarded(self):
         self.assertEqual(validate_download_url("https://abc.blob.core.windows.net/logs?sig=x"),
                          "https://abc.blob.core.windows.net/logs?sig=x")
+        self.assertEqual(validate_download_url(
+            "https://results-receiver.actions.githubusercontent.com/logs?sig=x"),
+            "https://results-receiver.actions.githubusercontent.com/logs?sig=x")
         for url in ("http://abc.blob.core.windows.net/logs", "https://evil.example/log",
                     "https://blob.core.windows.net/log", "https://user@abc.blob.core.windows.net/log",
-                    "https://abc.blob.core.windows.net:444/log"):
+                    "https://abc.blob.core.windows.net:444/log",
+                    "https://sub.results-receiver.actions.githubusercontent.com/log"):
             with self.subTest(url=url), self.assertRaisesRegex(GitHubError, "unsafe_download_url"):
                 validate_download_url(url)
 
