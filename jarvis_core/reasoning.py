@@ -16,13 +16,13 @@ Security & honesty notes:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 import threading
 import time
 from typing import Any, Callable, Sequence
 
-from .answer_validation import AnswerValidator, ValidationReport, ValidationStatus
+from .answer_validation import AnswerValidator, ValidationIssue, ValidationReport, ValidationStatus
 from .context_intelligence import (
     ContextBundle,
     ContextCandidate,
@@ -272,6 +272,7 @@ class ReasoningOrchestrator:
         max_output_tokens: int | None = None,
         cancelled: threading.Event | None = None,
         raise_provider_errors: bool = False,
+        diagnostic_validator: Callable[[str, ContextBundle | None], Sequence[ValidationIssue]] | None = None,
     ) -> ReasoningResult:
         started = self._clock()
         # Gather lifecycle & live hardware telemetry without mutating loaded models.
@@ -419,6 +420,26 @@ class ReasoningOrchestrator:
                 require_citations=require_citations,
                 context_truncated=bool(context_bundle and context_bundle.truncated),
             )
+            if diagnostic_validator is not None:
+                try:
+                    extra_issues = tuple(diagnostic_validator(answer, context_bundle))
+                except Exception:
+                    extra_issues = (ValidationIssue(
+                        "diagnostic_validator_failure", "error",
+                        "Deterministic diagnostic validation failed safely.", fixable=True,
+                    ),)
+                if extra_issues:
+                    has_error = any(x.severity == "error" for x in extra_issues)
+                    validation = replace(
+                        validation,
+                        status=ValidationStatus.INVALID if has_error else ValidationStatus.NEEDS_REVIEW,
+                        issues=validation.issues + extra_issues,
+                        contradiction_detected=(validation.contradiction_detected or any(
+                            x.code == "diagnostic_contradiction" for x in extra_issues)),
+                        uncertainty_expressed=(validation.uncertainty_expressed or any(
+                            x.code in {"diagnostic_uncertainty_missing", "diagnostic_truncation_uncertainty"}
+                            for x in extra_issues)),
+                    )
             if not validation.has_fixable_errors:
                 break
             if calls_used >= self.budget.max_inference_calls:
@@ -435,6 +456,25 @@ class ReasoningOrchestrator:
                 require_citations=require_citations,
                 context_truncated=bool(context_bundle and context_bundle.truncated),
             )
+            if diagnostic_validator is not None:
+                try:
+                    extra_issues = tuple(diagnostic_validator(answer, context_bundle))
+                except Exception:
+                    extra_issues = (ValidationIssue(
+                        "diagnostic_validator_failure", "error",
+                        "Deterministic diagnostic validation failed safely.", fixable=True,
+                    ),)
+                if extra_issues:
+                    validation = replace(
+                        validation,
+                        status=ValidationStatus.INVALID,
+                        issues=validation.issues + extra_issues,
+                        contradiction_detected=(validation.contradiction_detected or any(
+                            x.code == "diagnostic_contradiction" for x in extra_issues)),
+                        uncertainty_expressed=(validation.uncertainty_expressed or any(
+                            x.code in {"diagnostic_uncertainty_missing", "diagnostic_truncation_uncertainty"}
+                            for x in extra_issues)),
+                    )
 
         elapsed_total = max(0.0, self._clock() - started)
         uncertainty_list = list(validation.unresolved_uncertainty)

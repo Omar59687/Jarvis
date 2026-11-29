@@ -187,6 +187,9 @@ class ContextIntelligenceEngine:
             return {
                 "repository_symbol": 1.6,
                 "repository_file": 1.4,
+                "github_workflow_log": 1.7,
+                "github_source_diff": 1.6,
+                "github_workflow_run": 1.2,
                 "document": 0.9,
                 "memory": 0.7,
                 "conversation": 0.5,
@@ -197,6 +200,9 @@ class ContextIntelligenceEngine:
                 "memory": 1.3,
                 "repository_file": 1.2,
                 "repository_symbol": 1.1,
+                "github_workflow_log": 1.4,
+                "github_source_diff": 1.2,
+                "github_workflow_run": 1.0,
                 "conversation": 0.6,
             }.get(source_type, 1.0)
         return {
@@ -204,6 +210,9 @@ class ContextIntelligenceEngine:
             "memory": 1.1,
             "repository_file": 1.0,
             "repository_symbol": 1.0,
+            "github_workflow_log": 1.15,
+            "github_source_diff": 1.05,
+            "github_workflow_run": 1.0,
             "conversation": 0.9,
         }.get(source_type, 1.0)
 
@@ -243,7 +252,8 @@ class ContextIntelligenceEngine:
 
         scored.sort(key=lambda entry: (-entry[0], entry[1]))
 
-        # Deduplicate while preserving provenance separation across source_type + commit_sha.
+        # Deduplicate within one source identity. Distinct GitHub log windows,
+        # files, and revisions must remain separate even when their text matches.
         deduped: list[tuple[float, ContextCandidate]] = []
         seen_keys: set[tuple[Any, ...]] = set()
         duplicates_removed = 0
@@ -252,7 +262,8 @@ class ContextIntelligenceEngine:
             if not words:
                 duplicates_removed += 1
                 continue
-            key = (cand.source_type, cand.commit_sha, words)
+            key = (cand.source_type, cand.commit_sha, cand.source_namespace,
+                   cand.source_identifier, words)
             if key in seen_keys:
                 duplicates_removed += 1
                 continue

@@ -32,6 +32,11 @@ from jarvis_core.developer import DeveloperRepositoryService, RepositoryError, S
 from jarvis_core.github_auth import GitHubAppDeviceAuthorization, WindowsCredentialManager
 from jarvis_core.github_client import GitHubClient, GitHubError
 from jarvis_core.github_service import GitHubService
+from jarvis_core.diagnostic_evidence import (
+    DIAGNOSTIC_REQUIRED_JSON_KEYS,
+    DIAGNOSTIC_SYSTEM_PROMPT,
+    DiagnosticReportValidator,
+)
 from jarvis_core.context_intelligence import ContextCandidate
 from jarvis_core.approved_changes import ApprovedFileChangeService
 from jarvis_core.coding_agents import CodingAuthorizationDenied
@@ -1874,8 +1879,22 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                         or not isinstance(identifier, str) or not isinstance(prompt, str)
                         or not prompt.strip() or len(prompt) > MAX_MESSAGE_CHARS):
                     raise ValueError("invalid_request")
-                candidates = [service.evidence_candidate(
-                    workspace, service.evidence(actor, workspace, remote_id, kind, identifier))]
+                evidence = service.evidence(actor, workspace, remote_id, kind, identifier,
+                                            diagnostic_query=prompt.strip())
+                diagnostic_validator = None
+                expected_output = None
+                required_json_keys = None
+                diagnostic_report_validator = None
+                system_prompt = None
+                if kind == "workflow_run" and evidence.diagnostic_selection is not None:
+                    candidates = service.evidence_candidates(workspace, evidence)
+                    diagnostic_report_validator = DiagnosticReportValidator(evidence.diagnostic_selection)
+                    diagnostic_validator = diagnostic_report_validator.validate
+                    expected_output = OutputStructure.JSON
+                    required_json_keys = set(DIAGNOSTIC_REQUIRED_JSON_KEYS)
+                    system_prompt = DIAGNOSTIC_SYSTEM_PROMPT
+                else:
+                    candidates = [service.evidence_candidate(workspace, evidence)]
                 local_repository_id = value.get("local_repository_id")
                 local_commit = value.get("local_commit")
                 if local_repository_id is not None or local_commit is not None:
@@ -1914,13 +1933,36 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 try:
                     result = self.server.reasoning_orchestrator.run(
                         prompt.strip(), workspace_id=workspace, context_candidates=tuple(candidates),
-                        require_citations=True, raise_provider_errors=True)
+                        require_citations=True, raise_provider_errors=True,
+                        expected_output=expected_output, required_json_keys=required_json_keys,
+                        system_prompt=system_prompt, diagnostic_validator=diagnostic_validator)
                     if not self._chat_workspace_is_current(session_id, workspace):
                         return
+                    if diagnostic_report_validator is not None \
+                            and result.validation.status.value == "invalid":
+                        self._json(422, {
+                            "error": "diagnostic_validation_failed",
+                            "diagnostic_validation": result.validation.to_dict(),
+                            "model": result.model,
+                            "remote_content_retained": False,
+                        })
+                        return
+                    analysis = (diagnostic_report_validator.render(
+                        result.answer, result.context_bundle)
+                        if diagnostic_report_validator is not None else result.answer)
+                    diagnostic_report = (diagnostic_report_validator.parse(result.answer)
+                                         if diagnostic_report_validator is not None else None)
+                    diagnostic_metadata = (evidence.diagnostic_selection.to_metadata({
+                        item.item_id.rsplit(":", 1)[-1]: item.label
+                        for item in (result.context_bundle.items if result.context_bundle else ())
+                    }) if evidence.diagnostic_selection is not None else None)
                     self._json(200, {"workspace_id": workspace, "github_repository_id": remote_id,
-                        "analysis": result.answer, "model": result.model,
+                        "analysis": analysis, "model": result.model,
                         "dashboard": result.to_dashboard_dict(),
                         "evidence": result.context_bundle.to_metadata() if result.context_bundle else None,
+                        **({"diagnostic_report": diagnostic_report,
+                            "diagnostic_selection": diagnostic_metadata}
+                           if diagnostic_report_validator is not None else {}),
                         "remote_content_retained": False})
                 finally:
                     self.server.sessions.end_chat(session_id, expected_owner=owner)

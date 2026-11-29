@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from jarvis_core.developer import DeveloperRepositoryService
@@ -14,6 +15,7 @@ from jarvis_core.github_auth import GitHubAppDeviceAuthorization
 from jarvis_core.github_client import (GitHubClient, GitHubError, HTTPResponse,
                                        validate_download_url)
 from jarvis_core.github_service import GitHubService, _remote_text
+from jarvis_core.diagnostic_evidence import DiagnosticReportValidator
 from jarvis_core.context_intelligence import ContextIntelligenceEngine
 from jarvis_core.intelligence_router import TaskCategory
 from jarvis_core.storage import AccessDenied, Database, Permission, WorkspaceKind
@@ -281,6 +283,32 @@ class GitHubServiceTests(unittest.TestCase):
         self.assertTrue(all(call[1].startswith("https://api.github.com/user/repos?")
                             for call in self.transport.calls))
 
+    def test_workflow_run_pull_references_are_whitelisted_and_redacted(self):
+        self.seed_connection()
+        sha = "f" * 40
+        self.transport.responses = [
+            response({"id": 77, "full_name": "owner/repo", "private": True,
+                      "default_branch": "main", "updated_at": "now", "permissions": {}}),
+            response({"workflow_runs": [{
+                "id": 99, "name": "CI", "event": "pull_request", "status": "completed",
+                "conclusion": "failure", "head_branch": "feature/token=private",
+                "head_sha": sha, "html_url": "https://github.com/owner/repo/actions/runs/99",
+                "pull_requests": [{
+                    "number": 13, "html_url": "https://github.com/owner/repo/pull/13",
+                    "head": {"sha": sha, "ref": "feature/token=private"},
+                    "base": {"sha": "a" * 40, "ref": "main"},
+                    "unexpected": "must not be returned",
+                }],
+            }]})
+        ]
+        runs = self.service.workflow_runs("alice", "w1", 77)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["pull_requests"][0]["number"], 13)
+        self.assertEqual(runs[0]["pull_requests"][0]["head_sha"], sha)
+        encoded = json.dumps(runs)
+        self.assertNotIn("token=private", encoded)
+        self.assertNotIn("unexpected", encoded)
+
     def test_remote_metadata_and_pr_evidence_preserve_actual_revision(self):
         self.seed_connection()
         sha = "a" * 40
@@ -325,6 +353,82 @@ class GitHubServiceTests(unittest.TestCase):
         self.assertEqual(provenance["source_revision"], sha)
         self.assertEqual(provenance["source_identifier"], "repo:77:github_pull_request:13")
         self.assertIn("untrusted data", bundle.rendered_text.lower())
+
+    def test_workflow_evidence_selects_late_failure_and_source_hunk_with_provenance(self):
+        self.seed_connection()
+        run_sha = "d" * 40
+        pr_sha = "e" * 40
+        log = "\n".join(["routine setup output"] * 1200 + [
+            "FAIL: test_deadline (tests.test_planner.PlannerTests.test_deadline)",
+            "Traceback (most recent call last):",
+            "AssertionError: 2 != 1",
+        ])
+        logs = [{"path": "windows-job.txt", "content": log,
+                 "content_sha256": "f" * 64, "truncated": False}]
+        run = {"id": 901, "name": "CI", "event": "pull_request", "status": "completed",
+               "conclusion": "failure", "head_branch": "feature/retry",
+               "head_sha": run_sha, "html_url": "https://github.com/owner/repo/actions/runs/901",
+               "repository_id": 77, "pull_requests": [{"number": 13}]}
+        pull = {"id": 9013, "number": 13, "repository_id": 77, "repository": "owner/repo",
+                "title": "Guard retries", "state": "closed", "draft": False,
+                "base_sha": "a" * 40, "head_sha": pr_sha,
+                "html_url": "https://github.com/owner/repo/pull/13", "updated_at": "now"}
+        patch_text = "\n".join([
+            "@@ -10,5 +10,5 @@",
+            "-    if provider_timeout > remaining:",
+            "+    if provider_timeout >= remaining:",
+            "         fallback = \"provider_timeout\"",
+            "         break",
+        ])
+        files = [{"filename": "src/planner.py", "status": "modified", "patch": patch_text,
+                  "sha": "b" * 40, "repository_id": 77, "pull_number": 13,
+                  "base_sha": pull["base_sha"], "head_sha": pr_sha,
+                  "source_revision": pr_sha}]
+        with (patch.object(self.service, "workflow_runs", return_value=[run]),
+              patch.object(self.service, "workflow_log", return_value={"logs": logs, "retained": False}),
+              patch.object(self.service, "pull_request", return_value=pull),
+              patch.object(self.service, "pull_files", return_value=files),
+              patch.object(self.service, "metadata", return_value={"full_name": "owner/repo"})):
+            evidence = self.service.evidence("alice", "w1", 77, "workflow_run", "901",
+                                             diagnostic_query="test_deadline retry timeout")
+        self.assertTrue(evidence.truncated)
+        self.assertLessEqual(len(evidence.content), 20_000)
+        selection = evidence.diagnostic_selection
+        self.assertIsNotNone(selection)
+        self.assertEqual(len(selection.findings), 1)
+        self.assertEqual(selection.findings[0].actual, 2)
+        self.assertEqual(selection.findings[0].expected, 1)
+        self.assertTrue(selection.cause_candidates)
+        log_component = next(c for c in selection.components if c.component_type == "workflow_log")
+        diff_component = next(c for c in selection.components if c.component_type == "source_diff")
+        self.assertIn("AssertionError: 2 != 1", log_component.content)
+        self.assertIn("provider_timeout >=", diff_component.content)
+        self.assertGreater(log_component.start_line, 1000)
+        candidates = self.service.evidence_candidates("w1", evidence)
+        bundle = ContextIntelligenceEngine().assemble(
+            workspace_id="w1", query="Explain retry failure",
+            category=TaskCategory.PYTHON_DEBUGGING, candidates=candidates,
+        )
+        self.assertTrue(bundle.truncated is False or bundle.overflow_recovered)
+        cause = selection.cause_candidates[0]
+        finding = next(f for f in selection.findings if f.finding_id == cause.finding_id)
+        comparison = next(c for c in selection.comparison_changes if c.change_id == cause.source_change_id)
+        labels = {component.component_id: next(
+            item.label for item in bundle.items if component.component_id in item.item_id)
+            for component in selection.components
+            if any(component.component_id in item.item_id for item in bundle.items)}
+        report = {"observed_failure_ids": [finding.finding_id],
+                  "source_component_ids": [comparison.source_component_id],
+                  "root_cause_finding_id": cause.finding_id,
+                  "root_cause_source_component_id": cause.source_component_id,
+                  "citations": [f"[{labels[finding.component_id]}]",
+                                f"[{labels[comparison.source_component_id]}]"],
+                  "uncertainty": ["cause_not_deterministically_supported", "evidence_truncated"],
+                  "recommended_source_component_ids": [comparison.source_component_id],
+                  "comparison_checks": [{"change_id": comparison.change_id,
+                    "before_at_equality": comparison.before_at_equality,
+                    "after_at_equality": comparison.after_at_equality}]}
+        self.assertEqual(DiagnosticReportValidator(selection).validate(json.dumps(report), bundle), ())
 
     def test_local_repository_link_requires_manage_sources_and_current_index(self):
         self.seed_connection()
