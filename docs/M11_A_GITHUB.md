@@ -1,6 +1,6 @@
 # M11-A — Read-only GitHub intelligence
 
-**Status:** Implemented locally on `feature/m11-developer-integrations`; owner authorization, controlled backend-restart acceptance, and authenticated HTTP read-only acceptance are confirmed. The local-AI quality gate is not accepted; independent security review remains open. No GitHub write API is exposed.
+**Status:** Implemented locally on `feature/m11-developer-integrations`; owner authorization, controlled backend-restart acceptance, and authenticated HTTP read-only acceptance are confirmed. The general diagnostic evidence/reasoning repair is implemented and regression-tested; live inference revalidation is pending resource admission. Independent security review remains open. No GitHub write API is exposed.
 
 ## Authentication setup
 
@@ -48,4 +48,16 @@ The authenticated analysis used the correct PR #30 run; an initial candidate was
 
 **Regression evidence after the transport correction:** Focused HTTP tests passed 10/10; GitHub integration tests passed 22/22. The full Python 3.12 suite passed 595 tests with 10 platform/privilege skips and no failures; Node passed 32/32.
 
-**Open for M11-A closure:** Correct the local evidence-analysis path so the bounded prompt preserves the relevant failure excerpt, then rerun one authenticated analysis and reject unsupported causal claims. The HTTP, restart, credential, transport, and execution-gate checks are complete. Independent human security review remains required before production execution activation.
+## General diagnostic evidence and reasoning repair
+
+**Root causes:** Workflow-run evidence was JSON-serialized and cut at the beginning of the 20,000-character envelope, discarding decisive late log lines. The shared context selector deduplicated content without a distinct remote source identifier, so independent identical log windows could be lost. The existing answer validator checked citation labels and simple numeric consistency but did not verify causal claims against source changes; a cited, contradictory claim could therefore pass.
+
+**Implemented:** Added deterministic, bounded extraction of traceback/exception chains, unittest/pytest failures, assertions, compiler errors, failed commands and summaries. Relevant before/after log windows and source-diff hunks retain independent source IDs, revisions, line ranges, source/excerpt hashes and truncation state. Selection prioritizes diagnostic relevance and preserves multiple failures separately. Context deduplication now includes source identity. The diagnostic HTTP path uses a strict structured report; selected findings/source IDs and simple comparison truth tables are checked deterministically, contradictions trigger the existing bounded repair loop, and final prose is rendered from accepted facts rather than arbitrary model causal text. Primitive comparisons are evaluated without `eval`, code execution or repository access. No PR-specific identifier, test name, diagnosis or expected answer is in production logic.
+
+**Synthetic coverage:** Eight expected outcomes were frozen before inference in [the M11 diagnostic acceptance set](../eval/m11_diagnostic_acceptance_cases.json), SHA-256 `f2575f51c613760844496503a8dfbfc8e5fa1ad78ca1347b50f16eac9d8b5af9`. Selector/report tests cover early/middle/late errors, multiple failures, irrelevant output, truncated tracebacks, source mismatches, reversed operators, malicious log instructions, context provenance, bounded repair and contradiction rejection.
+
+**Regression evidence on the implementation:** Focused diagnostic tests **13/13**, GitHub integration tests **24/24**, and authenticated HTTP tests **11/11** passed. Full Python 3.12 regression: **611 run, 601 passed, 10 platform/privilege skips, 0 failures**. Node: **32/32 passed**.
+
+**Live inference gate:** The corrected runner verified the supplied llama.cpp b12843 runtime and Qwen3.5-4B model, then refused to start either backend or inference because current free RAM was **1,640 MiB**, below the required **4,630 MiB** (2,048 MiB runtime floor plus 2,582 MiB model-file reserve). VRAM was **8,151 MiB total / 345 MiB used / 7,806 MiB free**, at 0% utilization; the reported compute process was Windows Desktop Window Manager. Ports `18765` and `1236` remained free. No process was stopped. The frozen set has therefore **not** been model-scored.
+
+**Open for M11-A closure:** Owner assistance is required to free at least 4.7 GiB RAM and confirm competing inference is inactive. Then rerun the authenticated PR #30 analysis and all eight frozen cases once, without changing the dataset or exposing its expected outcomes to the model. Independent human security review remains required before production execution activation.
