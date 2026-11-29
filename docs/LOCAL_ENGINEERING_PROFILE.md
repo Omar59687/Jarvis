@@ -34,7 +34,7 @@ This document defines the portable, explicitly selectable local engineering infe
 
 - **Admission floors:** `min_free_ram_bytes = 2 GiB`, `min_free_vram_bytes = 4 GiB`, `max_external_vram_used_bytes = 1536 MiB`. Fails closed (`InsufficientRAMError` / `InsufficientVRAMError` / `ExternalApplicationConflictError`) when the host lacks headroom or when external GPU consumers are active.
 - **Engineering output budgets:** `simple = 192`, `moderate = 640`, `complex = 1536`, `engineering_proposal = 2048`, `mission_plan = 1024`.
-- **Safe failure:** When `llama-server` or the model is unavailable, `LlamaServerClient` raises redacted `ProviderConnectionError` / `ProviderModelUnavailable` / `ProviderTimeout` without auto-starting processes or downloading weights.
+- **Safe failure & timeout bounds:** When `llama-server` or the model is unavailable, `LlamaServerClient` raises redacted `ProviderConnectionError` / `ProviderModelUnavailable` / `ProviderTimeout` without auto-starting processes or downloading weights. `MissionPlanningService` passes remaining cumulative deadline budgets via `timeout=` to timeout-capable providers (such as `LlamaServerClient`) and skips retries on legacy providers whose fixed timeout exceeds remaining time; socket-level timeouts bound network/read waits but do **not** provide an absolute OS-level wall-clock guarantee if a provider or server thread stalls outside socket I/O.
 
 ## 4. Explicit Startup, Usage, and Shutdown (**Confirmed**)
 
