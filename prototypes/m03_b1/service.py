@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 
+from jarvis_core.llamacpp import LlamaServerClient, LlamaServerLifecycleAdapter
 from jarvis_core.lmstudio import LMStudioBionicClient
 from jarvis_core.answer_validation import AnswerValidator
 from jarvis_core.intelligence_router import IntelligenceRouter, OutputStructure
@@ -3446,7 +3447,9 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
                 engineering_execution_enabled: bool = False,
                 engineering_backend_factory: Callable[[], object] | None = None,
                 engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None,
-                model_lifecycle: ModelLifecycleCoordinator | None = None) -> LocalChatServer:
+                model_lifecycle: ModelLifecycleCoordinator | None = None,
+                min_free_ram_bytes: int | None = None,
+                max_external_vram_used_bytes: int | None = None) -> LocalChatServer:
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("port must be an integer between 0 and 65535")
     if not isinstance(model, str) or not model.strip():
@@ -3471,10 +3474,23 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
                     BionicLifecycleAdapter(base_url),
                     default_model=model,
                     auto_switch_enabled=False,
+                    min_free_ram_bytes=min_free_ram_bytes,
+                    max_external_vram_used_bytes=max_external_vram_used_bytes,
+                )
+        elif provider == "llamacpp":
+            LlamaServerClient.validate_model(model)
+            generator = LlamaServerClient(base_url, timeout=timeout, cache_prompt=False, disable_thinking=True)
+            if model_lifecycle is None:
+                model_lifecycle = ModelLifecycleCoordinator(
+                    LlamaServerLifecycleAdapter(base_url),
+                    default_model=model,
+                    auto_switch_enabled=False,
+                    min_free_ram_bytes=min_free_ram_bytes,
+                    max_external_vram_used_bytes=max_external_vram_used_bytes,
                 )
         else:
-            raise ValueError("provider must be explicitly set to 'ollama' or 'lmstudio'")
-    elif provider not in {"test", "ollama", "lmstudio"}:
+            raise ValueError("provider must be explicitly set to 'ollama', 'lmstudio', or 'llamacpp'")
+    elif provider not in {"test", "ollama", "lmstudio", "llamacpp"}:
         provider = "test"
     return LocalChatServer(
         port, generator=generator, model=model, provider_name=provider,
@@ -3490,13 +3506,17 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--provider", choices=("lmstudio", "ollama"), required=True)
+    parser.add_argument("--provider", choices=("lmstudio", "ollama", "llamacpp"), required=True)
     parser.add_argument("--model", required=True,
                         help="explicit installed local model identifier; no discovery or download")
     parser.add_argument("--base-url", required=True,
                         help="provider endpoint base URL on numeric loopback, including port")
     parser.add_argument("--timeout", type=float, default=120.0,
                         help="finite provider request timeout in seconds (0.1 to 300)")
+    parser.add_argument("--min-free-ram-mib", type=int, default=None,
+                        help="optional fail-closed minimum free system RAM (MiB) required before loading a model")
+    parser.add_argument("--max-external-vram-mib", type=int, default=None,
+                        help="optional fail-closed max occupied GPU VRAM (MiB) allowed when 0 models are loaded on this provider")
     parser.add_argument("--actor-id",
                         help="trusted existing Jarvis principal ID; enables workspace listing/selection")
     parser.add_argument("--database", type=Path,
@@ -3545,7 +3565,9 @@ def main() -> None:
     server = make_server(args.port, provider=args.provider, model=args.model,
                          base_url=args.base_url, timeout=args.timeout,
                          actor_id=args.actor_id, database_path=args.database,
-                         voice_service=voice_service)
+                         voice_service=voice_service,
+                         min_free_ram_bytes=(args.min_free_ram_mib * 1024 * 1024) if args.min_free_ram_mib is not None else None,
+                         max_external_vram_used_bytes=(args.max_external_vram_mib * 1024 * 1024) if args.max_external_vram_mib is not None else None)
     voice_status = server.voice_service.status_payload()
     print(f"Jarvis M03-B2 local chat: http://{server.expected_host}/")
     print(f"Local provider/model: {server.provider_name}/{server.model} (explicitly configured; no discovery or download).")

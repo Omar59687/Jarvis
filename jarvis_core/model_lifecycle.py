@@ -95,6 +95,10 @@ class InsufficientVRAMError(ModelLifecycleError):
     """Measured free VRAM is below the configured safety threshold."""
 
 
+class InsufficientRAMError(ModelLifecycleError):
+    """Measured free system RAM is below the configured safety threshold or unmeasurable."""
+
+
 class LifecycleTimeoutError(ModelLifecycleError, ProviderTimeout):
     """Timed out waiting for exclusive lifecycle lock, drain, or transition."""
 
@@ -477,6 +481,8 @@ class ModelLifecycleCoordinator:
         external_activity_probe: Callable[[], ExternalActivityCheck] | None = None,
         auto_switch_enabled: bool = False,
         min_free_vram_bytes: int = DEFAULT_MIN_FREE_VRAM_BYTES,
+        min_free_ram_bytes: int | None = None,
+        max_external_vram_used_bytes: int | None = None,
         drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
         switch_timeout_seconds: float = DEFAULT_SWITCH_TIMEOUT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
@@ -487,6 +493,14 @@ class ModelLifecycleCoordinator:
         self._external_probe = external_activity_probe
         self._auto_switch_enabled = bool(auto_switch_enabled)
         self._min_free_vram_bytes = int(min_free_vram_bytes)
+        if min_free_ram_bytes is not None and (type(min_free_ram_bytes) is not int or min_free_ram_bytes < 0):
+            raise ValueError("min_free_ram_bytes must be a non-negative integer or None")
+        if max_external_vram_used_bytes is not None and (
+            type(max_external_vram_used_bytes) is not int or max_external_vram_used_bytes < 0
+        ):
+            raise ValueError("max_external_vram_used_bytes must be a non-negative integer or None")
+        self._min_free_ram_bytes = min_free_ram_bytes
+        self._max_external_vram_used_bytes = max_external_vram_used_bytes
         self._drain_timeout = float(drain_timeout_seconds)
         self._switch_timeout = float(switch_timeout_seconds)
         self._clock = clock
@@ -747,6 +761,28 @@ class ModelLifecycleCoordinator:
                 self._active_model = None
                 post_unload_telemetry = self._telemetry.sample()
                 self._last_telemetry = post_unload_telemetry
+                if self._max_external_vram_used_bytes is not None:
+                    if (
+                        not post_unload_telemetry.vram_telemetry_available
+                        or post_unload_telemetry.vram_used_bytes is None
+                    ):
+                        self._state = ModelLifecycleState.EXTERNAL_CONFLICT
+                        self._last_error = "vram_telemetry_unavailable_for_external_check"
+                        raise ExternalApplicationConflictError(
+                            "vram_telemetry_unavailable_for_external_check",
+                            "GPU VRAM telemetry is unavailable; cannot verify absence of external GPU consumers",
+                        )
+                    if post_unload_telemetry.vram_used_bytes > self._max_external_vram_used_bytes:
+                        self._state = ModelLifecycleState.EXTERNAL_CONFLICT
+                        self._last_error = "external_gpu_occupancy"
+                        raise ExternalApplicationConflictError(
+                            "external_gpu_occupancy",
+                            (
+                                f"GPU VRAM already occupied ({post_unload_telemetry.vram_used_bytes} bytes > "
+                                f"limit {self._max_external_vram_used_bytes} bytes) with 0 models loaded on this "
+                                "provider; refusing to load to protect external GPU consumers"
+                            ),
+                        )
                 if (
                     post_unload_telemetry.vram_telemetry_available
                     and post_unload_telemetry.vram_free_bytes is not None
@@ -758,6 +794,24 @@ class ModelLifecycleCoordinator:
                         "insufficient_vram",
                         f"Free VRAM ({post_unload_telemetry.vram_free_bytes} bytes) is below minimum threshold ({self._min_free_vram_bytes} bytes)",
                     )
+                if self._min_free_ram_bytes is not None:
+                    if (
+                        not post_unload_telemetry.ram_telemetry_available
+                        or post_unload_telemetry.ram_free_bytes is None
+                    ):
+                        self._state = ModelLifecycleState.SWITCH_FAILED
+                        self._last_error = "ram_telemetry_unavailable"
+                        raise InsufficientRAMError(
+                            "ram_telemetry_unavailable",
+                            "System RAM telemetry is unavailable; failing closed on RAM admission check",
+                        )
+                    if post_unload_telemetry.ram_free_bytes < self._min_free_ram_bytes:
+                        self._state = ModelLifecycleState.SWITCH_FAILED
+                        self._last_error = "insufficient_ram"
+                        raise InsufficientRAMError(
+                            "insufficient_ram",
+                            f"Free system RAM ({post_unload_telemetry.ram_free_bytes} bytes) is below minimum threshold ({self._min_free_ram_bytes} bytes)",
+                        )
 
                 # Step 7: Load the requested model.
                 self._switching_step = "7_load_requested_model"
@@ -995,6 +1049,7 @@ __all__ = [
     "ExternalApplicationConflictError",
     "HardwareTelemetryCollector",
     "InstalledModelInfo",
+    "InsufficientRAMError",
     "InsufficientVRAMError",
     "LifecycleCancelledError",
     "LifecycleTimeoutError",
