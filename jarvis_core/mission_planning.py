@@ -319,9 +319,10 @@ class MissionPlanningService:
                 if remaining < 0.1:
                     fallback = fallback or "provider_timeout"
                     break
-                if attempt > 0 and not supports_call_timeout and provider_timeout > remaining:
+                if attempt > 0 and not supports_call_timeout and provider_timeout >= remaining:
                     # Provider cannot enforce a shorter per-call timeout than its fixed
-                    # client timeout; refuse retry rather than risk overshooting the deadline.
+                    # client timeout; refuse retry rather than risk overshooting the deadline
+                    # (including on coarse monotonic clocks where attempt 0 elapsed < 1 tick).
                     fallback = fallback or "provider_timeout"
                     break
                 if before_attempt is not None:

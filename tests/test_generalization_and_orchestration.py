@@ -12,7 +12,9 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 from eval.unbiased_eval import evaluate_unbiased_suite, strip_evaluation_metadata
 from jarvis_core.answer_validation import AnswerValidator, EvidenceQuality, ValidationStatus
@@ -477,7 +479,7 @@ class TestEngineeringFixesAndBudgets(unittest.TestCase):
         self.assertEqual(len(tp.timeouts), 2)
         self.assertTrue(all(t is not None and 0.1 <= t <= 10.0 for t in tp.timeouts))
 
-        # 2. Provider without per-call timeout skips retry when fixed timeout exceeds remaining budget.
+        # 2. Provider without per-call timeout skips retry when fixed timeout exceeds/meets remaining budget.
         class _FixedTimeoutProvider:
             timeout = 10.0
 
@@ -486,16 +488,29 @@ class TestEngineeringFixesAndBudgets(unittest.TestCase):
 
             def generate(self, prompt, model, *, system_prompt=None, temperature=0.0, max_output_tokens=192):
                 self.calls += 1
-                time.sleep(0.05)
                 return GenerationResult(model, "not-json", True)
 
+        # Deterministic monotonic clock (works identically on coarse 15.6ms Windows ticks & nanosecond clocks).
+        clock_ticks = iter([100.0, 100.0, 100.0, 101.0, 101.0, 101.0])
         fp = _FixedTimeoutProvider()
-        res_fixed = MissionPlanningService(
-            fp, model=DEFAULT_LOCAL_MODEL,
-            config=MissionPlanningConfig(planning_timeout_seconds=10.0, max_attempts=2),
-        ).plan("actor-1", req)
+        with mock.patch("jarvis_core.mission_planning.time.monotonic", side_effect=lambda: next(clock_ticks, 102.0)):
+            res_fixed = MissionPlanningService(
+                fp, model=DEFAULT_LOCAL_MODEL,
+                config=MissionPlanningConfig(planning_timeout_seconds=10.0, max_attempts=2),
+            ).plan("actor-1", req)
         self.assertEqual(fp.calls, 1)
         self.assertEqual(res_fixed.planner, "deterministic_fallback")
+        self.assertEqual(res_fixed.fallback_reason, "malformed_json")
+
+        # Also verify coarse-clock zero-delta edge case (elapsed == 0.0 on Windows GetTickCount64).
+        fp_coarse = _FixedTimeoutProvider()
+        with mock.patch("jarvis_core.mission_planning.time.monotonic", return_value=50.0):
+            res_coarse = MissionPlanningService(
+                fp_coarse, model=DEFAULT_LOCAL_MODEL,
+                config=MissionPlanningConfig(planning_timeout_seconds=10.0, max_attempts=2),
+            ).plan("actor-1", req)
+        self.assertEqual(fp_coarse.calls, 1)
+        self.assertEqual(res_coarse.fallback_reason, "malformed_json")
 
         # 3. Cancellation in before_attempt propagates cleanly.
         class _Cancelled(RuntimeError):
