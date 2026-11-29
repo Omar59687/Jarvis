@@ -43,6 +43,15 @@ import {
   createProactivityState,
   proactivityActionAvailable,
 } from "/proactivity-ui-state.mjs";
+import {
+  applyIntelligenceStatus,
+  applyTurnIntelligence,
+  beginIntelligenceLoad,
+  clearIntelligenceState,
+  createIntelligenceState,
+  formatBytesGiB,
+  formatLifecycleLabel,
+} from "/intelligence-ui-state.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const languageSelect = $("#language");
@@ -83,6 +92,15 @@ const workspaceState = $("#workspace-state");
 const evidencePanel = $("#evidence-panel");
 const citationList = $("#citation-list");
 const evidenceOutcome = $("#evidence-outcome");
+const intelligencePanel = $("#intelligence-panel");
+const intelligenceLifecycleState = $("#intelligence-lifecycle-state");
+const intelligenceActiveModel = $("#intelligence-active-model");
+const intelligenceTaskBudget = $("#intelligence-task-budget");
+const intelligenceValidation = $("#intelligence-validation");
+const intelligenceAvailability = $("#intelligence-availability");
+const intelligenceTelemetry = $("#intelligence-telemetry");
+const intelligenceUncertainty = $("#intelligence-uncertainty");
+const intelligenceState = createIntelligenceState();
 const createCandidateOpen = $("#candidate-create-open");
 const candidateEditorDialog = $("#candidate-editor-dialog");
 const candidateReviewDialog = $("#candidate-review-dialog");
@@ -2013,6 +2031,8 @@ function setAuthenticated(value, token = null, model = null, provider = null, sh
   workspaceSelect.disabled = !authenticated;
   if (!authenticated) {
     teardownVoiceForSessionEnd();
+    clearIntelligenceState(intelligenceState);
+    renderIntelligenceUI();
     activeWorkspaceId = null;
     developerRepositories = [];
     activeDeveloperRepoId = null;
@@ -2028,6 +2048,7 @@ function setAuthenticated(value, token = null, model = null, provider = null, sh
   }
   if (authenticated) {
     setChatState("ready", "ready");
+    loadIntelligenceStatus();
     if (value.persistence_paused === true) {
       setStatusLine([
         "Saved history is read-only because workspace write access is unavailable. This turn remains session-only.",
@@ -2047,6 +2068,85 @@ function setAuthenticated(value, token = null, model = null, provider = null, sh
   }
   updateChatInputPlaceholder();
   renderVoiceUI();
+}
+
+function renderIntelligenceUI() {
+  if (!intelligencePanel) return;
+  if (!authenticated) {
+    intelligencePanel.hidden = true;
+    return;
+  }
+  intelligencePanel.hidden = false;
+  if (intelligenceLifecycleState) {
+    const label = formatLifecycleLabel(intelligenceState.lifecycleState, language);
+    intelligenceLifecycleState.textContent = intelligenceState.switchingInProgress && intelligenceState.switchingStep
+      ? `${label} (${intelligenceState.switchingStep})`
+      : label;
+  }
+  if (intelligenceActiveModel) {
+    intelligenceActiveModel.textContent = intelligenceState.activeModel || configuredModel || "—";
+  }
+  if (intelligenceTaskBudget) {
+    const cat = intelligenceState.lastClassification ? intelligenceState.lastClassification.category : (language === "ar" ? "عام" : "general");
+    const b = intelligenceState.inferenceBudget || { used_calls: 0, max_calls: 3 };
+    intelligenceTaskBudget.textContent = `${cat} · ${b.used_calls}/${b.max_calls}`;
+  }
+  if (intelligenceValidation) {
+    const val = intelligenceState.lastValidationStatus || "—";
+    const ev = intelligenceState.lastEvidenceQuality || "—";
+    intelligenceValidation.textContent = `${val} / ${ev}`;
+  }
+  if (intelligenceAvailability) {
+    const models = intelligenceState.installedModels || [];
+    if (models.length) {
+      const summary = models.map((m) => `${m.model_id} (${m.state})`).join(" · ");
+      intelligenceAvailability.textContent = language === "ar" ? `النماذج المتاحة: ${summary}` : `Models: ${summary}`;
+    } else {
+      intelligenceAvailability.textContent = language === "ar"
+        ? "وضع التبديل التلقائي معطل افتراضيًا."
+        : "Automatic model switching is disabled by default.";
+    }
+  }
+  if (intelligenceTelemetry) {
+    const t = intelligenceState.telemetry;
+    if (t && (t.ram_telemetry_available || t.vram_telemetry_available)) {
+      const ram = t.ram_telemetry_available ? `${formatBytesGiB(t.ram_used_bytes, language)} / ${formatBytesGiB(t.ram_total_bytes, language)}` : (language === "ar" ? "غير متوفر" : "Unavailable");
+      const vram = t.vram_telemetry_available ? `${formatBytesGiB(t.vram_used_bytes, language)} / ${formatBytesGiB(t.vram_total_bytes, language)}` : (language === "ar" ? "غير متوفر" : "Unavailable");
+      intelligenceTelemetry.textContent = `RAM: ${ram} · VRAM: ${vram}`;
+    } else {
+      intelligenceTelemetry.textContent = language === "ar"
+        ? "قياس الذاكرة غير متوفر حاليًا."
+        : "Hardware resource telemetry unavailable.";
+    }
+  }
+  if (intelligenceUncertainty) {
+    const notes = intelligenceState.lastUncertainty || [];
+    if (notes.length) {
+      intelligenceUncertainty.hidden = false;
+      intelligenceUncertainty.textContent = (language === "ar" ? "عدم اليقين: " : "Uncertainty: ") + notes.join(" ");
+    } else {
+      intelligenceUncertainty.hidden = true;
+      intelligenceUncertainty.textContent = "";
+    }
+  }
+}
+
+async function loadIntelligenceStatus() {
+  if (!authenticated) return;
+  const gen = beginIntelligenceLoad(intelligenceState);
+  try {
+    const response = await fetch("/api/v1/intelligence/status", { credentials: "same-origin", cache: "no-store" });
+    if (response.status === 401) {
+      markSessionExpired();
+      return;
+    }
+    if (!response.ok) return;
+    const payload = await responseJson(response);
+    applyIntelligenceStatus(intelligenceState, gen, payload);
+    renderIntelligenceUI();
+  } catch (_error) {
+    // Keep last known safe state without leaking internals.
+  }
 }
 
 function markSessionExpired() {
@@ -3625,6 +3725,7 @@ async function sendChatMessage(message, { fromVoice = false, voiceGeneration = v
     }
     pending.classList.remove("pending");
     pending.textContent = value.reply;
+    loadIntelligenceStatus();
     if (activeWorkspaceId) {
       latestEvidenceResponse = value;
       renderEvidence(value);

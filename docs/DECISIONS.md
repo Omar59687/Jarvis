@@ -433,3 +433,35 @@ completed and reviewed. M08 mission execution remains simulation-only.
 4. No later milestone may bypass these activation requirements without explicit approval and appropriate security evidence.
 
 **Evidence (tested implementation SHA `c14d84c41df5ae84fcde7a1394ad5400492e463a`):** Full Python regression **504 run, 494 passed, 10 skipped, 0 failures, 0 errors** (287.182s); Node regression **28/28 passed**; targeted post-security-repair tests **13/13 passed**; focused execution-gate tests **5/5 passed**; live Qwen 3.5 4B coding/testing/repair workflow **passed**; authenticated EN/AR browser acceptance **passed**; Docker containment and cancellation acceptance (6 cases across 3 consecutive runs) **passed** with **0** residual `jarvis-m09-*` containers. Docker Desktop/WSL2 host containment is **not** independently certified.
+
+### M10 exclusive local model lifecycle, routing, and bounded reasoning — 2026-11-28
+
+**Confirmed:** Never intentionally load both local LLMs (`qwen3.5-4b` and `prism-ml/bonsai-27b`) simultaneously on 8 GB VRAM / 16 GB RAM hardware. Keep `qwen3.5-4b` as default and require measured per-category benchmark evidence before optional Bonsai escalation. Keep M09 production engineering execution strictly disabled (`HTTP 423 real_execution_disabled`).
+
+**Implemented:**
+- Centralized 9-step exclusive model lifecycle coordination (`jarvis_core/model_lifecycle.py`) with Bionic REST v1 residency verification, real RAM/VRAM telemetry (`GlobalMemoryStatusEx` + `nvidia-smi`), `auto_switch_enabled=False` by default, external-application conflict blocking, and honest `machine_wide_exclusivity_enforceable=False` disclosure.
+- Deterministic task classification and evidence-based routing (`jarvis_core/intelligence_router.py`), task-aware workspace-isolated context assembly with explicitly labeled token estimates (`jarvis_core/context_intelligence.py`), deterministic validation with static Python `ast.parse` only (`jarvis_core/answer_validation.py`), and hard-bounded reasoning orchestration capped at 3 inference calls (`jarvis_core/reasoning.py`).
+- Consolidated 100-case M10 benchmark (`eval/m10_benchmark.py`) fixing per-question model alternation, missing unload verification, checkpoint key mismatch, default endpoint/model IDs, weak substring scoring, missing VRAM telemetry, and non-atomic writes.
+- Authenticated read-only `GET /api/v1/intelligence/status` and bilingual EN/AR dashboard panel without exposing unrestricted model-management endpoints.
+
+**Evidence:** Full Python regression **530 run, 520 passed, 10 skipped, 0 failures, 0 errors**; Node regression **32/32 passed**; live sequential smoke evaluation verified exclusive load/unload of `qwen3.5-4b` (6.33 GiB peak VRAM, 5/6 accuracy, 1.81s–2.37s mean latency) and `prism-ml/bonsai-27b` (6.31 GiB peak VRAM, 5/6 accuracy, 5.00s–6.84s mean latency) with verified `idle` residency between batches. Full 70-dev / 30-held-out live evaluation remains a follow-up benchmark run; no intelligence gain over M09 is claimed from the 6-case smoke slice.
+
+### M10 permanent inference foundation (opt-in direct `llama.cpp` adapter & RAM/GPU guards) — 2026-11-29
+
+**Proposed / Implemented (offline foundation):** Add an opt-in, stdlib-only direct `llama.cpp` (`llama-server`) generation adapter (`jarvis_core/llamacpp.py`) and router-mode lifecycle adapter (`LlamaServerLifecycleAdapter`), plus optional fail-closed system RAM (`min_free_ram_bytes`) and external GPU occupancy (`max_external_vram_used_bytes`) admission guards in `jarvis_core/model_lifecycle.py`.
+
+**Reason:** Live M10 telemetry established that Bionic spawns `llama-server.exe` with `--ctx-checkpoints 32`, `--parallel 4`, `--fit-ctx 16384`, `f16` KV cache, `mmap+mlock`, vision `mmproj`, and uncapped default `8192 MiB` `--cache-ram`, causing linear host-RAM growth (~104 MiB/req on Qwen3.5-4B, ~307–535 MiB/req on Bonsai-27B) while VRAM stayed flat. Bionic's `/api/v1/models/load` API does not expose cache/checkpoint/slot/`mlock` controls and Bionic is shared with MizanIQ. Direct `llama-server` (audited at upstream `ggml-org/llama.cpp` tag `b12843`, commit `918fe468dbaae80bcdaf975c1b368023f2578ead`, MIT) exposes all required controls on a dedicated loopback port while `ModelLifecycleCoordinator` enforces RAM/VRAM/external-GPU admission guards.
+
+**Constraints & limits:** Existing `lmstudio` (Bionic) and `ollama` defaults are preserved unchanged. No runtime binary or model was installed or downloaded; no live inference was executed. Permanent bounded memory stability and general intelligence gains remain **Open** until live independent V2 and 200-request endurance evaluations pass.
+
+### M10 closure — local engineering intelligence foundation and `llama.cpp` `b12843` validation — 2026-11-29
+
+**Confirmed (project owner decision):** Close and squash-merge M10 as a local, review-controlled Python software engineering intelligence foundation, subject to complete final regression and required CI checks, without activating production code execution or permanently changing production inference defaults.
+
+**Implemented & Verified:**
+- Direct portable `llama.cpp` `b12843` (`win-cuda-12.4-x64`) integration, bounded opt-in `qwen4b_local_engineering_profile()` (`ctx=8192`, `kv=q8_0`, `parallel=1`, `cache-ram=0`, `ctx-checkpoints=0`, `no-cache-prompt=true`, `reasoning-budget=0`, `no-mmproj=true`, no automatic escalation, no hardcoded machine paths), and per-attempt remaining-deadline enforcement in `MissionPlanningService` (noting socket timeouts bound I/O on timeout-capable providers and do not provide an absolute OS-level wall-clock guarantee).
+- Corrected 205-call zero-recycle endurance on `Qwen3.5-4B-Q4_K_M.gguf` measuring the full router + model-worker process tree (`+10.75 MiB` max aggregate private drift, `+0.0135 MiB/call`, `+2.0 MiB` VRAM drift, `2,323 MiB` min free RAM, `0` recycles/failures).
+- Independent fresh-repository engineering acceptance (`INDEP_18`: `17/18 = 94.4%` M10 vs `12/18 = 66.7%` matched M09), live `qwen3.5-4b` isolated repair in the M09 disposable Docker sandbox (`m10-func-eviction`, `exit_codes=[0, 1, 0]`), and sequential 2-task `RestrictedDockerBackend` lifecycle verification using a deterministic adapter (`0` leftover containers).
+- Original M10 v1 30-case held-out split (`eval/datasets/m10_benchmark_cases.json`) scored `17/30` M10 vs `12/30` M09; rigid exact-substring scoring rules and omitted raw responses prevented retrospective semantic classification. A separately prepared advanced V2 benchmark is **unavailable** in the current repository.
+
+**Open / Preserved Gates:** Production code execution remains disabled (`HTTP 423 real_execution_disabled`) pending independent host-isolation security review; Zen + VS Code simultaneous multitasking remains pending; Jarvis is not hallucination-proof or fully autonomous in production; original 170 frozen checkpoints and backup remain preserved.
