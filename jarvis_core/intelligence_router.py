@@ -142,7 +142,9 @@ _FILE_PATH_RE = re.compile(r"\b[\w./-]+\.(?:py|js|mjs|ts|json|yaml|yml|toml|sql|
 _CODE_SYNTAX_RE = re.compile(r"(?:^\s*(?:def|class|import|from|async\s+def)\s+\w+|==|!=|->|\breturn\b)", re.M)
 
 _CODE_GEN_RE = re.compile(
-    r"(?:\b(?:write|implement|create|generate|build|refactor|draft)\s+(?:a\s+|an\s+|the\s+)?(?:python\s+)?(?:function|class|script|module|test|decorator|parser|helper|algorithm|snippet|code)\b"
+    r"(?:\b(?:write|implement|create|generate|build|refactor|draft)\s+"
+    r"(?:(?:a|an|the|concise|simple|small|clean|minimal|async|python|unit|unittest)\s+){0,4}"
+    r"(?:function|class|script|module|test|tests|unittest|decorator|parser|helper|algorithm|snippet|code)\b"
     r"|(?:اكتب|أنشئ|نفّذ|نفذ|برمج|صمم)\s+(?:دالة|كود|برنامج|صنف|سكربت|خوارزمية|اختبار))",
     re.I,
 )

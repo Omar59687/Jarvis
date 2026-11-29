@@ -389,12 +389,67 @@ class TestEngineeringFixesAndBudgets(unittest.TestCase):
         from jarvis_core.intelligence_router import TaskComplexity
         from jarvis_core.reasoning import DEFAULT_MAX_OUTPUT_TOKENS, task_output_token_budget
 
-        self.assertEqual(DEFAULT_MAX_OUTPUT_TOKENS, 1024)
+        self.assertEqual(DEFAULT_MAX_OUTPUT_TOKENS, 1536)
         self.assertEqual(task_output_token_budget(TaskComplexity.SIMPLE, 1536), 192)
         self.assertEqual(task_output_token_budget(TaskComplexity.MODERATE, 1536), 640)
         self.assertEqual(task_output_token_budget(TaskComplexity.COMPLEX, 1024), 1024)
         self.assertEqual(task_output_token_budget(TaskComplexity.COMPLEX, 1536), 1536)
         self.assertEqual(task_output_token_budget(TaskComplexity.COMPLEX, 2048), 1536)
+
+    def test_mission_planner_invokes_local_model_with_equal_timeout_and_fenced_json(self) -> None:
+        from jarvis_core.mission_planning import MissionPlanningConfig, MissionPlanningService, TaskPlanningRequest
+
+        fenced_plan = (
+            "```json\n"
+            + json.dumps({
+                "schema_version": 1,
+                "subtasks": [
+                    {
+                        "id": "step-01",
+                        "title": "Inspect validator",
+                        "goal": "Check boundary checks in validator.py",
+                        "acceptance_condition": "Boundary conditions documented.",
+                        "required_capabilities": [],
+                        "dependencies": [],
+                    },
+                    {
+                        "id": "step-02",
+                        "title": "Draft patch",
+                        "goal": "Prepare bounded patch for validator.py",
+                        "acceptance_condition": "Patch reviewed.",
+                        "required_capabilities": [],
+                        "dependencies": ["step-01"],
+                    },
+                ],
+            })
+            + "\n```"
+        )
+        provider = _RecordingProvider([fenced_plan])
+        provider.timeout = 120.0
+        svc = MissionPlanningService(
+            provider,
+            model=DEFAULT_LOCAL_MODEL,
+            config=MissionPlanningConfig(planning_timeout_seconds=120.0, max_attempts=2),
+        )
+        req = TaskPlanningRequest("t-msn", "ws1", None, None, "Plan validator review and patch", (), ())
+        res = svc.plan("actor-1", req)
+        self.assertEqual(res.planner, "local_model")
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(len(res.proposal.subtasks), 2)
+
+    def test_unclosed_python_fence_and_modified_codegen_trigger_bounded_repair(self) -> None:
+        provider = _RecordingProvider([
+            "```python\nimport unittest\nclass TestDemo(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1",
+            "```python\nimport unittest\nclass TestDemo(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n```",
+        ])
+        res = ReasoningOrchestrator(provider).run(
+            "Write a concise Python unittest class for demo.py"
+        )
+        self.assertEqual(res.routing.classification.output_structure, OutputStructure.CODE)
+        self.assertEqual(res.inference_calls_used, 2)
+        self.assertEqual(res.correction_attempts, 1)
+        self.assertTrue(res.validation.python_syntax_valid)
+        self.assertEqual(res.validation.status, ValidationStatus.VALID)
 
 
 if __name__ == "__main__":

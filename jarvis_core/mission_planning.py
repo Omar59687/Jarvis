@@ -13,6 +13,7 @@ import re
 import time
 from typing import Any, Callable
 
+from .answer_validation import extract_json_payload
 from .model_provider import ModelProvider, ProviderTimeout
 from .orchestration import (
     PlannedSubtask, TaskPlanProposal, TaskPlanningRequest, _canonical_json,
@@ -124,15 +125,14 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def parse_plan_response(text: str, request: TaskPlanningRequest) -> TaskPlanProposal:
-    """Decode strict schema-v1 JSON, then run the orchestration validator."""
+    """Decode strict schema-v1 JSON (raw or single fenced JSON block), then run the orchestration validator."""
     if not isinstance(text, str) or not text or len(text) > MAX_RESPONSE_CHARS or "\x00" in text:
         raise MissionPlanningError("response_bounds")
-    try:
-        value = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
-    except MissionPlanningError:
-        raise
-    except (json.JSONDecodeError, TypeError, ValueError):
-        raise MissionPlanningError("malformed_json") from None
+    value, err = extract_json_payload(text)
+    if err is not None:
+        if err.startswith("duplicate_json_key"):
+            raise MissionPlanningError("duplicate_json_key")
+        raise MissionPlanningError("malformed_json")
     if (not isinstance(value, dict) or set(value) != {"schema_version", "subtasks"}
             or value.get("schema_version") != 1 or type(value.get("schema_version")) is not int
             or not isinstance(value.get("subtasks"), list) or not 1 <= len(value["subtasks"]) <= 25):
@@ -298,8 +298,7 @@ class MissionPlanningService:
         provider_timeout = getattr(self.provider, "timeout", None) if self.provider is not None else None
         provider_bounded = (isinstance(provider_timeout, (int, float))
                             and not isinstance(provider_timeout, bool)
-                            and 0 < provider_timeout <= self.config.planning_timeout_seconds
-                            and provider_timeout * self.config.max_attempts <= self.config.planning_timeout_seconds)
+                            and 0 < provider_timeout <= self.config.planning_timeout_seconds)
         if fallback is None and self.provider is None:
             fallback = "model_not_configured"
         elif fallback is None and (self.model is None or not provider_bounded):
@@ -310,6 +309,9 @@ class MissionPlanningService:
             assert self.provider is not None and self.model is not None
             last_plan_error: str | None = None
             for attempt in range(self.config.max_attempts):
+                if attempt > 0 and (time.monotonic() - planning_started) >= self.config.planning_timeout_seconds:
+                    fallback = fallback or "provider_timeout"
+                    break
                 if before_attempt is not None:
                     before_attempt()
                 attempts = attempt + 1

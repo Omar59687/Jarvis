@@ -331,7 +331,21 @@ class AnswerValidator:
         # 3. Python syntax & AST structure validation (static AST only — never executed!).
         python_syntax_valid: bool | None = None
         code_blocks = extract_python_blocks(text)
-        if code_blocks:
+        unclosed_fence = bool(
+            re.search(r"```(?:python|py)?\s*\n", text, re.I)
+            and (len(re.findall(r"```", text)) % 2 == 1)
+        )
+        if unclosed_fence:
+            python_syntax_valid = False
+            issues.append(
+                ValidationIssue(
+                    "unclosed_python_fence",
+                    "error",
+                    "Python code block appears truncated or missing its closing ``` fence.",
+                    fixable=True,
+                )
+            )
+        elif code_blocks:
             all_ok = True
             has_stub = False
             for idx, block in enumerate(code_blocks, 1):
@@ -357,7 +371,19 @@ class AnswerValidator:
                 "Python syntax was checked statically with ast.parse; runtime functional correctness was not executed."
             )
         elif expected_output is OutputStructure.CODE:
-            python_syntax_valid = None
+            uncertainty_hint = bool(_UNCERTAINTY_RE.search(text))
+            if uncertainty_hint:
+                python_syntax_valid = None
+            else:
+                python_syntax_valid = False
+                issues.append(
+                    ValidationIssue(
+                        "missing_python_code_block",
+                        "error",
+                        "Expected a syntactically valid ```python fenced code block.",
+                        fixable=True,
+                    )
+                )
             uncertainty_notes.append("No fenced Python code block was detected for static syntax verification.")
 
         # 4. Referenced repository file validation against supplied evidence.
