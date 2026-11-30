@@ -17,6 +17,7 @@ Security & honesty notes:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import inspect
 import re
 import threading
 import time
@@ -56,6 +57,8 @@ class ReasoningBudget:
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     max_elapsed_seconds: float = DEFAULT_MAX_ELAPSED_SECONDS
     max_cumulative_output_tokens: int | None = None
+    max_cumulative_input_tokens: int | None = None
+    require_bounded_provider_timeout: bool = False
 
     def __post_init__(self) -> None:
         if type(self.max_inference_calls) is not int or not 1 <= self.max_inference_calls <= HARD_MAX_INFERENCE_CALLS:
@@ -75,6 +78,13 @@ class ReasoningBudget:
             or not 32 <= self.max_cumulative_output_tokens <= 12_288
         ):
             raise ValueError("max_cumulative_output_tokens must be between 32 and 12288")
+        if self.max_cumulative_input_tokens is not None and (
+            type(self.max_cumulative_input_tokens) is not int
+            or not 32 <= self.max_cumulative_input_tokens <= 32_768
+        ):
+            raise ValueError("max_cumulative_input_tokens must be between 32 and 32768")
+        if type(self.require_bounded_provider_timeout) is not bool:
+            raise ValueError("require_bounded_provider_timeout must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -111,6 +121,7 @@ class ReasoningResult:
     error: str | None = None
     generation_done: bool = True
     cumulative_output_tokens_estimated: int = 0
+    cumulative_input_tokens_estimated: int = 0
 
     def to_dashboard_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +135,7 @@ class ReasoningResult:
                 "correction_attempts": self.correction_attempts,
                 "elapsed_seconds": round(self.elapsed_seconds, 3),
                 "cumulative_output_tokens_estimated": self.cumulative_output_tokens_estimated,
+                "cumulative_input_tokens_estimated": self.cumulative_input_tokens_estimated,
                 "stopped_by_budget": self.stopped_by_budget,
             },
             "validation": self.validation.to_dict(),
@@ -270,9 +282,11 @@ class ReasoningOrchestrator:
         preferences: RoutingPreferences | None = None,
         temperature: float | None = 0.1,
         max_output_tokens: int | None = None,
+        include_plan: bool = True,
         cancelled: threading.Event | None = None,
         raise_provider_errors: bool = False,
         diagnostic_validator: Callable[[str, ContextBundle | None], Sequence[ValidationIssue]] | None = None,
+        trace_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> ReasoningResult:
         started = self._clock()
         # Gather lifecycle & live hardware telemetry without mutating loaded models.
@@ -345,7 +359,7 @@ class ReasoningOrchestrator:
 
         # 3. Build bounded user prompt (inject concise plan only when justified).
         user_prompt_parts = [f"Task: {prompt.strip()}"]
-        if plan.applied_to_prompt and plan.steps:
+        if include_plan and plan.applied_to_prompt and plan.steps:
             outline = "\n".join(f"{idx}. {step}" for idx, step in enumerate(plan.steps, 1))
             user_prompt_parts.append(f"Approach outline (internal guide, not proof of correctness):\n{outline}")
         if context_block:
@@ -353,6 +367,20 @@ class ReasoningOrchestrator:
         full_prompt = "\n\n".join(user_prompt_parts)
         if len(full_prompt) > self.budget.max_context_chars + len(prompt) + 512:
             full_prompt = full_prompt[: self.budget.max_context_chars + 512] + "\n[...truncated]"
+        if trace_callback is not None:
+            trace_callback("request_prepared", {
+                "model": routing.selected_model,
+                "system_prompt": effective_system,
+                "user_prompt": full_prompt,
+                "context_chars": len(context_block),
+                "max_context_chars": self.budget.max_context_chars,
+                "max_output_tokens": per_call_output_limit,
+                "max_cumulative_output_tokens": cumulative_output_cap,
+                "max_inference_calls": self.budget.max_inference_calls,
+                "max_elapsed_seconds": self.budget.max_elapsed_seconds,
+                "estimated_input_tokens": estimate_tokens(effective_system + full_prompt).tokens,
+                "resource_snapshot": telemetry.to_dict() if telemetry is not None else None,
+            })
 
         calls_used = 0
         correction_attempts = 0
@@ -362,6 +390,7 @@ class ReasoningOrchestrator:
         validation: ValidationReport | None = None
         generation_done = True
         cumulative_output_tokens = 0
+        cumulative_input_tokens = 0
 
         while calls_used < self.budget.max_inference_calls:
             if cancelled is not None and cancelled.is_set():
@@ -378,8 +407,13 @@ class ReasoningOrchestrator:
             call_max_tokens = min(per_call_output_limit, remaining_tokens)
 
             call_prompt = full_prompt
+            repair_feedback: list[dict[str, str]] = []
             if calls_used > 0 and validation is not None:
-                issue_summary = "; ".join(f"{i.code}: {i.message}" for i in validation.issues if i.severity == "error")
+                repair_feedback = [
+                    {"code": issue.code, "message": issue.message}
+                    for issue in validation.issues if issue.severity == "error"
+                ]
+                issue_summary = "; ".join(f"{i['code']}: {i['message']}" for i in repair_feedback)
                 call_prompt = (
                     f"{full_prompt}\n\n"
                     f"Previous candidate answer had deterministic validation issues ({issue_summary}). "
@@ -388,6 +422,65 @@ class ReasoningOrchestrator:
                 )
 
             calls_used += 1
+            estimated_call_input = estimate_tokens(effective_system + call_prompt).tokens
+            if (self.budget.max_cumulative_input_tokens is not None
+                    and cumulative_input_tokens + estimated_call_input
+                    > self.budget.max_cumulative_input_tokens):
+                calls_used -= 1
+                stopped_by_budget = True
+                break
+            cumulative_input_tokens += estimated_call_input
+            try:
+                supports_call_timeout = "timeout" in inspect.signature(
+                    self.provider.generate
+                ).parameters
+            except (TypeError, ValueError):
+                supports_call_timeout = False
+            provider_timeout = getattr(self.provider, "timeout", None)
+            timeout_is_bounded = (
+                isinstance(provider_timeout, (int, float))
+                and not isinstance(provider_timeout, bool)
+                and 0 < provider_timeout <= 300
+            )
+            remaining_seconds = self.budget.max_elapsed_seconds - (self._clock() - started)
+            if remaining_seconds < 0.15:
+                calls_used -= 1
+                cumulative_input_tokens -= estimated_call_input
+                stopped_by_budget = True
+                break
+            if self.budget.require_bounded_provider_timeout and not (
+                supports_call_timeout or timeout_is_bounded
+            ):
+                calls_used -= 1
+                cumulative_input_tokens -= estimated_call_input
+                stopped_by_budget = True
+                break
+            if (self.budget.require_bounded_provider_timeout
+                    and not supports_call_timeout and timeout_is_bounded
+                    and provider_timeout >= remaining_seconds - 0.05):
+                calls_used -= 1
+                cumulative_input_tokens -= estimated_call_input
+                stopped_by_budget = True
+                break
+            effective_call_timeout = remaining_seconds - 0.05
+            if timeout_is_bounded:
+                effective_call_timeout = min(effective_call_timeout, float(provider_timeout))
+            call_started = self._clock()
+            if trace_callback is not None:
+                trace_callback("inference_started", {
+                    "call": calls_used,
+                    "user_prompt": call_prompt,
+                    "system_prompt": effective_system,
+                    "max_output_tokens": call_max_tokens,
+                    "estimated_input_tokens": estimated_call_input,
+                    "cumulative_input_tokens_estimated": cumulative_input_tokens,
+                    "repair_attempt": calls_used > 1 and validation is not None,
+                    "repair_issue_codes": [
+                        issue.code for issue in validation.issues
+                        if validation is not None and issue.severity == "error"
+                    ] if validation is not None else [],
+                    "repair_feedback": repair_feedback,
+                })
             try:
                 gen_kwargs: dict[str, Any] = {
                     "system_prompt": effective_system,
@@ -395,6 +488,8 @@ class ReasoningOrchestrator:
                 }
                 if temperature is not None:
                     gen_kwargs["temperature"] = temperature
+                if self.budget.require_bounded_provider_timeout and supports_call_timeout:
+                    gen_kwargs["timeout"] = effective_call_timeout
                 gen = self.provider.generate(
                     call_prompt,
                     routing.selected_model,
@@ -403,7 +498,22 @@ class ReasoningOrchestrator:
                 generation_done = getattr(gen, "done", None) is True
                 answer = gen.text.strip() if isinstance(gen.text, str) else ""
                 cumulative_output_tokens += estimate_tokens(answer).tokens
+                if trace_callback is not None:
+                    trace_callback("inference_completed", {
+                        "call": calls_used,
+                        "raw_response": answer,
+                        "done": generation_done,
+                        "latency_seconds": max(0.0, self._clock() - call_started),
+                        "estimated_output_tokens": estimate_tokens(answer).tokens,
+                        "cumulative_output_tokens_estimated": cumulative_output_tokens,
+                    })
             except ProviderError as exc:
+                if trace_callback is not None:
+                    trace_callback("inference_failed", {
+                        "call": calls_used,
+                        "error_code": type(exc).__name__,
+                        "latency_seconds": max(0.0, self._clock() - call_started),
+                    })
                 if raise_provider_errors:
                     raise
                 error_msg = str(exc)
@@ -420,6 +530,7 @@ class ReasoningOrchestrator:
                 require_citations=require_citations,
                 context_truncated=bool(context_bundle and context_bundle.truncated),
             )
+            diagnostic_issue_codes: list[str] = []
             if diagnostic_validator is not None:
                 try:
                     extra_issues = tuple(diagnostic_validator(answer, context_bundle))
@@ -428,6 +539,7 @@ class ReasoningOrchestrator:
                         "diagnostic_validator_failure", "error",
                         "Deterministic diagnostic validation failed safely.", fixable=True,
                     ),)
+                diagnostic_issue_codes = [issue.code for issue in extra_issues]
                 if extra_issues:
                     has_error = any(x.severity == "error" for x in extra_issues)
                     validation = replace(
@@ -440,6 +552,19 @@ class ReasoningOrchestrator:
                             x.code in {"diagnostic_uncertainty_missing", "diagnostic_truncation_uncertainty"}
                             for x in extra_issues)),
                     )
+            if trace_callback is not None:
+                trace_callback("validation_completed", {
+                    "call": calls_used,
+                    "status": validation.status.value,
+                    "issue_codes": [issue.code for issue in validation.issues],
+                    "diagnostic_issue_codes": diagnostic_issue_codes,
+                    "repairable": validation.has_fixable_errors,
+                    "resource_snapshot": (
+                        self.coordinator.current_telemetry().to_dict()
+                        if self.coordinator is not None
+                        and self.coordinator.current_telemetry() is not None else None
+                    ),
+                })
             if not validation.has_fixable_errors:
                 break
             if calls_used >= self.budget.max_inference_calls:
@@ -491,7 +616,7 @@ class ReasoningOrchestrator:
             f"validation={validation.status.value}; evidence={validation.evidence_quality.value}."
         )
 
-        return ReasoningResult(
+        result = ReasoningResult(
             answer=answer,
             model=routing.selected_model,
             routing=routing,
@@ -508,7 +633,23 @@ class ReasoningOrchestrator:
             error=error_msg,
             generation_done=generation_done,
             cumulative_output_tokens_estimated=cumulative_output_tokens,
+            cumulative_input_tokens_estimated=cumulative_input_tokens,
         )
+        if trace_callback is not None:
+            trace_callback("reasoning_completed", {
+                "model": result.model,
+                "validation_status": result.validation.status.value,
+                "issue_codes": [issue.code for issue in result.validation.issues],
+                "calls_used": result.inference_calls_used,
+                "correction_attempts": result.correction_attempts,
+                "elapsed_seconds": result.elapsed_seconds,
+                "input_tokens_estimated": result.cumulative_input_tokens_estimated,
+                "output_tokens_estimated": result.cumulative_output_tokens_estimated,
+                "stopped_by_budget": result.stopped_by_budget,
+                "error": result.error,
+                "answer": result.answer,
+            })
+        return result
 
 
 __all__ = [

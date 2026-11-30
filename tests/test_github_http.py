@@ -276,6 +276,8 @@ class GitHubHTTPTests(unittest.TestCase):
                 "html_url": "https://github.com/owner/repo/pull/13", "updated_at": "now"}
         patch_text = ("@@ -1,2 +1,2 @@\n-    if timeout > remaining:\n"
                       "+    if timeout >= remaining:\n         break\n")
+        unified_diff = "\n".join(["diff --git a/src/retry.py b/src/retry.py",
+            "--- a/src/retry.py", "+++ b/src/retry.py", patch_text])
         repo = {"id": 77, "full_name": "owner/repo", "private": True,
                 "default_branch": "main", "updated_at": "now", "permissions": {}}
         def ok(value):
@@ -287,8 +289,9 @@ class GitHubHTTPTests(unittest.TestCase):
                                "Content-Type": "application/zip"}, b""),
             HTTPResponse(200, {"Content-Type": "application/zip"}, archive_out.getvalue()),
             ok(repo), ok(pull),
-            ok(repo), ok([{"filename":"src/retry.py","sha":"d"*40,"status":"modified",
-                "additions":1,"deletions":1,"patch":patch_text}]),
+            ok(repo), HTTPResponse(200, {}, unified_diff.encode()),
+            ok(repo), ok({"sha":sha,"commit":{"message":"synthetic"},"files":[{
+                "filename":"src/retry.py","sha":"d"*40,"status":"modified","patch":patch_text}]}),
             ok(repo),
         ]
 

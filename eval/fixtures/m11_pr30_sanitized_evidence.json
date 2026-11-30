@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "fixture_id": "m11-pr30-recorded-diagnostic-partial-v1",
+  "classification": "sanitized historical record; not an exact prompt/evidence replay",
+  "provenance": {
+    "repository_id": 1444207615,
+    "pull_request_number": 30,
+    "workflow_run_id": 46258769635,
+    "workflow_commit_sha": null,
+    "source_commit_sha": "ec960a8a11f65afaf4762b1408b5b33e30939f1f",
+    "source_commit_verified_in_local_git": true,
+    "source_association_to_workflow_commit": "unverified",
+    "original_model_visible_prompt_available": false,
+    "original_full_raw_response_available": false,
+    "exact_historical_replay_permitted": false
+  },
+  "recorded_log_excerpt": {
+    "source": "M11_A_GITHUB.md acceptance narrative",
+    "content": "test_mission_planner_enforces_remaining_deadline_and_cancellation expected one provider call but observed two (AssertionError: 2 != 1).",
+    "content_sha256": null
+  },
+  "recorded_source_change": {
+    "source": "verified local Git commit ec960a8a11f65afaf4762b1408b5b33e30939f1f",
+    "path": "jarvis_core/mission_planning.py",
+    "old": "if attempt > 0 and not supports_call_timeout and provider_timeout > remaining:",
+    "new": "if attempt > 0 and not supports_call_timeout and provider_timeout >= remaining:",
+    "change_interpretation": "Equality now declines a retry when the provider's fixed timeout meets the remaining deadline.",
+    "source_revision": "ec960a8a11f65afaf4762b1408b5b33e30939f1f",
+    "association_to_run_revision": "unknown"
+  },
+  "recorded_prior_failure_modes": [
+    "one early excerpt omitted the decisive assertion and the model abstained",
+    "an intermediate response proposed unsupported sparse-checkout/submodule explanations",
+    "a later response reversed the causal direction and was rejected"
+  ],
+  "limitations": [
+    "No historical prompt, selected-context manifest, complete raw response sequence, token counts, or call-level telemetry was recovered.",
+    "The source commit is independently present in this repository, but its exact relationship to the workflow run's captured commit is not established by this fixture.",
+    "Use this fixture to test provenance-awareness and partial evidence handling, not to claim a byte-identical replay."
+  ]
+}

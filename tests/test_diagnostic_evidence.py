@@ -69,6 +69,8 @@ class DiagnosticEvidenceSelectorTests(unittest.TestCase):
         self.assertGreaterEqual(len(selection.findings), 2)
         self.assertEqual(len({f.finding_id for f in selection.findings}), len(selection.findings))
         self.assertGreaterEqual(len({c.failure_group for c in selection.components}), 2)
+        self.assertTrue(any("test_alpha" in f.summary for f in selection.findings))
+        self.assertFalse(any(f.summary.startswith("2:") for f in selection.findings))
         joined = "\n".join(c.content for c in selection.components)
         self.assertIn("test_alpha", joined)
         self.assertIn("test_beta", joined)
@@ -97,7 +99,7 @@ class DiagnosticEvidenceSelectorTests(unittest.TestCase):
 
     def test_source_hunks_keep_line_ranges_and_detect_operator_boundary_change(self):
         patch = "\n".join([
-            "@@ -10,5 +10,5 @@",
+            "@@ -10,4 +10,4 @@",
             "     remaining = deadline - elapsed",
             "-    if fixed_timeout > remaining:",
             "+    if fixed_timeout >= remaining:",
@@ -124,6 +126,123 @@ class DiagnosticEvidenceSelectorTests(unittest.TestCase):
         self.assertEqual(comp.source_revision, "e" * 40)
         self.assertEqual(comp.start_line, 10)
         self.assertTrue(comp.content_sha256)
+
+    def test_large_unified_diff_selects_relevant_later_file_hunk(self):
+        diff = "\n".join([
+            "diff --git a/docs/notes.md b/docs/notes.md",
+            "--- a/docs/notes.md",
+            "+++ b/docs/notes.md",
+            "@@ -1,2 +1,2 @@",
+            "-Routine setup notes",
+            "+Routine setup notes updated",
+            "diff --git a/src/retry.py b/src/retry.py",
+            "--- a/src/retry.py",
+            "+++ b/src/retry.py",
+            "@@ -40,3 +40,3 @@",
+            "-    if timeout > remaining:",
+            "+    if timeout >= remaining:",
+            "         fallback = \"provider_timeout\"",
+            "         break",
+        ])
+        selection = self.selector.select(
+            repository_id=3, run_id=77, run_revision="1" * 40,
+            logs=[log_item("windows.log",
+                "FAIL: test_deadline\nAssertionError: 2 != 1")],
+            source_files=[{"filename":"pull/77.diff","patch":diff,"head_sha":"2"*40}],
+            query="retry deadline timeout comparison",
+        )
+        component = next(x for x in selection.components if x.component_type=="source_diff")
+        self.assertEqual(component.source_path,"src/retry.py")
+        self.assertEqual(component.start_line,40)
+        self.assertIn("timeout >=",component.content)
+        self.assertTrue(selection.cause_candidates)
+
+    def test_quoted_renamed_diff_path_is_unescaped_and_provenance_deduplicated(self):
+        diff = "\n".join([
+            'diff --git "a/old name.py" "b/new name.py"',
+            'similarity index 90%',
+            'rename from old name.py',
+            'rename to new name.py',
+            '--- "a/old name.py"',
+            '+++ "b/new name.py"',
+            '@@ -8,1 +8,1 @@',
+            '-    if timeout > remaining:',
+            '+    if timeout >= remaining:',
+            '         break',
+        ])
+        files = [
+            {"filename": "combined.diff", "patch": diff, "source_identifier": "pull:7:head:" + "a" * 40,
+             "head_sha": "a" * 40},
+            {"filename": "new name.py", "patch": "\n".join([
+                "@@ -8,2 +8,2 @@", "-    if timeout > remaining:",
+                "+    if timeout >= remaining:", "         break",
+            ]), "source_identifier": "commit:" + "a" * 40, "head_sha": "a" * 40},
+        ]
+        selection = self.selector.select(
+            repository_id=3, run_id=77, run_revision="b" * 40,
+            logs=[log_item("windows.log", "FAIL: test_deadline\nAssertionError: 2 != 1")],
+            source_files=files, query="timeout retry comparison",
+        )
+        components = [x for x in selection.components if x.component_type == "source_diff"]
+        self.assertEqual(len(components), 1)
+        self.assertEqual(components[0].source_path, "new name.py")
+        self.assertEqual(components[0].source_revision, "a" * 40)
+        self.assertEqual(components[0].source_identifier, "pull:7:head:" + "a" * 40)
+
+    def test_incomplete_unified_hunk_is_marked_truncated_not_complete_evidence(self):
+        selection = self.selector.select(
+            repository_id=3, run_id=78, run_revision="b" * 40,
+            logs=[log_item("test.log", "FAIL: test_guard\nAssertionError: 2 != 1")],
+            source_files=[{"filename": "src/guard.py", "head_sha": "c" * 40,
+                "patch": "\n".join([
+                    "@@ -20,1 +20,4 @@", "-    if timeout > remaining:",
+                    "+    if timeout >= remaining:",
+                ])}],
+            query="timeout guard",
+        )
+        source = next(c for c in selection.components if c.component_type == "source_diff")
+        self.assertTrue(source.truncated)
+        self.assertTrue(selection.truncated)
+
+    def test_bounded_source_hunk_preserves_late_operator_change(self):
+        context = [f"         state = update_cache_record(item_{i})" for i in range(40)]
+        patch_lines = ["@@ -1,81 +1,81 @@", *context,
+                       "-    if timeout > remaining:",
+                       "+    if timeout >= remaining:",
+                       *context]
+        selection = DiagnosticEvidenceSelector(max_chars=5_500).select(
+            repository_id=3, run_id=79, run_revision="d" * 40,
+            logs=[log_item("test.log", "FAIL: test_deadline\nAssertionError: 2 != 1")],
+            source_files=[{"filename": "src/retry.py", "head_sha": "e" * 40,
+                           "patch": "\n".join(patch_lines)}],
+            query="timeout deadline retry",
+        )
+        source = next(c for c in selection.components if c.component_type == "source_diff")
+        self.assertTrue(source.truncated)
+        self.assertIn("timeout > remaining", source.content)
+        self.assertIn("timeout >= remaining", source.content)
+
+    def test_selector_enforces_global_character_budget_when_many_groups_and_sources(self):
+        logs = [log_item("x" * 240, "\n".join(
+            f"FAIL: test_{i}\nAssertionError: expected 2 but got 3" for i in range(30)
+        ))]
+        sources = [{"filename": f"src/{i}.py" if i else "x" * 290 + ".py", "head_sha": "a" * 40,
+                    "patch": "\n".join(["@@ -1,80 +1,80 @@"] + [
+                        line for j in range(80) for line in (f"-before_{j}", f"+after_{j}")
+                    ])} for i in range(20)]
+        sources[0]["patch"] = "\n".join([
+            "@@ -1,2 +1,2 @@", "-    if timeout > remaining:",
+            "+    if timeout >= remaining:", "        break",
+        ])
+        selection = DiagnosticEvidenceSelector(max_chars=2_000, max_log_components=24,
+                                                max_source_components=12).select(
+            repository_id=1, run_id=1, run_revision="b" * 40,
+            logs=logs, source_files=sources, query="failure source",
+            run_metadata={"id": 1, "name": "x" * 1000},
+        )
+        self.assertLessEqual(selection.selected_chars, 2_000)
+        self.assertTrue(any(len(c.source_path) > 250 for c in selection.components
+                            if c.component_type == "source_diff"))
 
     def test_compiler_pytest_and_command_patterns_are_ranked(self):
         text = "\n".join([
@@ -179,7 +298,7 @@ class DiagnosticEvidenceSelectorTests(unittest.TestCase):
 
     def _comparison_selection(self):
         patch = "\n".join([
-            "@@ -10,5 +10,5 @@",
+            "@@ -10,3 +10,3 @@",
             "-    if timeout > remaining:",
             "+    if timeout >= remaining:",
             "         fallback = \"provider_timeout\"",
@@ -259,6 +378,22 @@ class DiagnosticEvidenceSelectorTests(unittest.TestCase):
         issues=DiagnosticReportValidator(selection).validate(json.dumps(report),bundle)
         self.assertTrue(any(i.code=="diagnostic_truncation_uncertainty" for i in issues))
 
+    def test_diagnostic_parser_feedback_names_missing_fields_and_types(self):
+        selection = self._comparison_selection()
+        bundle = SimpleNamespace(items=())
+        issues = DiagnosticReportValidator(selection).validate('{"unexpected":true}', bundle)
+        self.assertEqual(issues[0].code, "diagnostic_schema_keys")
+        self.assertIn("observed_failure_ids", issues[0].message)
+        issues = DiagnosticReportValidator(selection).validate(json.dumps({
+            "observed_failure_ids": 1,
+            "source_component_ids": [], "root_cause_finding_id": None,
+            "root_cause_source_component_id": None, "citations": [],
+            "uncertainty": [], "recommended_source_component_ids": [],
+            "comparison_checks": [],
+        }), bundle)
+        self.assertEqual(issues[0].code, "diagnostic_field_type")
+        self.assertIn("observed_failure_ids", issues[0].message)
+
     def test_reasoning_orchestrator_repairs_contradictory_diagnostic_choice_within_budget(self):
         selection = self._comparison_selection()
         candidates = [ContextCandidate(
@@ -309,6 +444,7 @@ class DiagnosticEvidenceSelectorTests(unittest.TestCase):
 
         provider = Provider()
         validator = DiagnosticReportValidator(selection)
+        trace = []
         result = ReasoningOrchestrator(
             provider, router=IntelligenceRouter(default_model="unit-diagnostic"),
             context_engine=ContextIntelligenceEngine(max_chars=6800),
@@ -320,11 +456,18 @@ class DiagnosticEvidenceSelectorTests(unittest.TestCase):
             expected_output=OutputStructure.JSON,
             required_json_keys=set(report), require_citations=True,
             diagnostic_validator=validator.validate,
+            trace_callback=lambda event, payload: trace.append((event, payload)),
         )
         self.assertEqual(provider.calls, 2)
         self.assertEqual(result.inference_calls_used, 2)
         self.assertEqual(result.correction_attempts, 1)
         self.assertFalse(result.validation.has_fixable_errors)
+        repairs = [payload for event, payload in trace if event == "inference_started"
+                   and payload["repair_attempt"]]
+        self.assertEqual(len(repairs), 1)
+        self.assertTrue(any(issue["code"] == "diagnostic_cause_unsupported"
+                            for issue in repairs[0]["repair_feedback"]))
+        self.assertTrue(any(event == "reasoning_completed" for event, _ in trace))
 
 
 if __name__ == "__main__":

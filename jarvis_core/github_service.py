@@ -432,8 +432,9 @@ class GitHubService:
                  "source_revision": pull["head_sha"],
                  "trust": "untrusted_remote_evidence"} for x in rows]
 
-    def pull_diff(self, actor: str, workspace: str, repo_id: int, number: int) -> dict[str, object]:
-        pull = self.pull_request(actor, workspace, repo_id, number)
+    def pull_diff(self, actor: str, workspace: str, repo_id: int, number: int,
+                  *, _pull: dict[str, object] | None = None) -> dict[str, object]:
+        pull = _pull or self.pull_request(actor, workspace, repo_id, number)
         repo, token = self._repo(actor, workspace, repo_id)
         owner, name = self._split_repo(str(repo["full_name"]))
         path = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{number}"
@@ -476,12 +477,15 @@ class GitHubService:
         files = item.get("files") if isinstance(item.get("files"), list) else []
         return {"repository_id": repo_id, "repository": repo["full_name"], "sha": sha,
                 "message": _remote_text(commit_obj.get("message"), 5000),
-                "html_url": _safe_text(item.get("html_url"), 1000),
-                "files": [{"filename": _safe_text(x.get("filename"), 1000),
+                "html_url": _remote_text(item.get("html_url"), 1000),
+                "files": [{"filename": _remote_text(x.get("filename"), 1000),
+                           "sha": _safe_sha(x.get("sha")) if isinstance(x.get("sha"), str)
+                               and len(x["sha"]) in (40, 64) else None,
                            "status": _safe_text(x.get("status"), 32),
                            "patch": _remote_text(x.get("patch"), 20_000),
-                           "patch_truncated": isinstance(x.get("patch"), str) and len(x["patch"]) > 20_000}
-                          for x in files[:100] if isinstance(x, dict)],
+                           "patch_truncated": isinstance(x.get("patch"), str) and len(x["patch"]) > 20_000,
+                           "source_revision": sha}
+                           for x in files[:100] if isinstance(x, dict)],
                 "file_count": len(files), "files_truncated": len(files) > 100,
                 "trust": "untrusted_remote_evidence"}
 
@@ -651,35 +655,73 @@ class GitHubService:
             fetched_revision = str(run["head_sha"])
             item_id = run_id
             source_url = str(run["html_url"])
-            pull_numbers = [int(x["number"]) for x in run.get("pull_requests", [])
-                            if isinstance(x, dict) and type(x.get("number")) is int]
-            if not pull_numbers:
-                branch_ref = str(run.get("head_branch") or "")[:255]
-                match = re.search(r"(?i)(?:^|/)pull/([1-9][0-9]*)/(?:merge|head)$", branch_ref)
-                if match:
-                    pull_numbers = [int(match.group(1))]
+            pull_refs: dict[int, str] = {}
+            ambiguous_pull_refs: set[int] = set()
+            for ref in run.get("pull_requests", []) if isinstance(run.get("pull_requests"), list) else []:
+                if (isinstance(ref, dict) and type(ref.get("number")) is int
+                        and isinstance(ref.get("head_sha"), str)
+                        and re.fullmatch(r"[0-9a-f]{40,64}", ref["head_sha"])):
+                    number_ref = int(ref["number"])
+                    if number_ref in ambiguous_pull_refs:
+                        continue
+                    if number_ref not in pull_refs:
+                        pull_refs[number_ref] = ref["head_sha"]
+                    elif pull_refs[number_ref] != ref["head_sha"]:
+                        # Duplicate PR identity with conflicting captured revisions
+                        # is ambiguous and cannot be used for source attribution.
+                        pull_refs.pop(number_ref, None)
+                        ambiguous_pull_refs.add(number_ref)
             source_files: list[dict[str, object]] = []
-            source_revision = fetched_revision
-            for pull_number in dict.fromkeys(pull_numbers):
+            for pull_number, captured_head_sha in pull_refs.items():
                 if len(source_files) >= 300:
                     break
                 pull = self.pull_request(actor, workspace, repo_id, pull_number)
-                source_revision = str(pull["head_sha"])
-                source_files.extend(self.pull_files(actor, workspace, repo_id, pull_number, _pull=pull)[:100])
+                if str(pull.get("head_sha") or "") != captured_head_sha:
+                    # The PR advanced after this workflow run; current PR files
+                    # are not evidence for the run's captured commit.
+                    continue
+                diff = self.pull_diff(actor, workspace, repo_id, pull_number, _pull=pull)
+                if diff.get("diff"):
+                    source_files.append({
+                        "filename": f"pull/{pull_number}.diff",
+                        "status": "modified", "patch": diff["diff"],
+                        "patch_truncated": diff.get("truncated") is True,
+                        "head_sha": pull["head_sha"], "base_sha": pull["base_sha"],
+                        "source_identifier": f"repo:{repo_id}:pull:{pull_number}:head:{captured_head_sha}",
+                    })
+                else:
+                    source_files.extend([{**item,
+                        "head_sha": captured_head_sha,
+                        "source_identifier": f"repo:{repo_id}:pull:{pull_number}:head:{captured_head_sha}",
+                    } for item in self.pull_files(actor, workspace, repo_id, pull_number, _pull=pull)[:100]])
+                try:
+                    head_commit = self.commit(actor, workspace, repo_id, str(pull["head_sha"]))
+                    if str(head_commit.get("sha") or "") == captured_head_sha:
+                        source_files.extend([{**item,
+                            "head_sha": head_commit["sha"],
+                            "source_identifier": f"repo:{repo_id}:commit:{head_commit['sha']}",
+                        } for item in head_commit.get("files", []) if isinstance(item, dict)][:100])
+                except GitHubError:
+                    # The PR diff remains available even when the specific head commit
+                    # cannot be fetched; keep the accepted evidence bounded.
+                    pass
             if not source_files:
                 try:
                     commit = self.commit(actor, workspace, repo_id, fetched_revision)
-                    source_files = [{
+                    if str(commit.get("sha") or "") == fetched_revision:
+                        source_files = [{
                         "filename": item.get("filename"), "status": item.get("status"),
                         "patch": item.get("patch"), "sha": None,
                         "head_sha": fetched_revision,
-                    } for item in commit.get("files", []) if isinstance(item, dict)][:100]
+                        "source_identifier": f"repo:{repo_id}:commit:{fetched_revision}",
+                        "patch_truncated": item.get("patch_truncated") is True,
+                        } for item in commit.get("files", []) if isinstance(item, dict)][:100]
                 except GitHubError:
                     source_files = []
             diagnostic_selection = DiagnosticEvidenceSelector().select(
                 repository_id=repo_id, run_id=run_id, run_revision=fetched_revision,
                 logs=logs.get("logs", []), source_files=source_files,
-                query=diagnostic_query, source_revision=source_revision, run_metadata=run,
+                query=diagnostic_query, source_revision=fetched_revision, run_metadata=run,
             )
             payload = {
                 "workflow_run": run,
@@ -921,7 +963,9 @@ class GitHubService:
                 "state": item.get("state") if item.get("state") in {"open", "closed"} else "unknown",
                 "draft": item.get("draft") is True,
                 "base_sha": base_sha, "head_sha": head_sha,
-                "html_url": _safe_text(item.get("html_url"), 1000),
+                "base_ref": _remote_text(base.get("ref"), 255),
+                "head_ref": _remote_text(head.get("ref"), 255),
+                "html_url": _remote_text(item.get("html_url"), 1000),
                 "updated_at": _safe_text(item.get("updated_at"), 64),
                 "trust": "untrusted_remote_evidence"}
 

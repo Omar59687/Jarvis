@@ -12,7 +12,9 @@ import hashlib
 import json
 import math
 import operator
+from pathlib import PurePosixPath
 import re
+import shlex
 from typing import Any, Sequence
 
 
@@ -38,6 +40,14 @@ DIAGNOSTIC_SYSTEM_PROMPT = (
     "and source-component ID that jointly support it; otherwise set both root-cause fields to null. "
     "If a supported source hunk motivates a correction recommendation, include its ID in "
     "recommended_source_component_ids; recommendations only request review and never authorize writes. "
+    "Use arrays of exact IDs for observed_failure_ids and source_component_ids; use null or one exact "
+    "finding/component ID for each root-cause field; use arrays of bracketed evidence labels for citations; "
+    "use only the listed uncertainty codes; comparison_checks entries must contain exactly change_id, "
+    "before_at_equality, and after_at_equality. Example shape only: "
+    "{\"observed_failure_ids\":[\"F1\"],\"source_component_ids\":[\"S1\"],"
+    "\"root_cause_finding_id\":\"F1\",\"root_cause_source_component_id\":\"S1\","
+    "\"citations\":[\"[D1]\"],\"uncertainty\":[\"cause_not_deterministically_supported\"],"
+    "\"recommended_source_component_ids\":[\"S1\"],\"comparison_checks\":[]}. "
     "Citations must be exact evidence labels such as [D1]. For each comparison you rely on, echo its "
     "change_id and supplied before_at_equality and after_at_equality Boolean values. Never execute code "
     "or propose an automatic repository modification."
@@ -71,7 +81,9 @@ _SUMMARY = re.compile(
 _ASSERTION_PAIR = re.compile(
     r"(?i)(?:AssertionError:\s*)?(-?\d+(?:\.\d+)?)\s*(!=|==)\s*(-?\d+(?:\.\d+)?)"
 )
-_UNIFIED_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_UNIFIED_HUNK = re.compile(
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
+)
 
 
 @dataclass(frozen=True)
@@ -377,28 +389,97 @@ def _parse_hunks(file: dict[str, Any]) -> list[dict[str, Any]]:
     chunks: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
     new_line = 0
+    old_remaining = new_remaining = 0
+    active_path = str(file.get("filename") or "unknown")[:500]
+    file_old_path: str | None = None
+
+    def decoded_path(value: str, prefix: str) -> str | None:
+        value = value.strip()
+        if value == "/dev/null":
+            return None
+        if value.startswith('"'):
+            try:
+                tokens = shlex.split(value, posix=True)
+            except ValueError:
+                return None
+            if len(tokens) != 1:
+                return None
+            value = tokens[0]
+        if value.startswith(prefix):
+            value = value[len(prefix):]
+        return value[:500] or None
+
     for line in patch.splitlines():
+        def finish_hunk() -> None:
+            if current is None:
+                return
+            if old_remaining != 0 or new_remaining != 0:
+                current["malformed"] = True
+                current["truncated"] = True
+            chunks.append(current)
+
+        if line.startswith("diff --git ") and current is not None:
+            finish_hunk()
+            current = None
+        if line.startswith("diff --git "):
+            try:
+                paths = shlex.split(line[len("diff --git "):], posix=True)
+            except ValueError:
+                paths = []
+            if len(paths) == 2:
+                file_old_path = decoded_path(paths[0], "a/")
+                active_path = decoded_path(paths[1], "b/") or active_path
+            else:
+                # A malformed file header must not inherit a prior file's path.
+                file_old_path = None
+                active_path = str(file.get("filename") or "unknown")[:500]
+        elif current is None and line.startswith("--- "):
+            file_old_path = decoded_path(line[4:], "a/")
+        elif current is None and line.startswith("+++ b/"):
+            active_path = decoded_path(line[4:], "b/") or active_path
+        elif current is None and line.startswith("+++ "):
+            decoded = decoded_path(line[4:], "b/")
+            active_path = decoded or file_old_path or active_path
         header = _UNIFIED_HUNK.match(line)
         if header:
-            if current is not None:
-                chunks.append(current)
-            new_line = int(header.group(1))
-            current = {"start": new_line, "end": new_line, "lines": [line], "added": [], "removed": []}
+            finish_hunk()
+            old_count = int(header.group(2) or 1)
+            new_count = int(header.group(4) or 1)
+            old_remaining, new_remaining = old_count, new_count
+            new_line = int(header.group(3))
+            current = {"path": active_path, "old_path": file_old_path,
+                       "start": new_line, "end": new_line,
+                       "lines": [line], "added": [], "removed": [],
+                       "malformed": False, "truncated": False}
             continue
         if current is None:
             continue
         current["lines"].append(line)
-        if line.startswith("+") and not line.startswith("+++"):
+        if line.startswith("+"):
+            if new_remaining <= 0:
+                current["malformed"] = True
+            else:
+                new_remaining -= 1
             current["added"].append((new_line, line[1:]))
             new_line += 1
             current["end"] = new_line - 1
-        elif line.startswith("-") and not line.startswith("---"):
+        elif line.startswith("-"):
+            if old_remaining <= 0:
+                current["malformed"] = True
+            else:
+                old_remaining -= 1
             current["removed"].append(line[1:])
         elif line.startswith(" "):
+            if old_remaining <= 0 or new_remaining <= 0:
+                current["malformed"] = True
+            else:
+                old_remaining -= 1
+                new_remaining -= 1
             new_line += 1
             current["end"] = new_line - 1
-    if current is not None:
-        chunks.append(current)
+        elif line != r"\ No newline at end of file":
+            current["malformed"] = True
+    finish_hunk()
     return chunks
 
 
@@ -442,6 +523,59 @@ def _comparison_has_early_exit(hunk: dict[str, Any], after_expression: str) -> b
     return False
 
 
+def _bounded_hunk_excerpt(hunk: dict[str, Any], budget: int) -> tuple[str, bool]:
+    """Keep changed/comparison lines even when a long hunk exceeds its text budget."""
+    lines: list[str] = hunk["lines"]
+    raw = "\n".join(lines)
+    if len(raw) <= budget:
+        return raw, False
+    omission = "[… omitted diff lines …]"
+
+    def clipped(index: int) -> str:
+        line = lines[index]
+        return line if len(line) <= MAX_LINE_CHARS else line[:MAX_LINE_CHARS - 20] + "[… line clipped …]"
+
+    def render(indices: set[int]) -> str:
+        parts: list[str] = []
+        prior = -2
+        for index in sorted(indices):
+            if parts and index > prior + 1:
+                parts.append(omission)
+            parts.append(clipped(index))
+            prior = index
+        return "\n".join(parts)
+
+    selected = {0}
+    comparison_indices = [
+        index for index, line in enumerate(lines)
+        if line[:1] in {"+", "-"}
+        and _parse_simple_comparisons(line[1:])
+    ]
+    for index in comparison_indices:
+        candidate = selected | {index}
+        if len(render(candidate)) <= budget:
+            selected = candidate
+    changed_indices = [
+        index for index, line in enumerate(lines)
+        if line[:1] in {"+", "-"}
+    ]
+    if comparison_indices:
+        changed_indices.sort(key=lambda index: (
+            min(abs(index - comp) for comp in comparison_indices), index
+        ))
+    elif len(changed_indices) > 1:
+        changed_indices = [changed_indices[0], changed_indices[-1]] + changed_indices[1:-1]
+    for index in changed_indices:
+        candidate = selected | {index}
+        if len(render(candidate)) <= budget:
+            selected = candidate
+    if len(selected) == 1 and len(lines) > 1 and budget > len(clipped(0)) + 32:
+        candidate = selected | {1}
+        if len(render(candidate)) <= budget:
+            selected = candidate
+    return render(selected), True
+
+
 class DiagnosticEvidenceSelector:
     """Select distinct high-signal log windows and relevant diff hunks under a hard budget."""
 
@@ -475,29 +609,43 @@ class DiagnosticEvidenceSelector:
                             "head_sha", "html_url", "pull_requests")
                 if key in run_metadata
             }
-            metadata_text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))[:800]
+            metadata_limit = max(0, min(800, self.max_chars // 12 - 48))
+            metadata_text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))[:metadata_limit]
             source_id = f"repo:{repository_id}:workflow_run:{run_id}:metadata"
             metadata_content = "Untrusted GitHub workflow-run metadata:\n" + metadata_text
-            components.append(DiagnosticComponent(
-                component_id="M" + _sha(source_id)[:15],
-                component_type="workflow_run_metadata",
-                source_path=f"workflow-run/{run_id}",
-                content=metadata_content,
-                start_line=None,
-                end_line=None,
-                source_sha256=_sha(metadata_text),
-                content_sha256=_sha(metadata_content),
-                source_revision=run_revision,
-                source_identifier=source_id,
-                priority=3.0,
-                truncated=len(json.dumps(run_metadata, ensure_ascii=False)) > 800,
-            ))
-            selected_chars += len(components[-1].content)
-        log_budget = int(self.max_chars * 0.58)
-        per_log = max(300, min(1_600, log_budget // max(1, min(len(groups), self.max_log_components))))
-        selected_groups = groups[:self.max_log_components]
+            if len(metadata_content) <= self.max_chars // 12:
+                components.append(DiagnosticComponent(
+                    component_id="M" + _sha(source_id)[:15],
+                    component_type="workflow_run_metadata",
+                    source_path=f"workflow-run/{run_id}",
+                    content=metadata_content,
+                    start_line=None,
+                    end_line=None,
+                    source_sha256=_sha(metadata_text),
+                    content_sha256=_sha(metadata_content),
+                    source_revision=run_revision,
+                    source_identifier=source_id,
+                    priority=3.0,
+                    truncated=len(json.dumps(metadata, ensure_ascii=False)) > metadata_limit,
+                ))
+                selected_chars += len(components[-1].content)
+        # Reserve distinct capacity for source evidence instead of allowing
+        # log windows to consume the entire envelope before hunks are ranked.
+        log_share = 0.48 if not source_files else 0.35
+        log_budget = max(0, int(self.max_chars * log_share) - selected_chars)
+        group_limit = min(self.max_log_components, max(1, log_budget // 450))
+        omitted_groups += max(0, min(len(groups), self.max_log_components) - group_limit)
+        selected_groups = groups[:group_limit]
+        per_log = max(0, min(1_600, log_budget // max(1, len(selected_groups))))
         for index, group in enumerate(selected_groups):
-            content, start, end, excerpt_truncated = _render_log_window(group, max_chars=per_log)
+            wrapper_prefix = (f"Untrusted GitHub Actions log excerpt; path={group['path']}; "
+                              f"lines=; group={group['group_key']}\n")
+            available = max(0, self.max_chars - selected_chars - len(wrapper_prefix) - 32)
+            group_budget = min(per_log, available)
+            if group_budget < 80:
+                omitted_groups += len(selected_groups) - index
+                break
+            content, start, end, excerpt_truncated = _render_log_window(group, max_chars=group_budget)
             if not content:
                 omitted_groups += 1
                 continue
@@ -506,6 +654,9 @@ class DiagnosticEvidenceSelector:
             ).hexdigest()[:15]
             wrapped = (f"Untrusted GitHub Actions log excerpt; path={group['path']}; "
                        f"lines={start}-{end}; group={group['group_key']}\n{content}")
+            if len(wrapped) > self.max_chars - selected_chars:
+                omitted_groups += len(selected_groups) - index
+                break
             excerpt = DiagnosticComponent(
                 component_id=component_id, component_type="workflow_log",
                 source_path=group["path"], content=wrapped, start_line=start, end_line=end,
@@ -521,7 +672,13 @@ class DiagnosticEvidenceSelector:
             selected_chars += len(wrapped)
             group_text = "\n".join(group["lines"][max(0,group["first"]-4):min(len(group["lines"]),group["last"]+5)])
             test_name = next((m.group(1) for line in group_text.splitlines()
-                              if (m := re.search(r"(?i)(?:FAIL|ERROR):\s*(\S+)", line))), None)
+                              if (m := re.search(r"(?i)^\s*(?:FAIL|ERROR):\s*(\S+)", line))), None)
+            if test_name is None:
+                test_name = next((m.group(1) for line in group_text.splitlines()
+                    if (m := re.search(r"(?i)^\s*FAILED\s+(\S+)", line))), None)
+            if test_name is None:
+                test_name = next((m.group(1) for line in group_text.splitlines()
+                    if (m := re.search(r",\s*in\s+([A-Za-z_]\w*)", line))), None)
             pair = next((m for line in group_text.splitlines() if (m := _ASSERTION_PAIR.search(line))), None)
             location = None
             for line in group_text.splitlines():
@@ -564,50 +721,77 @@ class DiagnosticEvidenceSelector:
         failure_text = " ".join(f.summary for f in findings) + " " + query
         terms = {x.casefold() for x in _WORD.findall(failure_text)}
         hunks: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+        seen_hunks: set[tuple[str, str, int, str]] = set()
         for file in source_files:
-            path = str(file.get("filename") or "")[:500]
             for hunk in _parse_hunks(file):
+                path = str(hunk.get("path") or file.get("filename") or "unknown")[:500]
                 text = "\n".join(hunk["lines"])
+                revision = str(file.get("head_sha") or file.get("source_revision")
+                                or source_revision or run_revision)
+                hunk_key = (revision, path.replace("\\", "/").casefold(),
+                            int(hunk["start"]), _sha(json.dumps({
+                                "removed": hunk["removed"], "added": hunk["added"],
+                            }, ensure_ascii=False, separators=(",", ":"))))
+                if hunk_key in seen_hunks:
+                    continue
+                seen_hunks.add(hunk_key)
                 path_terms = {x.casefold() for x in _WORD.findall(path)}
                 body_terms = {x.casefold() for x in _WORD.findall(text[:4_000])}
                 overlap = len(terms & (path_terms | body_terms))
                 score = 1.0 + min(5.0, overlap * 0.25)
+                normalized_path = path.replace("\\", "/").casefold()
+                if any(f.source_path and (
+                    f.source_path.replace("\\", "/").casefold().endswith(normalized_path)
+                    or normalized_path.endswith(f.source_path.replace("\\", "/").casefold())
+                ) for f in findings):
+                    score += 8.0
+                if PurePosixPath(normalized_path).suffix in {
+                    ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".c",
+                    ".cc", ".cpp", ".h", ".hpp", ".cs", ".go", ".rs", ".java",
+                }:
+                    score += 0.75
                 if any(f.summary.split(":", 1)[0].casefold() in path.casefold()
                        for f in findings if ":" in f.summary):
                     score += 4.0
                 if _source_comparisons(hunk):
-                    score += 3.0
+                    # Comparison changes are directly checkable evidence for
+                    # causal-boundary questions; keep them ahead of routine notes.
+                    score += 12.0
                 hunks.append((score, file, hunk))
         hunks.sort(key=lambda x: (-x[0], str(x[1].get("filename")), x[2]["start"]))
-        source_budget = max(0, self.max_chars - selected_chars)
-        source_budget = min(source_budget, self.max_chars // 4)
+        source_budget = min(max(0, self.max_chars - selected_chars), int(self.max_chars * 0.45))
         selected_hunks = hunks[:self.max_source_components]
         omitted_source = max(0, len(hunks) - len(selected_hunks))
         comparison_changes: list[ComparisonChange] = []
         for index, (score, file, hunk) in enumerate(selected_hunks):
-            path = str(file.get("filename") or "unknown")[:500]
+            path = str(hunk.get("path") or file.get("filename") or "unknown")[:500]
             raw = "\n".join(hunk["lines"])
-            budget = min(1_100, max(0, source_budget))
-            if budget < 160:
+            revision = str(file.get("head_sha") or file.get("source_revision")
+                           or source_revision or run_revision)
+            source_prefix = (f"Untrusted GitHub source diff hunk; path={path}; "
+                             f"new_lines={hunk['start']}-{hunk['end']}\n")
+            excerpt_room = max(0, self.max_chars - selected_chars - len(source_prefix) - 32)
+            budget = min(1_100, max(0, source_budget - len(source_prefix) - 32), excerpt_room)
+            if budget < 80:
                 omitted_source += len(selected_hunks) - index
                 break
-            truncated = len(raw) > budget
-            excerpt_text = raw if not truncated else raw[:budget-24].rstrip() + "\n[… diff hunk truncated …]"
+            excerpt_text, excerpt_truncated = _bounded_hunk_excerpt(hunk, budget)
+            truncated = (excerpt_truncated or hunk.get("truncated") is True
+                         or hunk.get("malformed") is True)
             component_id = "S" + hashlib.sha256(
-                f"{repository_id}:{run_id}:{path}:{hunk['start']}:{excerpt_text}".encode()
+                f"{repository_id}:{run_id}:{revision}:{path}:{hunk['start']}:{excerpt_text}".encode()
             ).hexdigest()[:15]
             # GitHub's file `sha` is a Git object identifier (SHA-1), not a
             # content SHA-256. Hash the fetched diff text in the named field.
             source_hash = _sha(raw)
-            revision = str(file.get("head_sha") or source_revision or run_revision)
-            wrapped = (f"Untrusted GitHub source diff hunk; path={path}; "
-                       f"new_lines={hunk['start']}-{hunk['end']}\n{excerpt_text}")
+            wrapped = source_prefix + excerpt_text
             comp = DiagnosticComponent(
                 component_id=component_id, component_type="source_diff", source_path=path,
                 content=wrapped, start_line=hunk["start"], end_line=hunk["end"],
                 source_sha256=source_hash, content_sha256=_sha(wrapped),
                 source_revision=revision,
-                source_identifier=f"repo:{repository_id}:pull_diff:{run_id}:{path}:{hunk['start']}-{hunk['end']}",
+                source_identifier=str(file.get("source_identifier") or
+                    f"repo:{repository_id}:workflow_run:{run_id}:source:{revision}:{path}:{hunk['start']}-{hunk['end']}"),
                 priority=score,
                 truncated=truncated or file.get("patch_truncated") is True,
             )
@@ -637,9 +821,11 @@ class DiagnosticEvidenceSelector:
                 normalized_path = finding.source_path.replace("\\", "/")
                 matching_sources = [component for component in components
                     if component.component_type == "source_diff"
-                    and (normalized_path.endswith(component.source_path.replace("\\", "/"))
-                         or component.source_path.replace("\\", "/").endswith(
-                             normalized_path.split("/")[-1]))
+                    and (
+                        normalized_path == component.source_path.replace("\\", "/")
+                        or normalized_path.endswith("/" + component.source_path.replace("\\", "/"))
+                        or component.source_path.replace("\\", "/").endswith("/" + normalized_path)
+                    )
                     and component.start_line is not None and component.end_line is not None
                     and component.start_line <= finding.source_line <= component.end_line]
                 matching_source = matching_sources[0] if len(matching_sources) == 1 else None
@@ -741,24 +927,59 @@ class DiagnosticReportValidator:
     def validate(self, answer: str, context_bundle) -> tuple[Any, ...]:
         value = self.parse(answer)
         if value is None:
-            return (self._issue("diagnostic_report_schema", "Return exactly the required diagnostic JSON object."),)
+            text = answer.strip() if isinstance(answer, str) else ""
+            from .answer_validation import extract_json_payload
+            parsed, parse_error = extract_json_payload(text)
+            if parse_error is not None:
+                return (self._issue(
+                    "diagnostic_json_parse",
+                    "Return one valid JSON object; the current response could not be parsed.",
+                ),)
+            if not isinstance(parsed, dict):
+                return (self._issue(
+                    "diagnostic_json_root",
+                    "The JSON root must be one object containing the diagnostic report fields.",
+                ),)
+            missing = sorted(self._KEYS - set(parsed))
+            extra = sorted(set(parsed) - self._KEYS)
+            details = []
+            if missing:
+                details.append("missing fields: " + ", ".join(missing))
+            if extra:
+                details.append("unexpected fields: " + ", ".join(extra))
+            return (self._issue(
+                "diagnostic_schema_keys",
+                "The diagnostic object has an incorrect field set (" + "; ".join(details) + ").",
+            ),)
         failures = value["observed_failure_ids"]
         sources = value["source_component_ids"]
         citations = value["citations"]
         uncertainty = value["uncertainty"]
         recommendations = value["recommended_source_component_ids"]
         checks = value["comparison_checks"]
-        if (not isinstance(failures, list) or any(not isinstance(x, str) for x in failures)
-                or not isinstance(sources, list) or any(not isinstance(x, str) for x in sources)
-                or not isinstance(citations, list) or any(not isinstance(x, str) for x in citations)
-                or not isinstance(uncertainty, list) or any(not isinstance(x, str) for x in uncertainty)
-                or not isinstance(recommendations, list) or any(not isinstance(x, str) for x in recommendations)
-                or not isinstance(checks, list)):
-            return (self._issue("diagnostic_report_types", "Diagnostic report fields have invalid types."),)
-        if (len(set(failures)) != len(failures) or len(set(sources)) != len(sources)
-                or len(set(citations)) != len(citations) or len(set(uncertainty)) != len(uncertainty)
-                or len(set(recommendations)) != len(recommendations)):
-            return (self._issue("diagnostic_report_duplicates", "Diagnostic report arrays must not contain duplicates."),)
+        for field_name, field_value in (
+            ("observed_failure_ids", failures), ("source_component_ids", sources),
+            ("citations", citations), ("uncertainty", uncertainty),
+            ("recommended_source_component_ids", recommendations),
+        ):
+            if not isinstance(field_value, list) or any(not isinstance(x, str) for x in field_value):
+                return (self._issue(
+                    "diagnostic_field_type",
+                    f"{field_name} must be an array of strings.",
+                ),)
+        if not isinstance(checks, list):
+            return (self._issue("diagnostic_field_type",
+                                "comparison_checks must be an array of comparison objects."),)
+        for field_name, field_value in (
+            ("observed_failure_ids", failures), ("source_component_ids", sources),
+            ("citations", citations), ("uncertainty", uncertainty),
+            ("recommended_source_component_ids", recommendations),
+        ):
+            if len(set(field_value)) != len(field_value):
+                return (self._issue(
+                    "diagnostic_field_duplicates",
+                    f"{field_name} contains duplicate entries.",
+                ),)
         if any(code not in self._UNCERTAINTY_TEXT for code in uncertainty):
             return (self._issue("diagnostic_uncertainty_code_invalid",
                                 "Uncertainty must use a supported diagnostic status code."),)

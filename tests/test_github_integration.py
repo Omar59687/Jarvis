@@ -368,13 +368,15 @@ class GitHubServiceTests(unittest.TestCase):
         run = {"id": 901, "name": "CI", "event": "pull_request", "status": "completed",
                "conclusion": "failure", "head_branch": "feature/retry",
                "head_sha": run_sha, "html_url": "https://github.com/owner/repo/actions/runs/901",
-               "repository_id": 77, "pull_requests": [{"number": 13}]}
+               "repository_id": 77,
+               "pull_requests": [{"number": 13, "head_sha": pr_sha,
+                                  "head_ref": "feature/retry", "base_sha": "a" * 40}]}
         pull = {"id": 9013, "number": 13, "repository_id": 77, "repository": "owner/repo",
                 "title": "Guard retries", "state": "closed", "draft": False,
                 "base_sha": "a" * 40, "head_sha": pr_sha,
                 "html_url": "https://github.com/owner/repo/pull/13", "updated_at": "now"}
         patch_text = "\n".join([
-            "@@ -10,5 +10,5 @@",
+            "@@ -10,3 +10,3 @@",
             "-    if provider_timeout > remaining:",
             "+    if provider_timeout >= remaining:",
             "         fallback = \"provider_timeout\"",
@@ -384,10 +386,21 @@ class GitHubServiceTests(unittest.TestCase):
                   "sha": "b" * 40, "repository_id": 77, "pull_number": 13,
                   "base_sha": pull["base_sha"], "head_sha": pr_sha,
                   "source_revision": pr_sha}]
+        unified = "\n".join([
+            "diff --git a/src/planner.py b/src/planner.py",
+            "--- a/src/planner.py", "+++ b/src/planner.py",
+            patch_text,
+        ])
         with (patch.object(self.service, "workflow_runs", return_value=[run]),
+              patch.object(self.service, "pull_requests", return_value=[
+                  {"number":13,"head_ref":"feature/retry","head_sha":pr_sha}]),
               patch.object(self.service, "workflow_log", return_value={"logs": logs, "retained": False}),
               patch.object(self.service, "pull_request", return_value=pull),
+              patch.object(self.service, "pull_diff", return_value={"diff": unified, "truncated": False}),
               patch.object(self.service, "pull_files", return_value=files),
+              patch.object(self.service, "commit", return_value={"sha":pr_sha,"files":[{
+                  "filename":"src/planner.py","status":"modified","patch":patch_text,
+                  "patch_truncated":False,"source_revision":pr_sha}]}),
               patch.object(self.service, "metadata", return_value={"full_name": "owner/repo"})):
             evidence = self.service.evidence("alice", "w1", 77, "workflow_run", "901",
                                              diagnostic_query="test_deadline retry timeout")
@@ -429,6 +442,60 @@ class GitHubServiceTests(unittest.TestCase):
                     "before_at_equality": comparison.before_at_equality,
                     "after_at_equality": comparison.after_at_equality}]}
         self.assertEqual(DiagnosticReportValidator(selection).validate(json.dumps(report), bundle), ())
+
+    def test_workflow_with_branch_only_pr_candidates_uses_exact_run_commit(self):
+        self.seed_connection()
+        run_sha = "4" * 40
+        run = {"id": 902, "name": "CI", "event": "pull_request", "status": "completed",
+               "conclusion": "failure", "head_branch": "reused-branch", "head_sha": run_sha,
+               "html_url": "https://github.com/owner/repo/actions/runs/902",
+               "repository_id": 77, "pull_requests": []}
+        patch_text = "\n".join([
+            "@@ -1,2 +1,2 @@", "-    if count > limit:",
+            "+    if count >= limit:", "        return False",
+        ])
+        with (patch.object(self.service, "workflow_runs", return_value=[run]),
+              patch.object(self.service, "workflow_log", return_value={
+                  "logs": [{"path": "test.log", "content": "FAIL: test_limit\nAssertionError: 2 != 1",
+                            "truncated": False}], "retained": False}),
+              patch.object(self.service, "pull_requests") as pulls,
+              patch.object(self.service, "commit", return_value={
+                  "sha": run_sha, "files": [{"filename": "src/limits.py",
+                      "status": "modified", "patch": patch_text,
+                      "patch_truncated": False}]}),
+              patch.object(self.service, "metadata", return_value={"full_name": "owner/repo"})):
+            evidence = self.service.evidence("alice", "w1", 77, "workflow_run", "902",
+                                             diagnostic_query="test_limit")
+        pulls.assert_not_called()
+        component = next(c for c in evidence.diagnostic_selection.components
+                         if c.component_type == "source_diff")
+        self.assertEqual(component.source_revision, run_sha)
+        self.assertEqual(component.source_identifier, f"repo:77:commit:{run_sha}")
+
+    def test_workflow_refuses_current_pr_files_when_captured_head_has_advanced(self):
+        self.seed_connection()
+        run_sha, captured_head, current_head = "5" * 40, "6" * 40, "7" * 40
+        run = {"id": 903, "name": "CI", "event": "pull_request", "status": "completed",
+               "conclusion": "failure", "head_branch": "feature/old", "head_sha": run_sha,
+               "html_url": "https://github.com/owner/repo/actions/runs/903",
+               "repository_id": 77,
+               "pull_requests": [{"number": 14, "head_sha": captured_head}]}
+        with (patch.object(self.service, "workflow_runs", return_value=[run]),
+              patch.object(self.service, "workflow_log", return_value={
+                  "logs": [{"path": "test.log", "content": "FAIL: test_old\nAssertionError: 2 != 1",
+                            "truncated": False}], "retained": False}),
+              patch.object(self.service, "pull_request", return_value={
+                  "head_sha": current_head, "base_sha": "8" * 40, "html_url": "url"}),
+              patch.object(self.service, "pull_diff") as pull_diff,
+              patch.object(self.service, "pull_files") as pull_files,
+              patch.object(self.service, "commit", return_value={"sha": run_sha, "files": []}),
+              patch.object(self.service, "metadata", return_value={"full_name": "owner/repo"})):
+            evidence = self.service.evidence("alice", "w1", 77, "workflow_run", "903",
+                                             diagnostic_query="test_old")
+        pull_diff.assert_not_called()
+        pull_files.assert_not_called()
+        self.assertFalse(any(c.component_type == "source_diff"
+                             for c in evidence.diagnostic_selection.components))
 
     def test_local_repository_link_requires_manage_sources_and_current_index(self):
         self.seed_connection()
