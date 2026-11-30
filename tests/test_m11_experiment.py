@@ -77,18 +77,18 @@ class M11ExperimentTests(unittest.TestCase):
         )
 
         too_long = json.dumps({"candidate_index": 0, "explanation": "x" * 501})
-        code, message = decision.feedback(too_long)[0]
+        code, message = decision.feedback(too_long, precise=True)[0]
         self.assertEqual(code, "diagnostic_schema_invalid")
         self.assertIn("501 characters", message)
         self.assertIn("maximum is 500", message)
 
         wrong_type = json.dumps({"candidate_index": 0, "explanation": None})
-        code, message = decision.feedback(wrong_type)[0]
+        code, message = decision.feedback(wrong_type, precise=True)[0]
         self.assertEqual(code, "diagnostic_schema_invalid")
         self.assertIn('"explanation" must be a string', message)
 
         bad_index = json.dumps({"candidate_index": 7, "explanation": "short"})
-        code, message = decision.feedback(bad_index)[0]
+        code, message = decision.feedback(bad_index, precise=True)[0]
         self.assertEqual(code, "diagnostic_candidate_unissued")
         self.assertIn("0 through 0", message)
 
@@ -101,11 +101,17 @@ class M11ExperimentTests(unittest.TestCase):
         )
         empty = CompactDiagnosticDecision(empty_selection, empty_bundle)
         self.assertIn("candidate_index must be null", empty.output_contract())
+        abstention = '{"candidate_index":null,"explanation":"No issued cause is supported."}'
+        self.assertEqual(empty.validate(abstention), ())
+        self.assertIsNone(empty.parse(abstention))
         code, message = empty.feedback(
-            '{"candidate_index":0,"explanation":"not issued"}'
+            '{"candidate_index":0,"explanation":"not issued"}', precise=True
         )[0]
         self.assertEqual(code, "diagnostic_candidate_unissued")
         self.assertIn("must be null", message)
+        self.assertIn("0 to -1", empty.feedback(
+            '{"candidate_index":0,"explanation":"not issued"}'
+        )[0][1])
 
     def test_logical_agents_are_sequential_bounded_and_fail_closed(self):
         selection, bundle = selection_and_bundle()

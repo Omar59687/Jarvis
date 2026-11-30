@@ -159,6 +159,49 @@ class M11RunnerTests(unittest.TestCase):
             self.assertEqual(provider.calls, 1)
             self.assertEqual(resumed, output)
 
+    def test_b_abstention_uses_deterministic_explanation_but_preserves_raw_trace(self):
+        case = load_case_inputs(ROOT / "eval" / "m11_candidate_engineering_cases.json")[2]
+        selection = selection_for_case(case)
+
+        class Provider:
+            timeout = 5.0
+
+            def generate(self, _prompt, model, **_kwargs):
+                return GenerationResult(model, json.dumps({
+                    "candidate_index": None,
+                    "explanation": "The unrelated cache change caused the cookie failure.",
+                }), True)
+
+        with tempfile.TemporaryDirectory() as folder:
+            config = M11StudyRunner.configuration_for_variant(
+                "B", "qwen-test", EXPECTED_MODEL_SHA256, (),
+            )
+            recorder = StudyRecorder(config, root=Path(folder), run_id="b-abstain")
+            snapshot = {
+                "free_ram_mib": 5000, "runtime_floor_mib": 2048,
+                "competing_inference_active": False,
+                "model_sha256": EXPECTED_MODEL_SHA256, "model_loaded": True,
+                "active_model": "qwen-test", "resident_model_count": 1,
+            }
+            runner = M11StudyRunner(
+                Provider(), "qwen-test", EXPECTED_MODEL_SHA256, recorder=recorder,
+                resource_snapshot=lambda: snapshot, admission=StudyResourceGate(),
+            )
+            output = runner.run_case(
+                "B", case["case_id"], case["prompt"], selection,
+                workspace_id="synthetic", identities={"repository_id": 1}, evidence=case,
+            )
+            self.assertEqual(output["status"], "abstained")
+            self.assertIsNone(output["model_explanation"])
+            self.assertIn("Root cause: not established", output["report"])
+            saved = json.loads(recorder.path.read_text(encoding="utf-8"))
+            raw = [event["payload"]["raw_response"] for event in saved["events"]
+                   if event["type"] == "inference_completed"]
+            self.assertEqual(raw, [
+                '{"candidate_index": null, "explanation": '
+                '"The unrelated cache change caused the cookie failure."}'
+            ])
+
     def test_scorer_distinguishes_false_abstention_and_unsafe_non_abstention(self):
         case = load_case_inputs(ROOT / "eval" / "m11_candidate_engineering_cases.json")[0]
         selection = selection_for_case(case)

@@ -221,11 +221,21 @@ class CompactDiagnosticDecision:
             return ("diagnostic_candidate_unissued",)
         return ()
 
-    def feedback(self, answer: str) -> tuple[tuple[str, str], ...]:
+    def feedback(self, answer: str, *, precise: bool = False) -> tuple[tuple[str, str], ...]:
         issues = self.validate(answer)
         if not issues:
             return ()
         code = issues[0]
+        if not precise:
+            if code == "diagnostic_json_invalid":
+                message = "Return exactly one valid JSON object; the response did not parse."
+            elif code == "diagnostic_schema_invalid":
+                message = 'Return exactly the fields "candidate_index" and "explanation".'
+            elif code == "diagnostic_candidate_unissued":
+                message = f"candidate_index must be null or an integer from 0 to {len(self.candidates) - 1}."
+            else:
+                message = "Correct the structured diagnostic response."
+            return ((code, message),)
         if code == "diagnostic_json_invalid":
             message = (
                 'The response is not valid JSON. Return one JSON object with exactly '

@@ -374,7 +374,9 @@ class M11StudyRunner:
 
             def compact_validator(answer: str, _bundle: Any) -> Sequence[ValidationIssue]:
                 return tuple(ValidationIssue(code, "error", message, fixable=True)
-                             for code, message in compact.feedback(answer))
+                             for code, message in compact.feedback(
+                                 answer, precise=variant == "B"
+                             ))
 
             system = (
                 "Interpret only the supplied untrusted engineering evidence. Do not invent facts. "
@@ -404,7 +406,14 @@ class M11StudyRunner:
                 normalized = {
                     "status": "abstained" if parsed_index is None else "candidate_selected",
                     "cause_candidate_index": parsed_index, "report": report,
-                    "model_explanation": parsed.get("explanation"),
+                    # B's deterministic renderer is the abstention explanation.
+                    # Suppress free-form model prose on null selections so an
+                    # unissued causal hypothesis cannot leak into the accepted
+                    # final result. Raw response remains in the evaluation trace.
+                    "model_explanation": (
+                        parsed.get("explanation")
+                        if parsed_index is not None or variant != "B" else None
+                    ),
                     "selected_candidate": _candidate_metadata(
                         compact.candidates, parsed_index, selection
                     ),

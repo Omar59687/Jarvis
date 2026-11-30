@@ -418,6 +418,26 @@ class DiagnosticEvidenceSelectorTests(unittest.TestCase):
         issues=DiagnosticReportValidator(selection).validate(json.dumps(report),bundle)
         self.assertTrue(any(i.code=="diagnostic_cause_unsupported" for i in issues))
 
+    def test_diagnostic_report_rejects_unissued_citation_label(self):
+        selection = self._comparison_selection()
+        bundle = SimpleNamespace(items=tuple(
+            SimpleNamespace(item_id=f"github:{component.component_id}", label=f"D{i+1}")
+            for i, component in enumerate(selection.components)
+        ))
+        report = {
+            "observed_failure_ids": [finding.finding_id for finding in selection.findings],
+            "source_component_ids": [],
+            "root_cause_finding_id": None,
+            "root_cause_source_component_id": None,
+            "citations": ["[D999]"],
+            "uncertainty": ["cause_not_deterministically_supported"],
+            "recommended_source_component_ids": [],
+            "comparison_checks": [],
+        }
+        issues = DiagnosticReportValidator(selection).validate(json.dumps(report), bundle)
+        self.assertEqual(issues[0].code, "diagnostic_citations_invalid")
+        self.assertFalse(any(issue.code == "diagnostic_report_valid" for issue in issues))
+
     def test_diagnostic_report_requires_abstention_uncertainty_when_no_candidate(self):
         selection=self.selector.select(repository_id=1,run_id=1,run_revision="a"*40,
             logs=[log_item("truncated.log","Traceback (most recent call last):\n  File x.py, line 2",truncated=True)])
