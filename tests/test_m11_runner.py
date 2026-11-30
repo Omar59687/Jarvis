@@ -33,6 +33,16 @@ class M11RunnerTests(unittest.TestCase):
         )
         self.assertTrue(gate.preload_allowed(ResourceSnapshot(4630, 2048, False, EXPECTED_MODEL_SHA256)))
         self.assertTrue(gate(ready))
+        # Runtime admission uses the lower operating floor after the model is loaded.
+        runtime_ready = ResourceSnapshot(
+            2500, 2048, False, EXPECTED_MODEL_SHA256,
+            model_loaded=True, active_model="qwen-test", resident_model_count=1,
+        )
+        self.assertTrue(gate(runtime_ready))
+        self.assertFalse(gate(ResourceSnapshot(
+            2047, 2047, False, EXPECTED_MODEL_SHA256,
+            model_loaded=True, active_model="qwen-test", resident_model_count=1,
+        )))
 
     def test_case_loader_strips_embedded_expected_answers(self):
         cases = load_case_inputs(ROOT / "eval" / "m11_diagnostic_acceptance_cases.json")

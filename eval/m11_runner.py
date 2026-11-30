@@ -100,7 +100,12 @@ class StudyResourceGate:
         values = asdict(snapshot) if isinstance(snapshot, ResourceSnapshot) else snapshot
         try:
             return (
-                self.preload_allowed(values)
+                type(values.get("free_ram_mib")) is int
+                and values["free_ram_mib"] >= 2_048
+                and type(values.get("runtime_floor_mib")) is int
+                and values["runtime_floor_mib"] >= 2_048
+                and values.get("competing_inference_active") is False
+                and str(values.get("model_sha256", "")).upper() == EXPECTED_MODEL_SHA256
                 and values.get("model_loaded") is True
                 and isinstance(values.get("active_model"), str)
                 and bool(values["active_model"])
