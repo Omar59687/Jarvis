@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from eval.m11_study import StudyRecorder, sanitize
+from eval.m11_study import StudyRecorder, sanitize, verify_case_digests
 
 
 class M11StudyRecorderTests(unittest.TestCase):
@@ -32,6 +32,13 @@ class M11StudyRecorderTests(unittest.TestCase):
             saved = json.loads(recorder.path.read_text(encoding="utf-8"))
             self.assertEqual(saved["configuration_sha256"], recorder.configuration_sha256)
             self.assertEqual(len(hashes["evidence_sha256"]), 64)
+            case_started = next(
+                event for event in saved["events"] if event["type"] == "case_started"
+            )
+            self.assertTrue(verify_case_digests(case_started))
+            tampered = json.loads(json.dumps(case_started))
+            tampered["payload"]["evidence_canonical"]["evidence"]["content"] = "changed"
+            self.assertFalse(verify_case_digests(tampered))
             self.assertIn("[REDACTED]", json.dumps(saved))
             self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz", json.dumps(saved))
             resumed = StudyRecorder(config, root=root, run_id="case-1")

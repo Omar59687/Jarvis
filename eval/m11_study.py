@@ -18,6 +18,7 @@ from typing import Any, Mapping
 STUDY_DIR = Path(__file__).resolve().parent / "results" / "m11_skill_agent_study"
 MAX_ARTIFACT_BYTES = 2_000_000
 MAX_TEXT_CHARS = 80_000
+CANONICAL_DIGEST_SCHEMA = "sanitized-json-sortkeys-utf8-v1"
 _SENSITIVE_KEY = re.compile(
     r"(?i)(authorization|cookie|session|access[_-]?token|refresh[_-]?token|"
     r"client[_-]?secret|password|private[_-]?key|credential|api[_-]?key)"
@@ -56,6 +57,37 @@ def sanitize(value: Any, *, key: str = "") -> Any:
     if value is None or type(value) in (bool, int, float):
         return value
     return str(value)[:2_000]
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def verify_case_digests(event: Mapping[str, Any]) -> bool:
+    """Independently validate a persisted case_started event's canonical inputs."""
+    try:
+        payload = event.get("payload", event)
+        if not isinstance(payload, Mapping):
+            return False
+        if payload.get("canonicalization_schema") != CANONICAL_DIGEST_SCHEMA:
+            return False
+        request = payload["request_canonical"]
+        evidence = payload["evidence_canonical"]
+        if not isinstance(evidence, Mapping):
+            return False
+        if evidence.get("identities") != payload.get("identities"):
+            return False
+        if evidence.get("selected_components") != payload.get("selected_components"):
+            return False
+        request_hash = _sha256(_canonical_json(request))
+        evidence_hash = _sha256(_canonical_json(evidence))
+        return (
+            request_hash == payload.get("request_sha256")
+            and evidence_hash == payload.get("evidence_sha256")
+        )
+    except (KeyError, TypeError, ValueError, UnicodeEncodeError):
+        return False
 
 
 class StudyRecorder:
@@ -102,22 +134,25 @@ class StudyRecorder:
         clean_evidence = sanitize(evidence)
         clean_identities = sanitize(identities)
         clean_components = sanitize(selected_components)
-        request_bytes = json.dumps(clean_request, sort_keys=True, separators=(",", ":"),
-                                   ensure_ascii=False).encode("utf-8")
-        evidence_bytes = json.dumps({
+        clean_evidence_record = {
             "evidence": clean_evidence, "identities": clean_identities,
             "selected_components": clean_components,
-        }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        hashes = {"request_sha256": _sha256(request_bytes),
-                  "evidence_sha256": _sha256(evidence_bytes)}
+        }
+        hashes = {"request_sha256": _sha256(_canonical_json(clean_request)),
+                  "evidence_sha256": _sha256(_canonical_json(clean_evidence_record))}
         existing = self.case_started(case_id)
         if existing is not None:
+            if not verify_case_digests(existing):
+                raise ValueError("stored case canonical input digests are invalid or unverifiable")
             if (existing.get("request_sha256") != hashes["request_sha256"]
                     or existing.get("evidence_sha256") != hashes["evidence_sha256"]):
                 raise ValueError("study case checkpoint request/evidence mismatch")
             return hashes
         self.event("case_started", {
             "case_id": case_id, **hashes,
+            "canonicalization_schema": CANONICAL_DIGEST_SCHEMA,
+            "request_canonical": clean_request,
+            "evidence_canonical": clean_evidence_record,
             "identities": clean_identities,
             "selected_components": clean_components,
             "budgets": sanitize(budgets),
@@ -135,6 +170,8 @@ class StudyRecorder:
         started = self.case_started(case_id)
         if started is None:
             return None
+        if not verify_case_digests(started):
+            raise ValueError("stored case canonical input digests are invalid or unverifiable")
         if any(started.get(key) != hashes.get(key)
                for key in ("request_sha256", "evidence_sha256")):
             raise ValueError("study resume case digest mismatch")
@@ -176,4 +213,7 @@ class StudyRecorder:
                 pass
 
 
-__all__ = ["MAX_ARTIFACT_BYTES", "STUDY_DIR", "StudyRecorder", "sanitize"]
+__all__ = [
+    "CANONICAL_DIGEST_SCHEMA", "MAX_ARTIFACT_BYTES", "STUDY_DIR",
+    "StudyRecorder", "sanitize", "verify_case_digests",
+]

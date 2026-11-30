@@ -148,7 +148,11 @@ class M11StudyRunner:
                  admission: Callable[[Mapping[str, Any]], bool],
                  coordinator: Any = None,
                  context_engine: ContextIntelligenceEngine | None = None,
-                 router: IntelligenceRouter | None = None) -> None:
+                 router: IntelligenceRouter | None = None,
+                 runtime_flags: Sequence[str] = LOCAL_RUNTIME_FLAGS,
+                 runtime_profile: str | None = None,
+                 system_prompt_a: str | None = None,
+                 baseline_provenance: Mapping[str, str] | None = None) -> None:
         self.provider = provider
         self.model = model
         self.model_sha256 = model_sha256.upper()
@@ -156,6 +160,10 @@ class M11StudyRunner:
         self.resource_snapshot = resource_snapshot
         self.admission = admission
         self.coordinator = coordinator
+        self.runtime_flags = tuple(runtime_flags)
+        self.runtime_profile = runtime_profile
+        self.system_prompt_a = system_prompt_a or DIAGNOSTIC_SYSTEM_PROMPT
+        self.baseline_provenance = dict(baseline_provenance or {})
         self.context_engine = context_engine or ContextIntelligenceEngine(
             max_chars=STUDY_CONFIG["max_context_chars"], output_reserve_tokens=256
         )
@@ -167,27 +175,37 @@ class M11StudyRunner:
 
     @classmethod
     def configuration_for_variant(cls, variant: str, model: str, model_sha256: str,
-                                  skills: Sequence[Any]) -> dict[str, Any]:
+                                  skills: Sequence[Any], *,
+                                  runtime_flags: Sequence[str] = LOCAL_RUNTIME_FLAGS,
+                                  runtime_profile: str | None = None,
+                                  system_prompt_a: str | None = None,
+                                  baseline_provenance: Mapping[str, str] | None = None
+                                  ) -> dict[str, Any]:
         if variant not in cls.VARIANTS:
             raise ValueError("unknown M11 study configuration")
         prompt_text = (
-            DIAGNOSTIC_SYSTEM_PROMPT if variant == "A"
+            (system_prompt_a or DIAGNOSTIC_SYSTEM_PROMPT) if variant == "A"
             else "compact-decision-v1" if variant in {"B", "C"}
             else "sequential-role-dispatch-v1"
         )
-        return {
+        configuration = {
             "study_version": 1,
             "variant": variant,
             "model": model,
             "model_sha256": model_sha256.upper(),
             "runtime": "llama.cpp b12843",
-            "runtime_flags": list(LOCAL_RUNTIME_FLAGS),
+            "runtime_flags": list(runtime_flags),
             "temperature": 0.1,
             "study_budget": STUDY_CONFIG,
             "prompt_set_version": cls.PROMPT_SET_VERSION,
             "prompt_template_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
             "skills": skill_provenance(skills),
         }
+        if runtime_profile is not None:
+            configuration["runtime_profile"] = runtime_profile
+        if variant == "A" and baseline_provenance:
+            configuration["baseline_provenance"] = dict(baseline_provenance)
+        return configuration
 
     def run_case(self, variant: str, case_id: str, task: str, selection: DiagnosticSelection, *,
                  workspace_id: str, identities: Mapping[str, Any],
@@ -204,7 +222,11 @@ class M11StudyRunner:
         )
         decision = CompactDiagnosticDecision(selection, pre_bundle)
         configuration = self.configuration_for_variant(
-            variant, self.model, self.model_sha256, skills
+            variant, self.model, self.model_sha256, skills,
+            runtime_flags=self.runtime_flags,
+            runtime_profile=self.runtime_profile,
+            system_prompt_a=self.system_prompt_a,
+            baseline_provenance=self.baseline_provenance,
         )
         if self.recorder.configuration != sanitize(configuration):
             raise ValueError(
@@ -308,7 +330,7 @@ class M11StudyRunner:
                     preferences=self.routing_preferences,
                     expected_output=OutputStructure.JSON,
                     required_json_keys=set(DIAGNOSTIC_REQUIRED_JSON_KEYS),
-                    require_citations=True, system_prompt=DIAGNOSTIC_SYSTEM_PROMPT,
+                    require_citations=True, system_prompt=self.system_prompt_a,
                     diagnostic_validator=validator.validate, cancelled=cancelled,
                     trace_callback=trace,
                 )

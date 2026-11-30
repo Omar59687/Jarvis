@@ -23,6 +23,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class M11RunnerTests(unittest.TestCase):
+    def test_explicit_4096_runtime_profile_is_bound_into_variant_configuration(self):
+        flags = (
+            "--model", "qwen.gguf", "--host", "127.0.0.1",
+            "--ctx-size", "4096", "--cache-type-k", "q8_0",
+            "--cache-type-v", "q8_0", "--parallel", "1",
+            "--flash-attn", "on", "--no-cache-prompt",
+            "--cache-ram", "0", "--ctx-checkpoints", "0",
+        )
+        config = M11StudyRunner.configuration_for_variant(
+            "B", "qwen-test", EXPECTED_MODEL_SHA256, (),
+            runtime_flags=flags, runtime_profile="m11-qwen4b-ctx4096-eval-v1",
+        )
+        self.assertEqual(config["runtime_profile"], "m11-qwen4b-ctx4096-eval-v1")
+        self.assertEqual(config["runtime_flags"], list(flags))
+
     def test_baseline_adapter_does_not_render_invalid_output_and_catches_selection_mismatch(self):
         class LegacyValidator:
             def __init__(self):
