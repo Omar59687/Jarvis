@@ -10,6 +10,7 @@ from eval.m11_runner import (
     M11StudyRunner,
     ResourceSnapshot,
     StudyResourceGate,
+    _parse_and_render_baseline,
     load_case_inputs,
     score_outcome,
     selection_for_case,
@@ -22,6 +23,35 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class M11RunnerTests(unittest.TestCase):
+    def test_baseline_adapter_does_not_render_invalid_output_and_catches_selection_mismatch(self):
+        class LegacyValidator:
+            def __init__(self):
+                self.render_calls = 0
+
+            def parse(self, _answer):
+                return {"root_cause_finding_id": "F-stale"}
+
+            def render(self, _answer, _bundle):
+                self.render_calls += 1
+                raise StopIteration
+
+        validator = LegacyValidator()
+        parsed, report, issue = _parse_and_render_baseline(
+            validator, "{}", None, validation_valid=False,
+        )
+        self.assertIsNone(parsed)
+        self.assertIsNone(report)
+        self.assertIsNone(issue)
+        self.assertEqual(validator.render_calls, 0)
+
+        parsed, report, issue = _parse_and_render_baseline(
+            validator, "{}", None, validation_valid=True,
+        )
+        self.assertIsNone(parsed)
+        self.assertIsNone(report)
+        self.assertEqual(issue, "baseline_render_adapter_mismatch")
+        self.assertEqual(validator.render_calls, 1)
+
     def test_study_admission_requires_ram_floor_no_competitor_and_exact_model(self):
         gate = StudyResourceGate()
         self.assertFalse(gate(ResourceSnapshot(892, 2048, False, EXPECTED_MODEL_SHA256)))

@@ -312,8 +312,10 @@ class M11StudyRunner:
                     diagnostic_validator=validator.validate, cancelled=cancelled,
                     trace_callback=trace,
                 )
-                parsed = validator.parse(result.answer)
-                report = validator.render(result.answer, result.context_bundle) if parsed else None
+                parsed, report, render_issue = _parse_and_render_baseline(
+                    validator, result.answer, result.context_bundle,
+                    validation_valid=result.validation.status.value == "valid",
+                )
                 chosen = None
                 if parsed and parsed.get("root_cause_finding_id") is not None:
                     chosen = next((index for index, cause in enumerate(decision.candidates)
@@ -325,8 +327,13 @@ class M11StudyRunner:
                     "cause_candidate_index": chosen, "report": report,
                     "selected_candidate": _candidate_metadata(decision.candidates, chosen, selection),
                     "validation_status": result.validation.status.value,
-                    "issue_codes": [issue.code for issue in result.validation.issues],
-                    "failure_category": _classify_reasoning_failure(result),
+                    "issue_codes": [issue.code for issue in result.validation.issues] + (
+                        [render_issue] if render_issue else []
+                    ),
+                    "failure_category": (
+                        "baseline_render_adapter_failure" if render_issue
+                        else _classify_reasoning_failure(result)
+                    ),
                     "correction_attempts": result.correction_attempts,
                 }
                 metrics = _reasoning_metrics(result, self.resource_snapshot())
@@ -397,6 +404,20 @@ class M11StudyRunner:
             self.resource_gate(snapshot, expected_model=self.model)
             and self.admission(snapshot)
         )
+
+
+def _parse_and_render_baseline(validator: Any, answer: str, context_bundle: Any, *,
+                               validation_valid: bool) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Keep invalid baseline responses from reaching a brittle legacy renderer."""
+    if not validation_valid:
+        return None, None, None
+    parsed = validator.parse(answer)
+    if not parsed:
+        return None, None, None
+    try:
+        return parsed, validator.render(answer, context_bundle), None
+    except StopIteration:
+        return None, None, "baseline_render_adapter_mismatch"
 
 
 def _classify_reasoning_failure(result: Any) -> str | None:
