@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from eval.m11_experiment import (
-    BUDGET, STUDY_CONFIG, CompactDiagnosticDecision, LogicalAgentDispatcher,
+    B_COMPACT_PROMPT_VERSION, BUDGET, STUDY_CONFIG, CompactDiagnosticDecision, LogicalAgentDispatcher,
     activate_skills, skill_provenance,
 )
 from eval.m11_study import StudyRecorder, sanitize
@@ -185,7 +185,8 @@ class M11StudyRunner:
             raise ValueError("unknown M11 study configuration")
         prompt_text = (
             (system_prompt_a or DIAGNOSTIC_SYSTEM_PROMPT) if variant == "A"
-            else "compact-decision-v1" if variant in {"B", "C"}
+            else B_COMPACT_PROMPT_VERSION if variant == "B"
+            else "compact-decision-v1" if variant == "C"
             else "sequential-role-dispatch-v1"
         )
         configuration = {

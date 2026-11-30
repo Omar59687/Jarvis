@@ -23,6 +23,10 @@ STUDY_CONFIG = {
     "max_elapsed_seconds": 120.0,
 }
 MAX_COMPACT_EXPLANATION_CHARS = 500
+B_COMPACT_PROMPT_VERSION = (
+    "compact-decision-b-v2:exact-fields;candidate-range;null-empty;"
+    "explanation-500;no-unissued-cause"
+)
 
 
 @dataclass(frozen=True)
@@ -158,8 +162,10 @@ class CompactDiagnosticDecision:
             "(null or an integer; true/false are not integers) and "
             f'"explanation" (a string of at most {MAX_COMPACT_EXPLANATION_CHARS} characters). '
             f"{candidate_rule} Select an index only when its issued cause is supported; "
-            "otherwise use null. Keep the explanation within the limit. The application "
-            "assembles identifiers, citations, provenance, uncertainty, and the report."
+            "otherwise use null. When null, state only why no issued cause is supported or "
+            "what evidence is missing; do not introduce an unissued cause. Keep the explanation "
+            "within the limit. The application assembles identifiers, citations, provenance, "
+            "uncertainty, and the report."
         )
 
     def prompt(self, task: str, skills: Sequence[Skill] = (), *,

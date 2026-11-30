@@ -70,6 +70,7 @@ class M11ExperimentTests(unittest.TestCase):
         self.assertIn("at most 500 characters", prompt)
         self.assertIn("candidate_index must be null or an integer from 0 through 0", prompt)
         self.assertIn("exactly two fields", prompt)
+        self.assertIn("do not introduce an unissued cause", prompt)
         self.assertNotIn(
             "at most 500 characters",
             decision.prompt("diagnose failure", include_evidence=False),

@@ -37,6 +37,11 @@ class M11RunnerTests(unittest.TestCase):
         )
         self.assertEqual(config["runtime_profile"], "m11-qwen4b-ctx4096-eval-v1")
         self.assertEqual(config["runtime_flags"], list(flags))
+        c_config = M11StudyRunner.configuration_for_variant(
+            "C", "qwen-test", EXPECTED_MODEL_SHA256, (),
+            runtime_flags=flags, runtime_profile="m11-qwen4b-ctx4096-eval-v1",
+        )
+        self.assertNotEqual(config["prompt_template_sha256"], c_config["prompt_template_sha256"])
 
     def test_baseline_adapter_does_not_render_invalid_output_and_catches_selection_mismatch(self):
         class LegacyValidator:
