@@ -6,7 +6,7 @@ remote content remains untrusted evidence.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import ast
 import hashlib
 import json
@@ -282,7 +282,10 @@ def _line_categories(line: str) -> list[tuple[str, float]]:
         found.append(("traceback", 9.5))
     if _ASSERTION.search(line):
         found.append(("assertion", 10.0))
-    if _COMPILER.search(line):
+    # GitHub's `ERROR: <test-name>` marker is a test-failure header, not
+    # itself a compiler diagnostic. A following compiler/error line is
+    # categorized independently.
+    if _COMPILER.search(line) and not re.match(r"(?i)^\s*ERROR:\s+\S+", line):
         found.append(("compiler_error", 10.0))
     if _EXCEPTION.search(line):
         found.append(("exception", 8.5))
@@ -369,6 +372,8 @@ def _render_log_window(group: dict[str, Any], *, max_chars: int) -> tuple[str, i
             truncated = True
         part = "\n".join(part_lines)
         prefix = "\n[… omitted intervening log lines …]\n" if rendered_parts else ""
+        if prefix:
+            truncated = True
         if used + len(prefix) + len(part) > max_chars:
             remaining = max_chars - used - len(prefix)
             if remaining > 120:
@@ -379,7 +384,11 @@ def _render_log_window(group: dict[str, Any], *, max_chars: int) -> tuple[str, i
         used += len(prefix) + len(part)
     if not rendered_parts:
         return "", 0, 0, True
-    return "\n".join(rendered_parts), min(hit_indices)+1, max(hit_indices)+1, truncated
+    rendered = "\n".join(rendered_parts)
+    included_lines = [int(value) for value in re.findall(r"(?m)^L(\d+):", rendered)]
+    if not included_lines:
+        return "", 0, 0, True
+    return rendered, min(included_lines), max(included_lines), truncated
 
 
 def _parse_hunks(file: dict[str, Any]) -> list[dict[str, Any]]:
@@ -638,8 +647,7 @@ class DiagnosticEvidenceSelector:
         selected_groups = groups[:group_limit]
         per_log = max(0, min(1_600, log_budget // max(1, len(selected_groups))))
         for index, group in enumerate(selected_groups):
-            wrapper_prefix = (f"Untrusted GitHub Actions log excerpt; path={group['path']}; "
-                              f"lines=; group={group['group_key']}\n")
+            wrapper_prefix = f"Untrusted GitHub Actions log excerpt; path={group['path']}; lines=\n"
             available = max(0, self.max_chars - selected_chars - len(wrapper_prefix) - 32)
             group_budget = min(per_log, available)
             if group_budget < 80:
@@ -649,37 +657,65 @@ class DiagnosticEvidenceSelector:
             if not content:
                 omitted_groups += 1
                 continue
-            component_id = "L" + hashlib.sha256(
-                f"{repository_id}:{run_id}:{group['path']}:{start}:{end}:{group['source_sha256']}".encode()
-            ).hexdigest()[:15]
             wrapped = (f"Untrusted GitHub Actions log excerpt; path={group['path']}; "
-                       f"lines={start}-{end}; group={group['group_key']}\n{content}")
+                       f"lines={start}-{end}\n{content}")
             if len(wrapped) > self.max_chars - selected_chars:
                 omitted_groups += len(selected_groups) - index
                 break
-            excerpt = DiagnosticComponent(
-                component_id=component_id, component_type="workflow_log",
-                source_path=group["path"], content=wrapped, start_line=start, end_line=end,
-                source_sha256=group["source_sha256"], content_sha256=_sha(wrapped),
-                source_revision=run_revision,
-                source_identifier=f"repo:{repository_id}:workflow_run:{run_id}:log:{group['path']}:{start}-{end}",
-                priority=float(group["score"]),
-                truncated=(excerpt_truncated or group.get("source_truncated", False)
-                           or start > 1 or end < len(group["lines"])),
-                failure_group=group["group_key"],
+            # Bind IDs to the actual bounded excerpt as well as its source
+            # envelope: different sparse windows can share the same outer
+            # start/end lines while containing different intervening context.
+            component_id = "L" + hashlib.sha256(
+                f"{repository_id}:{run_id}:{group['path']}:{start}:{end}:"
+                f"{group['source_sha256']}:{_sha(wrapped)}".encode()
+            ).hexdigest()[:15]
+            existing_index = next(
+                (i for i, component in enumerate(components)
+                 if component.component_id == component_id),
+                None,
             )
-            components.append(excerpt)
-            selected_chars += len(wrapped)
-            group_text = "\n".join(group["lines"][max(0,group["first"]-4):min(len(group["lines"]),group["last"]+5)])
-            test_name = next((m.group(1) for line in group_text.splitlines()
+            if existing_index is not None:
+                # Overlapping groups can render the same full log window.
+                # Reuse the bounded component while retaining a distinct
+                # finding for each failure group.
+                existing = components[existing_index]
+                if existing.failure_group is not None:
+                    components[existing_index] = replace(existing, failure_group=None)
+                component_id = components[existing_index].component_id
+            else:
+                excerpt = DiagnosticComponent(
+                    component_id=component_id, component_type="workflow_log",
+                    source_path=group["path"], content=wrapped, start_line=start, end_line=end,
+                    source_sha256=group["source_sha256"], content_sha256=_sha(wrapped),
+                    source_revision=run_revision,
+                    source_identifier=f"repo:{repository_id}:workflow_run:{run_id}:log:{group['path']}:{start}-{end}",
+                    priority=float(group["score"]),
+                    truncated=(excerpt_truncated or group.get("source_truncated", False)
+                               or start > 1 or end < len(group["lines"])),
+                    failure_group=group["group_key"],
+                )
+                components.append(excerpt)
+                selected_chars += len(wrapped)
+
+            # Build each finding from the lines that triggered that group,
+            # not from its context padding. Nearby earlier failures must not
+            # steal the later group's test name or diagnostic text.
+            hit_text = "\n".join(group["lines"][line_index] for line_index, _ in group["hits"])
+            # Metadata for finding extraction can include a nearby traceback
+            # frame; finding identity itself remains based on this group's hits.
+            group_text = "\n".join(
+                group["lines"][max(0, group["first"]-4):min(len(group["lines"]), group["last"]+5)]
+            )
+            test_name = next((m.group(1) for line in hit_text.splitlines()
                               if (m := re.search(r"(?i)^\s*(?:FAIL|ERROR):\s*(\S+)", line))), None)
             if test_name is None:
-                test_name = next((m.group(1) for line in group_text.splitlines()
+                test_name = next((m.group(1) for line in hit_text.splitlines()
                     if (m := re.search(r"(?i)^\s*FAILED\s+(\S+)", line))), None)
             if test_name is None:
-                test_name = next((m.group(1) for line in group_text.splitlines()
+                test_name = next((m.group(1) for line in hit_text.splitlines()
                     if (m := re.search(r",\s*in\s+([A-Za-z_]\w*)", line))), None)
-            pair = next((m for line in group_text.splitlines() if (m := _ASSERTION_PAIR.search(line))), None)
+            pair = next((m for line in hit_text.splitlines()
+                         if (m := _ASSERTION_PAIR.search(line))), None)
             location = None
             for line in group_text.splitlines():
                 location = re.search(r'File "([^"]+)", line (\d+)', line)
@@ -700,12 +736,16 @@ class DiagnosticEvidenceSelector:
                     "python_traceback" if "traceback" in group["categories"] or "exception" in group["categories"] else
                     "command_failure" if "command_failure" in group["categories"] else
                     "test_failure")
-            diagnostic_line = next((line.strip() for line in group_text.splitlines()
-                                    if any(pattern.search(line) for pattern in
-                                           (_ASSERTION, _COMPILER, _EXCEPTION))), "")
+            diagnostic_line = next((
+                line.strip() for line in hit_text.splitlines()
+                if (_ASSERTION.search(line)
+                    or (_COMPILER.search(line)
+                        and not re.match(r"(?i)^\s*ERROR:\s+\S+", line))
+                    or _EXCEPTION.search(line))
+            ), "")
             summary = (f"{test_name}: " if test_name else "") + (
                 f"observed {actual} versus expected {expected}" if pair else
-                next((line.strip()[:240] for line in group_text.splitlines()
+                next((line.strip()[:240] for line in hit_text.splitlines()
                       if any(cat in group["categories"] for _,cat in group["hits"])
                       and _line_categories(line)), "Diagnostic log event")
             )

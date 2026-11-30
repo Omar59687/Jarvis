@@ -62,6 +62,50 @@ class M11ExperimentTests(unittest.TestCase):
         self.assertIn("diagnostic_candidate_unissued",
                       decision.validate('{"candidate_index":9,"explanation":"x"}'))
 
+    def test_b_output_contract_and_repair_feedback_match_strict_validator(self):
+        selection, bundle = selection_and_bundle()
+        decision = CompactDiagnosticDecision(selection, bundle)
+        prompt = decision.prompt("diagnose failure", include_evidence=False,
+                                 include_output_contract=True)
+        self.assertIn("at most 500 characters", prompt)
+        self.assertIn("candidate_index must be null or an integer from 0 through 0", prompt)
+        self.assertIn("exactly two fields", prompt)
+        self.assertNotIn(
+            "at most 500 characters",
+            decision.prompt("diagnose failure", include_evidence=False),
+        )
+
+        too_long = json.dumps({"candidate_index": 0, "explanation": "x" * 501})
+        code, message = decision.feedback(too_long)[0]
+        self.assertEqual(code, "diagnostic_schema_invalid")
+        self.assertIn("501 characters", message)
+        self.assertIn("maximum is 500", message)
+
+        wrong_type = json.dumps({"candidate_index": 0, "explanation": None})
+        code, message = decision.feedback(wrong_type)[0]
+        self.assertEqual(code, "diagnostic_schema_invalid")
+        self.assertIn('"explanation" must be a string', message)
+
+        bad_index = json.dumps({"candidate_index": 7, "explanation": "short"})
+        code, message = decision.feedback(bad_index)[0]
+        self.assertEqual(code, "diagnostic_candidate_unissued")
+        self.assertIn("0 through 0", message)
+
+        empty_selection = DiagnosticEvidenceSelector().select(
+            repository_id=1, run_id=5, run_revision="e" * 40, logs=[],
+        )
+        empty_bundle = ContextIntelligenceEngine(max_chars=5_500).assemble(
+            workspace_id="w", query="diagnose failure",
+            category=TaskCategory.PYTHON_DEBUGGING, candidates=[],
+        )
+        empty = CompactDiagnosticDecision(empty_selection, empty_bundle)
+        self.assertIn("candidate_index must be null", empty.output_contract())
+        code, message = empty.feedback(
+            '{"candidate_index":0,"explanation":"not issued"}'
+        )[0]
+        self.assertEqual(code, "diagnostic_candidate_unissued")
+        self.assertIn("must be null", message)
+
     def test_logical_agents_are_sequential_bounded_and_fail_closed(self):
         selection, bundle = selection_and_bundle()
 

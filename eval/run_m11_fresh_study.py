@@ -204,12 +204,13 @@ def _recovered_baseline_prompt() -> tuple[str, dict[str, str]]:
 
 def _focused_digest_preflight(cases: tuple[dict[str, Any], ...],
                               key_map: Mapping[str, Mapping[str, Any]],
-                              prompt_a: str, baseline_provenance: Mapping[str, str]) -> dict[str, Any]:
+                              prompt_a: str, baseline_provenance: Mapping[str, str],
+                              variants: tuple[str, ...]) -> dict[str, Any]:
     """Persist/reload/verify all variant-case inputs in a temporary directory; no inference."""
     with tempfile.TemporaryDirectory(prefix="m11-digest-preflight-") as directory:
         root = Path(directory)
         verified = 0
-        for variant in ("B", "C", "D", "A"):
+        for variant in variants:
             for case in cases:
                 task = str(case.get("prompt") or "")
                 skills = activate_skills(task) if variant in {"C", "D"} else ()
@@ -247,7 +248,7 @@ def _focused_digest_preflight(cases: tuple[dict[str, Any], ...],
                     raise ValueError(f"canonical digest mismatch: {variant}/{case['case_id']}")
                 verified += 1
         return {"persisted_and_reloaded_case_inputs": verified, "inference_calls": 0,
-                "passed": verified == len(cases) * 4}
+                "passed": verified == len(cases) * len(variants)}
 
 
 def _identities(case_id: str) -> dict[str, Any]:
@@ -287,17 +288,30 @@ def _run(args: argparse.Namespace) -> int:
         ["git", "branch", "--show-current"], capture_output=True, text=True,
         timeout=5, check=True,
     ).stdout.strip()
-    if (head != "d40a624ce82602985a2aa04738e1bcbb8ebd0256"
+    base_ancestor = subprocess.run(
+        ["git", "merge-base", "--is-ancestor",
+         "d40a624ce82602985a2aa04738e1bcbb8ebd0256", "HEAD"],
+        timeout=5, check=False,
+    )
+    if (base_ancestor.returncode != 0
             or branch != "feature/m11-developer-integrations"):
         raise RuntimeError("repository baseline or branch does not match the approved checkpoint")
+    variants = tuple(args.variants)
+    if not variants or len(set(variants)) != len(variants):
+        raise ValueError("variant selection must be non-empty and unique")
     cases = load_case_inputs(Path("eval/m11_candidate_engineering_cases.json"))
     key_data = json.loads(Path("eval/m11_candidate_engineering_key.json").read_text(encoding="utf-8"))
     key_map = {item["case_id"]: item for item in key_data["cases"]}
     if set(key_map) != {item["case_id"] for item in cases}:
         raise ValueError("development case/key IDs differ")
 
-    prompt_a, baseline_provenance = _recovered_baseline_prompt()
-    digest_preflight = _focused_digest_preflight(cases, key_map, prompt_a, baseline_provenance)
+    if "A" in variants:
+        prompt_a, baseline_provenance = _recovered_baseline_prompt()
+    else:
+        prompt_a, baseline_provenance = DIAGNOSTIC_SYSTEM_PROMPT, {}
+    digest_preflight = _focused_digest_preflight(
+        cases, key_map, prompt_a, baseline_provenance, variants
+    )
     if not digest_preflight["passed"]:
         raise ValueError("canonical provenance preflight failed")
     model_sha = verify_local_model()
@@ -341,7 +355,7 @@ def _run(args: argparse.Namespace) -> int:
     manifest: dict[str, Any] = {
         "run_id": run_id, "status": "preload_admitted",
         "started_utc": _timestamp(), "branch": "feature/m11-developer-integrations",
-        "head": "d40a624ce82602985a2aa04738e1bcbb8ebd0256",
+        "head": head,
         "development_only": True, "suite": "m11-candidate-engineering-v1",
         "case_ids": [x["case_id"] for x in cases],
         "model_sha256": model_sha, "model_path": str(MODEL_PATH),
@@ -356,7 +370,7 @@ def _run(args: argparse.Namespace) -> int:
         },
         "preload_process_inventory": inventory,
         "memory_samples": str(memory_path),
-        "variants_order": ["B", "C", "D", "A"],
+        "variants_order": list(variants),
         "scoring_key_sha256": hashlib.sha256(
             Path("eval/m11_candidate_engineering_key.json").read_bytes()
         ).hexdigest(),
@@ -463,7 +477,7 @@ def _run(args: argparse.Namespace) -> int:
                     server.terminate()
             return item
 
-        for variant in ("B", "C", "D", "A"):
+        for variant in variants:
             for case in cases:
                 if floor_breached.is_set() or server.poll() is not None:
                     break
@@ -558,7 +572,7 @@ def _run(args: argparse.Namespace) -> int:
                 break
 
         manifest["status"] = "partial_safety_stop" if floor_breached.is_set() else (
-            "complete" if len(results) == len(cases) * 4 else "partial"
+            "complete" if len(results) == len(cases) * len(variants) else "partial"
         )
         manifest["finished_utc"] = _timestamp()
         manifest["runtime_floor_event"] = floor_detail or None
@@ -594,6 +608,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--preload-samples", required=True, type=Path)
     parser.add_argument("--run-id")
+    parser.add_argument("--variants", nargs="+", choices=("B", "C", "D", "A"),
+                        default=("B", "C", "D", "A"))
     args = parser.parse_args()
     try:
         status = _run(args)

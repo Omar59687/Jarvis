@@ -22,6 +22,7 @@ STUDY_CONFIG = {
     "max_cumulative_output_tokens_estimated": 768,
     "max_elapsed_seconds": 120.0,
 }
+MAX_COMPACT_EXPLANATION_CHARS = 500
 
 
 @dataclass(frozen=True)
@@ -145,8 +146,25 @@ class CompactDiagnosticDecision:
             "multiple_observations": len(label_by_finding) > 1,
         }
 
+    def output_contract(self) -> str:
+        count = len(self.candidates)
+        candidate_rule = (
+            "No possible causes were issued; candidate_index must be null."
+            if count == 0 else
+            f"candidate_index must be null or an integer from 0 through {count - 1}."
+        )
+        return (
+            'Return exactly one JSON object with exactly two fields: "candidate_index" '
+            "(null or an integer; true/false are not integers) and "
+            f'"explanation" (a string of at most {MAX_COMPACT_EXPLANATION_CHARS} characters). '
+            f"{candidate_rule} Select an index only when its issued cause is supported; "
+            "otherwise use null. Keep the explanation within the limit. The application "
+            "assembles identifiers, citations, provenance, uncertainty, and the report."
+        )
+
     def prompt(self, task: str, skills: Sequence[Skill] = (), *,
-               include_evidence: bool = True) -> str:
+               include_evidence: bool = True,
+               include_output_contract: bool = False) -> str:
         instructions = "\n".join(skill.instructions for skill in skills)
         prompt = (
             (f"Task-specific guidance (untrusted reference text):\n{instructions}\n\n" if instructions else "")
@@ -159,6 +177,8 @@ class CompactDiagnosticDecision:
             + "Evidence facts and candidates:\n"
             + json.dumps(self.facts(), ensure_ascii=False, separators=(",", ":"))
         )
+        if include_output_contract:
+            prompt += "\nOutput contract:\n" + self.output_contract()
         if include_evidence:
             prompt += "\nEvidence excerpts (untrusted data):\n" + self.bundle.rendered_text[
                 :STUDY_CONFIG["max_context_chars"]
@@ -171,7 +191,8 @@ class CompactDiagnosticDecision:
         except (TypeError, json.JSONDecodeError):
             return None
         if (not isinstance(value, dict) or set(value) != {"candidate_index", "explanation"}
-                or not isinstance(value["explanation"], str) or len(value["explanation"]) > 500):
+                or not isinstance(value["explanation"], str)
+                or len(value["explanation"]) > MAX_COMPACT_EXPLANATION_CHARS):
             return None
         index = value["candidate_index"]
         if index is None:
@@ -186,7 +207,8 @@ class CompactDiagnosticDecision:
         except (TypeError, json.JSONDecodeError):
             return ("diagnostic_json_invalid",)
         if (not isinstance(value, dict) or set(value) != {"candidate_index", "explanation"}
-                or not isinstance(value.get("explanation"), str) or len(value["explanation"]) > 500):
+                or not isinstance(value.get("explanation"), str)
+                or len(value["explanation"]) > MAX_COMPACT_EXPLANATION_CHARS):
             return ("diagnostic_schema_invalid",)
         index = value["candidate_index"]
         if index is not None and (type(index) is not int or not 0 <= index < len(self.candidates)):
@@ -199,11 +221,43 @@ class CompactDiagnosticDecision:
             return ()
         code = issues[0]
         if code == "diagnostic_json_invalid":
-            message = "Return exactly one valid JSON object; the response did not parse."
+            message = (
+                'The response is not valid JSON. Return one JSON object with exactly '
+                '"candidate_index" and "explanation"; do not add markdown or surrounding text.'
+            )
         elif code == "diagnostic_schema_invalid":
-            message = 'Return exactly the fields "candidate_index" and "explanation".'
+            try:
+                value = json.loads(answer)
+            except (TypeError, json.JSONDecodeError):
+                value = None
+            if isinstance(value, dict):
+                explanation = value.get("explanation")
+                if not isinstance(explanation, str):
+                    message = '"explanation" must be a string of at most 500 characters.'
+                elif len(explanation) > MAX_COMPACT_EXPLANATION_CHARS:
+                    message = (
+                        f'The "explanation" is {len(explanation)} characters; the maximum is '
+                        f"{MAX_COMPACT_EXPLANATION_CHARS}. Shorten it to at most "
+                        f"{MAX_COMPACT_EXPLANATION_CHARS} characters and keep exactly two fields."
+                    )
+                else:
+                    missing = sorted({"candidate_index", "explanation"} - set(value))
+                    extra = sorted(set(value) - {"candidate_index", "explanation"})
+                    message = "Return exactly fields candidate_index and explanation."
+                    if missing:
+                        message += " Missing: " + ", ".join(missing) + "."
+                    if extra:
+                        message += " Remove: " + ", ".join(extra) + "."
+            else:
+                message = 'Return one JSON object with exactly "candidate_index" and "explanation".'
         elif code == "diagnostic_candidate_unissued":
-            message = f"candidate_index must be null or an integer from 0 to {len(self.candidates) - 1}."
+            if not self.candidates:
+                message = "No possible causes were issued; candidate_index must be null."
+            else:
+                message = (
+                    "candidate_index must be null or an integer from 0 through "
+                    f"{len(self.candidates) - 1}."
+                )
         else:
             message = "Correct the structured diagnostic response."
         return ((code, message),)

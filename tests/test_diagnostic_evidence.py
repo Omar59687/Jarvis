@@ -70,10 +70,63 @@ class DiagnosticEvidenceSelectorTests(unittest.TestCase):
         self.assertEqual(len({f.finding_id for f in selection.findings}), len(selection.findings))
         self.assertGreaterEqual(len({c.failure_group for c in selection.components}), 2)
         self.assertTrue(any("test_alpha" in f.summary for f in selection.findings))
+        self.assertTrue(any("test_beta" in f.summary for f in selection.findings))
         self.assertFalse(any(f.summary.startswith("2:") for f in selection.findings))
-        joined = "\n".join(c.content for c in selection.components)
+        log_components = [c for c in selection.components if c.component_type == "workflow_log"]
+        self.assertGreaterEqual(len({c.failure_group for c in log_components}), 2)
+        joined = "\n".join(c.content for c in log_components)
         self.assertIn("test_alpha", joined)
         self.assertIn("test_beta", joined)
+        for component in log_components:
+            line_numbers = [
+                int(line.split(":", 1)[0][1:])
+                for line in component.content.splitlines()
+                if line.startswith("L") and line.split(":", 1)[0][1:].isdigit()
+            ]
+            self.assertEqual(
+                (component.start_line, component.end_line),
+                (min(line_numbers), max(line_numbers)),
+            )
+        self.assertTrue(log_components[0].content_sha256)
+
+    def test_case06_two_failure_summaries_are_distinct_without_duplicate_log_payload(self):
+        text = "\n".join([
+            "FAIL: test_alpha",
+            "AssertionError: expected 1 but got 2",
+            "",
+            "ERROR: test_beta",
+            "Traceback (most recent call last):",
+            "ValueError: invalid state",
+        ])
+        selection = self.selector.select(
+            repository_id=1, run_id=6026, run_revision="6" * 40,
+            logs=[log_item("tests/split.log", text)],
+            query="separate independently observed failures",
+        )
+        summaries = [finding.summary for finding in selection.findings]
+        self.assertEqual(len(summaries), 2)
+        self.assertIn("test_alpha: FAIL: test_alpha", summaries)
+        self.assertIn("test_beta: ERROR: test_beta", summaries)
+        self.assertTrue(any("AssertionError: expected 1 but got 2" in f.diagnostic_text
+                            for f in selection.findings if f.diagnostic_text))
+        self.assertTrue(any("ValueError: invalid state" in f.diagnostic_text
+                            for f in selection.findings if f.diagnostic_text))
+        beta = next(f for f in selection.findings if "test_beta" in f.summary)
+        self.assertEqual(beta.kind, "python_traceback")
+        self.assertEqual(beta.diagnostic_text, "ValueError: invalid state")
+        logs = [component for component in selection.components
+                if component.component_type == "workflow_log"]
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0].failure_group, None)
+        self.assertTrue(all(finding.component_id == logs[0].component_id
+                            for finding in selection.findings))
+        self.assertEqual((logs[0].start_line, logs[0].end_line), (1, 6))
+        self.assertFalse(selection.truncated)
+        self.assertEqual(logs[0].source_sha256,
+                         hashlib.sha256(text.encode("utf-8")).hexdigest())
+        self.assertEqual(logs[0].content_sha256,
+                         hashlib.sha256(logs[0].content.encode("utf-8")).hexdigest())
+        self.assertIn("log:tests/split.log:1-6", logs[0].source_identifier)
 
     def test_irrelevant_routine_output_is_not_misreported_as_a_failure(self):
         text = "\n".join([

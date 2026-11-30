@@ -381,7 +381,10 @@ class M11StudyRunner:
             )
             try:
                 result = reasoner.run(
-                    compact.prompt(task, skills_for_prompt, include_evidence=False),
+                    compact.prompt(
+                        task, skills_for_prompt, include_evidence=False,
+                        include_output_contract=variant == "B",
+                    ),
                     workspace_id=workspace_id, context_candidates=candidates,
                     explicit_category=TaskCategory.PYTHON_DEBUGGING,
                     preferences=self.routing_preferences,
