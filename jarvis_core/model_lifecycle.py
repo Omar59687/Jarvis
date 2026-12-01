@@ -1026,22 +1026,31 @@ class CoordinatedModelProvider:
         temperature: float = 0.3,
         max_output_tokens: int = 192,
         cancelled: threading.Event | None = None,
+        timeout: float | None = None,
     ) -> GenerationResult:
+        effective_timeout = self.timeout if timeout is None else float(timeout)
         self._coordinator.acquire_inference(
             model,
             explicit_switch=self._explicit_switch,
             allow_unload_external=self._allow_unload_external,
             cancelled=cancelled,
-            timeout=self.timeout,
+            timeout=effective_timeout,
         )
         try:
-            return self._provider.generate(
-                prompt,
-                model,
-                system_prompt=system_prompt,
-                temperature=temperature,
-                max_output_tokens=max_output_tokens,
-            )
+            kwargs: dict[str, Any] = {
+                "system_prompt": system_prompt,
+                "temperature": temperature,
+                "max_output_tokens": max_output_tokens,
+            }
+            if timeout is not None:
+                kwargs["timeout"] = effective_timeout
+            try:
+                return self._provider.generate(prompt, model, **kwargs)
+            except TypeError:
+                if "timeout" not in kwargs:
+                    raise
+                kwargs.pop("timeout")
+                return self._provider.generate(prompt, model, **kwargs)
         finally:
             self._coordinator.release_inference()
 

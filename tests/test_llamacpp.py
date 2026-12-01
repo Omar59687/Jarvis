@@ -21,12 +21,14 @@ import urllib.request
 from typing import Any
 
 from jarvis_core.llamacpp import (
+    qwen4b_local_engineering_profile,
     LlamaServerClient,
     LlamaServerLifecycleAdapter,
     MAX_RESPONSE_BYTES,
 )
 from jarvis_core.lmstudio import LMStudioBionicClient
 from jarvis_core.model_lifecycle import (
+    CoordinatedModelProvider,
     CoordinatedModelProvider,
     ExternalActivityCheck,
     ExternalApplicationConflictError,
@@ -483,9 +485,15 @@ class TestLlamaServerLifecycleAndGuards(unittest.TestCase):
             min_free_ram_bytes=2048 * 1024 * 1024, max_external_vram_used_bytes=1500 * 1024 * 1024,
         )
         try:
-            self.assertIsInstance(srv_llama.generator, LlamaServerClient)
+            self.assertIsInstance(srv_llama.generator, CoordinatedModelProvider)
+            self.assertIsInstance(srv_llama.generator._provider, LlamaServerClient)
+            self.assertIs(srv_llama.generator.coordinator, srv_llama.model_lifecycle)
             self.assertEqual(srv_llama.provider_name, "llamacpp")
             self.assertIsInstance(srv_llama.model_lifecycle._backend, LlamaServerLifecycleAdapter)
+            self.assertEqual(
+                srv_llama.model_lifecycle._min_free_vram_bytes,
+                qwen4b_local_engineering_profile().min_free_vram_bytes,
+            )
         finally:
             srv_llama.server_close()
 
@@ -503,6 +511,33 @@ class TestLlamaServerLifecycleAndGuards(unittest.TestCase):
         finally:
             srv_ollama.server_close()
 
+
+    def test_coordinated_llamacpp_loads_unloaded_model_on_first_inference(self) -> None:
+        opener = _FakeLifecycleOpener([{"id": "qwen3.5-4b", "status": {"value": "unloaded"}}])
+        backend = LlamaServerLifecycleAdapter("http://127.0.0.1:1236", opener=opener)
+        coord = ModelLifecycleCoordinator(
+            backend,
+            default_model="qwen3.5-4b",
+            auto_switch_enabled=False,
+            telemetry=_FakeTelemetry(_make_snapshot(ram_free_mib=5000, vram_free_mib=7000, vram_used_mib=500)),
+            min_free_ram_bytes=4630 * 1024 * 1024,
+            min_free_vram_bytes=4096 * 1024 * 1024,
+            max_external_vram_used_bytes=1536 * 1024 * 1024,
+        )
+        observed_timeouts: list[float | None] = []
+        def _fake_transport(url, body, timeout, max_bytes):
+            observed_timeouts.append(timeout)
+            self.assertEqual(coord.active_model, "qwen3.5-4b")
+            return 200, json.dumps({
+                "choices": [{"message": {"content": "Hello from Qwen."}, "finish_reason": "stop"}]
+            }).encode("utf-8")
+        client = LlamaServerClient("http://127.0.0.1:1236", transport=_FakeTransport(_fake_transport))
+        coordinated = CoordinatedModelProvider(client, coord, explicit_switch=True, allow_unload_external=False)
+        result = coordinated.generate("Hello", "qwen3.5-4b", timeout=15.0)
+        self.assertTrue(result.done)
+        self.assertEqual(result.text, "Hello from Qwen.")
+        self.assertEqual(observed_timeouts, [15.0])
+        self.assertEqual(coord.active_model, "qwen3.5-4b")
 
 if __name__ == "__main__":
     unittest.main()
