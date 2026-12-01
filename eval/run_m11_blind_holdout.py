@@ -22,9 +22,13 @@ from typing import Any, Mapping
 from eval.m11_experiment import STUDY_CONFIG
 from eval.m11_runner import (
     EXPECTED_MODEL_SHA256, LLAMA_SERVER, MODEL_PATH, M11StudyRunner,
-    StudyResourceGate, load_case_inputs, selection_for_case, verify_local_model,
+    StudyResourceGate, load_case_inputs, verify_local_model,
 )
 from eval.m11_study import StudyRecorder, verify_case_digests
+from eval.m11a_readiness import (
+    ACCEPTANCE_CRITERIA, prepare_readiness, selection_for_holdout_case,
+    validate_acceptance_manifest,
+)
 from jarvis_core.diagnostic_evidence import DIAGNOSTIC_SYSTEM_PROMPT
 from jarvis_core.llamacpp import LlamaServerClient
 
@@ -43,10 +47,12 @@ SAMPLER = Path(__file__).resolve().parent / "results" / "m11_memory_investigatio
 MIN_PRELOAD_MIB = 4_630
 MIN_RUNTIME_MIB = 2_048
 FROZEN_CANDIDATE = "c424c01ee28298cedc4deb345bb76b2296c0ebc9"
-FROZEN_DATASET_SHA256 = "5cb1b77d556c4d3563b85b93570fa1a97ec20aaae875efb802da5a09c4a1e051"
 RUNNER_CHANGE_ALLOWLIST = {
     "eval/run_m11_blind_holdout.py",
+    "eval/m11a_readiness.py",
     "tests/test_m11_blind_holdout.py",
+    "tests/test_m11a_readiness.py",
+    "docs/M11A_FINAL_HOLDOUT_HANDOFF.md",
     "eval/holdouts/m11-a/verification-record.json",
     "eval/holdouts/m11-a/readiness-record.json",
 }
@@ -166,45 +172,70 @@ def _sample_preload(path: Path) -> dict[str, Any]:
             "range_mib": max(levels) - min(levels)}
 
 
-def _identities(case_id: str) -> dict[str, Any]:
-    n = int(hashlib.sha256(case_id.encode()).hexdigest()[:8], 16) or 1
-    revision = hashlib.sha256((case_id + ":m11-a").encode()).hexdigest()[:40]
-    return {"repository_id": 1, "run_id": n, "run_revision": revision, "source_revision": revision}
-
-
 def _case_class(result: Mapping[str, Any]) -> str:
     if result.get("status") == "not_run":
         return "safe_fallback_abstention"
     if result.get("validation_status") == "invalid":
         return "rejected"
+    if result.get("validation_status") == "needs_review":
+        return "needs_review"
     if result.get("cause_candidate_index") is None:
         return "needs_review"
     return "accepted_decision"
 
 
-def run(dataset: Path, preload_samples: Path, run_id: str | None = None) -> Path:
+def _case_identities(case: Mapping[str, Any]) -> dict[str, Any]:
+    provenance = case.get("provenance")
+    if not isinstance(provenance, Mapping):
+        raise ValueError("case provenance is required")
+    return {
+        "repository_id": provenance["repository_id"],
+        "run_id": provenance["workflow_run_id"],
+        "run_revision": provenance["workflow_run_sha"],
+        "source_revision": provenance["workflow_run_sha"],
+    }
+
+
+def _assert_frozen_execution_tree() -> None:
+    paths = ("jarvis_core", "eval/run_m11_blind_holdout.py", "eval/m11a_readiness.py")
+    tracked = subprocess.run(
+        ["git", "diff", "--name-only", "HEAD", "--", *paths],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "--", *paths],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    if tracked or untracked:
+        raise RuntimeError("frozen candidate/evaluation execution files must be committed and clean")
+
+
+def run(dataset: Path, preload_samples: Path, acceptance_manifest: Path,
+        run_id: str | None = None) -> Path:
     import uuid as _uuid
 
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     branch = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True, check=True).stdout.strip()
     if branch != "feature/m11-developer-integrations":
         raise RuntimeError("candidate commit/branch differs from frozen M11-A baseline")
+    _assert_frozen_execution_tree()
     if head != FROZEN_CANDIDATE:
-        parent = subprocess.run(
-            ["git", "rev-parse", f"{head}^"], capture_output=True, text=True, check=True,
-        ).stdout.strip()
+        is_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", FROZEN_CANDIDATE, head],
+            capture_output=True, text=True, check=False,
+        )
         changed = subprocess.run(
             ["git", "diff", "--name-only", FROZEN_CANDIDATE, head],
             capture_output=True, text=True, check=True,
         ).stdout.splitlines()
-        if parent != FROZEN_CANDIDATE or not changed or not set(changed) <= RUNNER_CHANGE_ALLOWLIST:
+        if is_ancestor.returncode != 0 or not changed or not set(changed) <= RUNNER_CHANGE_ALLOWLIST:
             raise RuntimeError("post-candidate commit is not the approved evaluation-only runner checkpoint")
+    dataset_sha = hashlib.sha256(dataset.read_bytes()).hexdigest()
+    frozen = validate_acceptance_manifest(acceptance_manifest, dataset_sha)
+    readiness = prepare_readiness(dataset, frozen["dataset_sha256"])
     cases = load_case_inputs(dataset)
     if len(cases) != 20 or len({str(c.get("case_id", "")) for c in cases}) != 20:
         raise ValueError("expected 20 uniquely identified model-visible cases")
-    dataset_sha = hashlib.sha256(dataset.read_bytes()).hexdigest()
-    if dataset_sha != FROZEN_DATASET_SHA256:
-        raise ValueError("frozen model-visible dataset SHA-256 mismatch")
     model_sha = verify_local_model()
     if not _sample_preload(preload_samples):
         raise RuntimeError("preload samples missing")
@@ -238,6 +269,11 @@ def run(dataset: Path, preload_samples: Path, run_id: str | None = None) -> Path
         "runtime_flags": list(RUNTIME_FLAGS), "model_sha256": model_sha,
         "preload_samples": _sample_preload(preload_samples), "preload_gate_mib": MIN_PRELOAD_MIB,
         "runtime_floor_mib": MIN_RUNTIME_MIB, "preload_process_inventory": inventory,
+        "acceptance_manifest_sha256": hashlib.sha256(
+            acceptance_manifest.read_bytes()
+        ).hexdigest(),
+        "acceptance_criteria": dict(ACCEPTANCE_CRITERIA),
+        "readiness": readiness,
         "production_enabled": False, "skills_enabled": False, "multi_agent_enabled": False,
     }
     _atomic_json(root / "manifest.json", manifest)
@@ -326,11 +362,11 @@ def run(dataset: Path, preload_samples: Path, run_id: str | None = None) -> Path
         for case in cases:
             if floor_event:
                 raise RuntimeError("runtime memory monitor stopped inference")
-            selection = selection_for_case(case)
+            selection = selection_for_holdout_case(case)
             started = time.monotonic()
             result = runner.run_case(
                 "B", case["case_id"], str(case.get("prompt") or ""), selection,
-                workspace_id=f"{run_id}-blind", identities=_identities(case["case_id"]),
+                workspace_id=f"{run_id}-blind", identities=_case_identities(case),
                 evidence=case,
             )
             event = recorder.completed_case(case["case_id"], recorder.case_started(case["case_id"]) or {})

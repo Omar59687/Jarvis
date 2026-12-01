@@ -15,6 +15,12 @@ from jarvis_core.llamacpp import GenerationResult
 
 
 class BlindHoldoutInfrastructureTests(unittest.TestCase):
+    def test_needs_review_is_not_classified_as_an_accepted_decision(self):
+        self.assertEqual(_case_class({
+            "status": "candidate_selected", "cause_candidate_index": 0,
+            "validation_status": "needs_review",
+        }), "needs_review")
+
     def test_loader_accepts_arbitrary_visible_inputs_and_strips_scoring_fields(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "synthetic.json"
