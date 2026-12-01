@@ -482,6 +482,7 @@ class ModelLifecycleCoordinator:
         auto_switch_enabled: bool = False,
         min_free_vram_bytes: int = DEFAULT_MIN_FREE_VRAM_BYTES,
         min_free_ram_bytes: int | None = None,
+        min_runtime_free_ram_bytes: int | None = None,
         max_external_vram_used_bytes: int | None = None,
         drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
         switch_timeout_seconds: float = DEFAULT_SWITCH_TIMEOUT_SECONDS,
@@ -495,11 +496,16 @@ class ModelLifecycleCoordinator:
         self._min_free_vram_bytes = int(min_free_vram_bytes)
         if min_free_ram_bytes is not None and (type(min_free_ram_bytes) is not int or min_free_ram_bytes < 0):
             raise ValueError("min_free_ram_bytes must be a non-negative integer or None")
+        if min_runtime_free_ram_bytes is not None and (
+            type(min_runtime_free_ram_bytes) is not int or min_runtime_free_ram_bytes < 0
+        ):
+            raise ValueError("min_runtime_free_ram_bytes must be a non-negative integer or None")
         if max_external_vram_used_bytes is not None and (
             type(max_external_vram_used_bytes) is not int or max_external_vram_used_bytes < 0
         ):
             raise ValueError("max_external_vram_used_bytes must be a non-negative integer or None")
         self._min_free_ram_bytes = min_free_ram_bytes
+        self._min_runtime_free_ram_bytes = min_runtime_free_ram_bytes
         self._max_external_vram_used_bytes = max_external_vram_used_bytes
         self._drain_timeout = float(drain_timeout_seconds)
         self._switch_timeout = float(switch_timeout_seconds)
@@ -974,14 +980,39 @@ class ModelLifecycleCoordinator:
                         )
                     self._cond.wait(timeout=min(remaining, 0.1))
                     continue
+                loaded_now = False
                 if self._backend is not None and self._active_model != model:
-                    self.ensure_model_loaded(
+                    loaded_now = self.ensure_model_loaded(
                         model,
                         explicit_switch=explicit_switch,
                         allow_unload_external=allow_unload_external,
                         cancelled=cancelled,
                         timeout=max(0.1, deadline - self._clock()),
-                    )
+                    ) is not None
+                if self._min_runtime_free_ram_bytes is not None:
+                    rt_telemetry = self._telemetry.sample()
+                    self._last_telemetry = rt_telemetry
+                    if rt_telemetry.ram_free_bytes is None:
+                        if loaded_now:
+                            try:
+                                self.unload_active_model(timeout=15.0)
+                            except Exception:
+                                pass
+                        raise InsufficientRAMError(
+                            "ram_telemetry_unavailable",
+                            "System RAM telemetry is unavailable; refusing resident inference",
+                        )
+                    if rt_telemetry.ram_free_bytes < self._min_runtime_free_ram_bytes:
+                        if loaded_now:
+                            try:
+                                self.unload_active_model(timeout=15.0)
+                            except Exception:
+                                pass
+                        raise InsufficientRAMError(
+                            "insufficient_ram",
+                            f"Free system RAM ({rt_telemetry.ram_free_bytes} bytes) is below resident runtime floor "
+                            f"({self._min_runtime_free_ram_bytes} bytes)",
+                        )
                 self._active_inference_count += 1
                 self._active_inference_model = model
                 return

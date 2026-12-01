@@ -134,7 +134,13 @@ function messageFor(status: number, code: string): string {
   if (status === 409) return "Jarvis requires an available model, selected workspace, or idle chat session.";
   if (status === 423) return "This operation is disabled by the production security gate.";
   if (status === 503 && code === "feature_unavailable") return "This Jarvis feature is unavailable.";
-  if (status === 503 && code === "model_not_installed") return "The configured Jarvis model is unavailable.";
-  if (status === 503 || status === 504) return "Jarvis service or configured model is unavailable.";
+  if (status === 503 && code === "insufficient_ram") return "Not enough free system RAM to load or run the local Jarvis model (resource admission denied).";
+  if (status === 503 && code === "insufficient_vram") return "Not enough free GPU VRAM to load the local Jarvis model (resource admission denied).";
+  if (status === 503 && code === "external_gpu_conflict") return "Another GPU application is occupying VRAM; Jarvis blocked model loading to protect it.";
+  if (status === 503 && code === "model_load_failed") return "Jarvis failed to load the configured local model.";
+  if (status === 503 && code === "model_not_installed") return "The configured Jarvis model is not installed or unsupported.";
+  if (status === 503 && code === "model_unavailable") return "The local model runtime is unreachable or unavailable.";
+  if (status === 504) return "The local Jarvis model request timed out.";
+  if (status === 503) return "Jarvis service or configured model is unavailable.";
   return `Jarvis request failed (${status}, ${code}).`;
 }

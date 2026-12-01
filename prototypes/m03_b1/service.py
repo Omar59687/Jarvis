@@ -29,9 +29,22 @@ from jarvis_core.intelligence_router import IntelligenceRouter, OutputStructure
 from jarvis_core.model_lifecycle import (
     BionicLifecycleAdapter,
     CoordinatedModelProvider,
+    ExternalApplicationConflictError,
+    InsufficientRAMError,
+    InsufficientVRAMError,
     ModelLifecycleCoordinator,
     ModelLifecycleError,
 )
+
+
+def _lifecycle_error_code(exc: ModelLifecycleError) -> str:
+    if isinstance(exc, InsufficientRAMError):
+        return "insufficient_ram"
+    if isinstance(exc, InsufficientVRAMError):
+        return "insufficient_vram"
+    if isinstance(exc, ExternalApplicationConflictError):
+        return "external_gpu_conflict"
+    return "model_load_failed"
 from jarvis_core.reasoning import ReasoningBudget, ReasoningOrchestrator
 from jarvis_core.developer import DeveloperRepositoryService, RepositoryError, StaleRepository
 from jarvis_core.github_auth import GitHubAppDeviceAuthorization, WindowsCredentialManager
@@ -2697,7 +2710,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(503, {"error": "model_not_installed"})
         except (ProviderTimeout, OllamaTimeout):
             self._json(504, {"error": "generation_timeout"})
-        except (ProviderConnectionError, OllamaConnectionError, ModelLifecycleError):
+        except ModelLifecycleError as exc:
+            self._json(503, {"error": _lifecycle_error_code(exc)})
+        except (ProviderConnectionError, OllamaConnectionError):
             self._json(503, {"error": "model_unavailable"})
         except (ProviderError, OllamaError):
             self._json(502, {"error": "generation_failed"})
@@ -3729,7 +3744,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(503, {"error": "model_not_installed"})
         except (ProviderTimeout, OllamaTimeout):
             self._json(504, {"error": "generation_timeout"})
-        except (ProviderConnectionError, OllamaConnectionError, ModelLifecycleError):
+        except ModelLifecycleError as exc:
+            self._json(503, {"error": _lifecycle_error_code(exc)})
+        except (ProviderConnectionError, OllamaConnectionError):
             self._json(503, {"error": "model_unavailable"})
         except (ProviderError, OllamaError):
             self._json(502, {"error": "generation_failed"})
@@ -3931,13 +3948,14 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
             LlamaServerClient.validate_model(model)
             raw_generator = LlamaServerClient(base_url, timeout=timeout, cache_prompt=False, disable_thinking=True)
             if model_lifecycle is None:
-                profile_vram_floor = qwen4b_local_engineering_profile().min_free_vram_bytes
+                profile = qwen4b_local_engineering_profile()
                 model_lifecycle = ModelLifecycleCoordinator(
                     LlamaServerLifecycleAdapter(base_url),
                     default_model=model,
                     auto_switch_enabled=False,
-                    min_free_vram_bytes=profile_vram_floor,
+                    min_free_vram_bytes=profile.min_free_vram_bytes,
                     min_free_ram_bytes=min_free_ram_bytes,
+                    min_runtime_free_ram_bytes=profile.min_free_ram_bytes,
                     max_external_vram_used_bytes=max_external_vram_used_bytes,
                 )
             generator = CoordinatedModelProvider(raw_generator, model_lifecycle, explicit_switch=True, allow_unload_external=False)

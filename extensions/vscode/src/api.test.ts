@@ -88,3 +88,19 @@ test("sidebar chat uses general mode, selection uses selected_code, repo Q&A use
   assert.match(entry, /selected_context:\s*\{/);
   assert.match(entry, /"\/api\/v1\/developer\/chat"/);
 });
+
+test("resource admission and model lifecycle 503/504 errors produce distinct actionable messages", async () => {
+  const cases: Array<[number, string, RegExp]> = [
+    [503, "insufficient_ram", /free system RAM/i],
+    [503, "insufficient_vram", /free GPU VRAM/i],
+    [503, "external_gpu_conflict", /Another GPU application/i],
+    [503, "model_load_failed", /failed to load/i],
+    [503, "model_unavailable", /unreachable or unavailable/i],
+    [504, "generation_timeout", /timed out/i],
+  ];
+  for (const [status, code, pattern] of cases) {
+    const api = new JarvisApi("http://127.0.0.1:8765", undefined,
+      async () => new Response(JSON.stringify({ error: code }), { status }));
+    await assert.rejects(api.request("/api/v1/chat", { method: "POST", body: { mode: "general", message: "hi" } }), pattern);
+  }
+});
