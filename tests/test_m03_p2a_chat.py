@@ -586,6 +586,27 @@ class AcceptanceMemoryProposalRegressionTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(json.loads(body), {"error": "invalid_request"})
 
+        # 5. Selected-code mode permits payloads > 4 KiB up to 24 KiB, while non-selected-code enforces 4 KiB
+        self.provider.text = "Long selected code explained."
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "mode": "selected_code",
+            "message": "Explain this.",
+            "selected_context": {
+                "relative_path": "src/big.py",
+                "start_line": 1,
+                "end_line": 200,
+                "code": "x = 1\n" * 1000,
+            },
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["mode"], "selected_code")
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "mode": "general",
+            "message": "x" * 5000,
+        })
+        self.assertEqual(status, 413)
+        self.assertEqual(json.loads(body), {"error": "request_too_large"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -147,15 +147,25 @@ M11-B as part of this closure.
 
 ### M11-B VS Code client (2026-12-01)
 
-**Implemented (partial client slice):** TypeScript private-VSIX foundation,
-loopback-only backend connection, paired SecretStorage session, authorized
-workspace selection, chat, explicitly selected editor context, registered
-repository search, and read-only GitHub/CI browsing. See
+**Implemented and owner-accepted (PR #32 merge-ready):** TypeScript private-VSIX
+client (`jarvis-private.jarvis-vscode@0.1.0`), loopback-only backend connection,
+paired `SecretStorage` session, authorized workspace selection, explicit general
+and selected-code chat routing, registered-repository search and grounded Q&A,
+read-only GitHub/CI browsing routes, user-triggered coding proposals with native
+diff preview and isolated task-workspace apply confirmation, `CoordinatedModelProvider`
+on-demand `llama.cpp` loading with separate preload (4,630 MiB) and resident
+(2,048 MiB) RAM floors, actionable sanitized 503/504 errors, cancellation, and
+disconnect. Owner-performed live manual acceptance passed 14/14 checks against
+the installed extension and live local `qwen3.5-4b` backend; automated Python
+3.12 (653 run, 640 passed, 13 skipped, 0 failures), dashboard Node (32/32), and
+VS Code extension (10/10 + VSIX packaging) suites passed. See
 [M11-B VS Code integration](M11B_VSCODE.md).
 
-**Open / NO-GO:** Live VS Code owner acceptance and source citation navigation.
-Do not claim
-M11-B delivery acceptance until these gates are resolved; M11-A diagnosis
-remains unavailable and production engineering execution remains HTTP 423.
+**Preserved limitations & gates:** Live authenticated GitHub browsing in VS Code
+was not completed (acceptance backend had no GitHub App client ID), source
+citation click-navigation is not yet included, repository Q&A does not establish
+exhaustive call-site discovery, the UI is an initial functional integration,
+M11-A workflow diagnosis remains HTTP 503, and production engineering execution
+remains HTTP 423.
 
 M01's acceptance report retains unresolved cross-workspace consent and other documented limitations; aggregation remains unsupported and denied by default. P2-A1 through A4 are implemented, with owner live acceptance and independent review still required. P3 includes terminal-approved repositories under existing approved roots, commit-pinned Git-object indexing, multi-language partial metadata, a bounded permission-scoped graph, commit changes, source citations, and the developer dashboard. M05 extends that foundation; it is not a complete semantic analyzer and never executes repository code. **M09 implementation delivery is complete; merge with production execution strictly disabled is GO (subject to CI and final owner approval); production execution activation remains NO-GO:** it includes a digest-pinned opt-in Docker acceptance backend, durable replay receipts, bounded automatic repair, schema-v19 durable scoped engineering jobs, authenticated plan/approval/cancellation/patch-review routes, a bilingual English/Arabic dashboard workflow, and a bounded `EngineeringJobWorkerManager` wired behind the default-off `engineering_execution_enabled=False` gate (HTTP `423 real_execution_disabled`). Full Python regression (504 run, 494 passed, 10 platform/privilege skips, 0 failures), Node regression (28/28), live Qwen 3.5 4B authenticated coding/testing/repair workflow, authenticated browser acceptance, and Docker containment/cancellation acceptance passed within their documented test scopes with zero residual containers. Per the project owner's approved acceptance revision (2026-11-28), independent human security review of the Docker Desktop/WSL2 host boundary is deferred as a merge prerequisite and remains mandatory before production execution can be activated, along with image supply-chain governance, operator activation policy, and quarantine-clearance policy; no later milestone may bypass these activation gates. See [M09 implementation status](M09_IMPLEMENTATION.md), [M09 security review handoff](M09_SECURITY_REVIEW_HANDOFF.md), [M06 approval-controlled execution](M06_APPROVAL_CONTROLLED_EXECUTION.md), [P3 implementation and limits](P3_DEVELOPER_INTELLIGENCE.md), [M05 Developer Intelligence 2.0](M05_DEVELOPER_INTELLIGENCE_2.md), [P4 architecture](P4_SUPERVISED_CODING_AGENTS_DESIGN.md), and [P4 acceptance plan](P4_SECURITY_AND_ACCEPTANCE_PLAN.md).

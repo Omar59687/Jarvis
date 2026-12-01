@@ -3539,6 +3539,10 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         value = self._read_json(SELECTED_CODE_CHAT_MAX_REQUEST_BYTES)
         if value is None:
             return
+        if value.get("mode") != "selected_code" and int(self.headers.get("Content-Length", "0")) > CHAT_MAX_REQUEST_BYTES:
+            self.close_connection = True
+            self._json(413, {"error": "request_too_large"})
+            return
         allowed_chat_fields = {"message", "voice_mode", "mode", "selected_context"}
         if _contains_client_identity(value) or set(value) - allowed_chat_fields:
             self._json(400, {"error": "invalid_request"})
@@ -3839,7 +3843,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                         chat_owner=chat_owner,
                         payload={"reply": reply, "model": self.server.model,
                                  "provider": self.server.provider_name,
-                                 "mode": chat_mode,
+                                 **({"mode": chat_mode} if raw_mode is not None else {}),
                                  **({"workspace_id": workspace_id} if workspace_id is not None else {})},
                     )
         finally:
