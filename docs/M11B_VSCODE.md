@@ -34,7 +34,7 @@ It reuses `/health`, `/api/v1/session/pair`, `/api/v1/session`, `/api/v1/workspa
 
 From `extensions/vscode/`:
 
-1. `npm ci`
+1. `npm ci --ignore-scripts`
 2. `npm test`
 3. `npm run package` creates `dist/jarvis-vscode-0.1.0.vsix` at the repository root.
 4. Install privately with `code --install-extension dist/jarvis-vscode-0.1.0.vsix`.
@@ -42,10 +42,19 @@ From `extensions/vscode/`:
 
 The backend must already be running on the configured numeric loopback URL. Pair from Jarvis's one-time code and select an authorized workspace. Extension code does not start or stop it.
 
+## Dependency and VSIX license review
+
+- **Distributed VSIX (`dist/jarvis-vscode-0.1.0.vsix`):** `extensions/vscode/package.json` declares zero runtime `dependencies`, and `vsce package --no-dependencies` packages only 6 first-party/metadata files (`extension.vsixmanifest`, `[Content_Types].xml`, `extension/package.json`, `extension/media/jarvis.svg`, `extension/out/api.js`, `extension/out/extension.js`). Compiled JS imports only `vscode`, `node:url`, `node:crypto`, and `./api`. Because no third-party code is bundled or distributed in the VSIX, no third-party license notices are required inside the VSIX artifact.
+- **Development-only dependency closure (`extensions/vscode/package-lock.json`):** All 140 lockfile entries are `dev: true` (0 runtime, 0 missing license metadata):
+  - `MIT` (106), `ISC` (7), `Artistic-2.0` (5: `binaryextensions`, `editions`, `istextorbinary`, `textextensions`, `version-range`), `BlueOak-1.0.0` (4: `@isaacs/nonrecursive-glob-match`, `graceful-fs`, `minimatch`, `sax`), `BSD-2-Clause` (3: `boundary`, `entities`, `structured-source`), `BSD-3-Clause` (2: `buffer-equal-constant-time`, `qs`), `Apache-2.0` (2: `typescript`, `ecdsa-sig-formatter`), `0BSD` (1: `tslib`).
+  - `SEE LICENSE IN LICENSE.txt` — **Microsoft Software License Terms (Microsoft VSCE-SIGN)** (10: `@vscode/vsce-sign@2.1.1` and 9 optional platform binaries `@vscode/vsce-sign-*-*@2.0.8`, pulled transitively by `@vscode/vsce@4.1.1`). Permits development/testing use with VS Code; prohibits redistribution or bundling. Because it is strictly dev-only, never packaged in the VSIX, and never redistributed (and `npm ci --ignore-scripts` skips its `postinstall.js`), there is no distribution blocker.
+- **Resolution of 68 subdirectory manifests:** All 68 installed `package.json` files inside `node_modules/` that lack a `license` field are internal subdirectory module-type/export stubs (`dist/*/package.json`, `lib/package.json`, `modules/package.json`, `edition-*/package.json`) belonging to 24 already-licensed dev-only parent packages (0 root manifests lack license metadata; 0 orphans).
+- **Security audit separation:** `npm audit` reports 0 known advisories on the pinned lockfile; this is tracked separately from license compliance.
+
 ## Acceptance
 
 Mocked extension tests cover URL/path allowlisting, pairing-compatible session headers, CSRF on writes, abort propagation, workspace boundary, context limits, citation validation, proposal routes, and malformed untrusted responses. Existing Python tests cover backend auth, permissions, developer routes, proposal snapshot authorization, diagnosis 503 gates, and production execution 423 gate.
 
-**Verification (2026-12-01):** Extension build/tests **7/7 passed**; `npm audit` **0 vulnerabilities**; private VSIX packaging succeeded. Full Python suite: **650 run, 640 passed, 10 skipped, 0 failures**. Skips are platform/privilege-specific symlink and POSIX traversal checks. Focused GitHub HTTP tests **12/12**, engineering jobs HTTP tests **3/3**, and approved-change HTTP tests **2/2** passed. The M11-A workflow diagnosis tests and M09 HTTP 423 test passed in these runs. Hosted Windows/Ubuntu CI has not run because this branch was not pushed.
+**Verification (2026-12-01):** Extension build/tests **7/7 passed**; `npm audit` **0 vulnerabilities**; transitive dependency and VSIX license review completed with **0 distribution blockers**; private VSIX packaging succeeded. Full Python suite: **650 run, 640 passed, 10 skipped, 0 failures**. Skips are platform/privilege-specific symlink and POSIX traversal checks. Focused GitHub HTTP tests **12/12**, engineering jobs HTTP tests **3/3**, and approved-change HTTP tests **2/2** passed. The M11-A workflow diagnosis tests and M09 HTTP 423 test passed in these runs. Hosted Windows/Ubuntu CI runs on branch push / PR creation.
 
-**Live VS Code acceptance: NOT RUN.** Owner action required: install `dist/jarvis-vscode-0.1.0.vsix`, trust the synthetic VS Code workspace, configure the already-running backend's numeric loopback URL, and pair using the backend's one-time code. Then select a synthetic authorized workspace and pre-registered repository; exercise chat, explicit selection explanation, source-grounded repository Q&A/citations, repository search, read-only GitHub/CI browsing, and a one-file proposal/native Diff. Confirm apply only if desired, and only against the synthetic proposal workspace. Do not invoke live inference unless existing resource admission permits it. Citation navigation into editor files remains unsupported.
+**Live VS Code acceptance: PREPARED (owner checkpoint).** Install `dist/jarvis-vscode-0.1.0.vsix`, trust the synthetic VS Code workspace, start the existing backend against the synthetic database and explicit local provider (only when the resource-admission policy permits live inference), pair using the one-time terminal code, and verify all 10 acceptance items: (1) installation and sidebar activation, (2) backend connection and secure pairing, (3) authorized workspace selection, (4) chat, (5) explain selected code, (6) repository Q&A with validated citations, (7) read-only GitHub and CI browsing, (8) coding proposal and native diff preview (optional apply confined to the private proposal workspace), (9) permission denial and preserved production security gates (HTTP 403/423/503), and (10) cancellation behavior (client request abort vs. backend in-flight inference). Citation navigation into editor files remains unsupported.

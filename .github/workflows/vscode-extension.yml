@@ -16,7 +16,7 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: extensions/vscode/package-lock.json
-      - run: npm ci
+      - run: npm ci --ignore-scripts
         working-directory: extensions/vscode
       - run: npm test
         working-directory: extensions/vscode
