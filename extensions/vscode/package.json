@@ -1,0 +1,130 @@
+{
+  "name": "jarvis-vscode",
+  "displayName": "Jarvis",
+  "description": "Private VS Code client for the local Jarvis assistant",
+  "version": "0.1.0",
+  "publisher": "jarvis-private",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Omar59687/Jarvis.git",
+    "directory": "extensions/vscode"
+  },
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+    "activationEvents": [
+      "onView:jarvis.sidebar",
+      "onCommand:jarvis.pair",
+      "onCommand:jarvis.explainSelection",
+      "onCommand:jarvis.askJarvis",
+      "onCommand:jarvis.askRepository",
+      "onCommand:jarvis.selectWorkspace",
+      "onCommand:jarvis.searchRepository",
+      "onCommand:jarvis.browseGithub",
+      "onCommand:jarvis.proposeChange",
+      "onCommand:jarvis.reviewProposal",
+      "onCommand:jarvis.cancel",
+      "onCommand:jarvis.disconnect"
+    ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "jarvis",
+          "title": "Jarvis",
+          "icon": "media/jarvis.svg"
+        }
+      ]
+    },
+    "views": {
+      "jarvis": [
+        {
+          "type": "webview",
+          "id": "jarvis.sidebar",
+          "name": "Assistant"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "jarvis.pair",
+        "title": "Jarvis: Pair with Local Backend"
+      },
+      {
+        "command": "jarvis.explainSelection",
+        "title": "Jarvis: Explain Selection"
+      },
+      {
+        "command": "jarvis.askJarvis",
+        "title": "Jarvis: Ask Jarvis About Selection"
+      },
+      {
+        "command": "jarvis.searchRepository",
+        "title": "Jarvis: Search Registered Repository"
+      },
+      {
+        "command": "jarvis.askRepository",
+        "title": "Jarvis: Ask About Registered Repository"
+      },
+      {
+        "command": "jarvis.browseGithub",
+        "title": "Jarvis: Browse GitHub Evidence (Read Only)"
+      },
+      {
+        "command": "jarvis.proposeChange",
+        "title": "Jarvis: Propose Change for Selected File"
+      },
+      {
+        "command": "jarvis.reviewProposal",
+        "title": "Jarvis: Review Jarvis Proposal"
+      },
+      {
+        "command": "jarvis.selectWorkspace",
+        "title": "Jarvis: Select Authorized Workspace"
+      },
+      {
+        "command": "jarvis.cancel",
+        "title": "Jarvis: Cancel Request"
+      },
+      {
+        "command": "jarvis.disconnect",
+        "title": "Jarvis: Revoke Jarvis Session"
+      }
+    ],
+    "configuration": {
+      "title": "Jarvis",
+      "properties": {
+        "jarvis.backendUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8765",
+          "description": "Numeric loopback HTTP address of the already-running Jarvis backend."
+        },
+        "jarvis.maxContextCharacters": {
+          "type": "number",
+          "default": 12000,
+          "minimum": 1000,
+          "maximum": 20000,
+          "description": "Maximum explicitly selected editor context sent to Jarvis."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "test": "npm run compile && node --test out/**/*.test.js",
+    "package": "npm run compile && node -e \"require('node:fs').mkdirSync('../../dist',{recursive:true})\" && vsce package --no-dependencies --out ../../dist/jarvis-vscode-0.1.0.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "20.17.30",
+    "@types/vscode": "1.85.0",
+    "@vscode/vsce": "4.1.1",
+    "typescript": "5.7.3"
+  },
+  "overrides": { "minimatch": "11.0.10" }
+}

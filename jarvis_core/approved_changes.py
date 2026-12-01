@@ -377,6 +377,39 @@ class ApprovedFileChangeService:
                 "operations": [{"path": item["path"], "operation": item["operation"]}
                                for item in payload.get("operations", [])]}
 
+    def preview(self, actor: str, workspace: str, proposal_id: str,
+                relative_path: str) -> dict[str, object]:
+        """Return one authorized proposal's exact before/after snapshots for UI diffing."""
+        proposal = self.get(actor, workspace, proposal_id)
+        if not isinstance(relative_path, str) or len(relative_path) > 500:
+            raise CodingAuthorizationDenied("file_change_unavailable")
+        row = self._row(actor, workspace, proposal_id)
+        try:
+            payload = json.loads(row["proposal_json"])
+            operation = next(item for item in payload["operations"]
+                             if item.get("path") == relative_path)
+            before = operation.get("before_content")
+            after = operation.get("after_content")
+            if (operation.get("operation") not in {"create", "modify", "delete"}
+                    or (before is not None and not isinstance(before, str))
+                    or (after is not None and not isinstance(after, str))
+                    or (before is not None and len(before.encode("utf-8")) > MAX_FILE_BYTES)
+                    or (after is not None and len(after.encode("utf-8")) > MAX_FILE_BYTES)):
+                raise ValueError
+        except (KeyError, StopIteration, TypeError, ValueError, UnicodeError):
+            raise CodingAuthorizationDenied("file_change_preview_unavailable") from None
+        return {
+            "proposal_id": proposal_id,
+            "repository_id": proposal["repository_id"],
+            "base_commit": proposal["base_commit"],
+            "patch_sha256": proposal["patch_sha256"],
+            "status": proposal["status"],
+            "path": relative_path,
+            "operation": operation["operation"],
+            "before_content": before,
+            "after_content": after,
+        }
+
     def list(self, actor: str, workspace: str, repository_id: str,
              limit: int = 20) -> list[dict[str, object]]:
         self._require_proposal(actor, workspace, repository_id)

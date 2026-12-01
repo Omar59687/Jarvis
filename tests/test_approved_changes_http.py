@@ -106,6 +106,16 @@ class ApprovedFileChangeHttpTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertIn("VALUE = 2", json.loads(body)["diff"])
         status, _, body = self.request(
+            "GET", f"{API_PREFIX}/coding/file-changes/{proposal['id']}/preview?path=other.py")
+        self.assertEqual(status, 404, body)
+        status, _, body = self.request(
+            "GET", f"{API_PREFIX}/coding/file-changes/{proposal['id']}/preview?path=main.py")
+        self.assertEqual(status, 200, body)
+        preview = json.loads(body)
+        self.assertEqual(preview["before_content"], "VALUE = 1\\n")
+        self.assertEqual(preview["after_content"], "VALUE = 2\\n")
+        self.assertEqual(preview["patch_sha256"], proposal["patch_sha256"])
+        status, _, body = self.request(
             "POST", f"{API_PREFIX}/coding/file-changes/{proposal['id']}/approve",
             {"patch_sha256": proposal["patch_sha256"], "confirmed": True})
         self.assertEqual(status, 200, body)

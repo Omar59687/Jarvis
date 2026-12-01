@@ -1,0 +1,8 @@
+.gitignore
+.vscode/**
+src/**
+**/*.test.ts
+out/**/*.test.js
+tsconfig.json
+package-lock.json
+node_modules/**

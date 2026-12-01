@@ -525,6 +525,88 @@ class AcceptanceMemoryProposalRegressionTests(unittest.TestCase):
         status, _, body = self.request("GET", f"{API_PREFIX}/memory-candidates")
         self.assertEqual(json.loads(body)["candidates"], [])
 
+    def test_general_and_selected_code_chat_modes_work_with_active_workspace_while_evidence_abstains(self):
+        # Create an authorized workspace with no documents or memories (like an M11-B code-only workspace)
+        self.db.create_workspace("Empty Code WS", WorkspaceKind.PROJECT, "jarvis-acceptance-owner", "ws-empty-code")
+        status, _, _ = self.request("PUT", f"{API_PREFIX}/session/workspace", {"workspace_id": "ws-empty-code"})
+        self.assertEqual(status, 200)
+
+        # 1. Default evidence mode (omitted mode) still deterministically abstains without calling the model
+        calls_before = len(self.provider.calls)
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "Hello Jarvis! Introduce yourself in two sentences.",
+        })
+        self.assertEqual(status, 200)
+        ev_payload = json.loads(body)
+        self.assertTrue(ev_payload["abstained"])
+        self.assertEqual(len(self.provider.calls), calls_before)
+
+        # 2. Explicit general mode reaches the model via General Chat contract even with workspace selected
+        self.provider.text = "Hello! I am Jarvis, your local assistant."
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "mode": "general",
+            "message": "Hello Jarvis! Introduce yourself in two sentences.",
+        })
+        self.assertEqual(status, 200)
+        gen_payload = json.loads(body)
+        self.assertEqual(gen_payload["mode"], "general")
+        self.assertEqual(gen_payload["reply"], "Hello! I am Jarvis, your local assistant.")
+        self.assertEqual(len(self.provider.calls), calls_before + 1)
+
+        # 3. Explicit selected_code mode reaches the model with bounded untrusted selected_context
+        self.provider.text = "calculate_total returns the sum of integer values."
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "mode": "selected_code",
+            "message": "Explain this explicitly selected code.",
+            "selected_context": {
+                "relative_path": "src/math_utils.py",
+                "start_line": 1,
+                "end_line": 3,
+                "code": "def calculate_total(values):\n    return sum(values)\n",
+            },
+        })
+        self.assertEqual(status, 200)
+        code_payload = json.loads(body)
+        self.assertEqual(code_payload["mode"], "selected_code")
+        self.assertIn("calculate_total", code_payload["reply"])
+        self.assertEqual(len(self.provider.calls), calls_before + 2)
+        self.assertIn("src/math_utils.py", self.provider.calls[-1][0])
+
+        # 4. Path traversal in selected_context is rejected with 400
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "mode": "selected_code",
+            "message": "Explain this.",
+            "selected_context": {
+                "relative_path": "../secret.py",
+                "start_line": 1,
+                "end_line": 2,
+                "code": "x = 1",
+            },
+        })
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body), {"error": "invalid_request"})
+
+        # 5. Selected-code mode permits payloads > 4 KiB up to 24 KiB, while non-selected-code enforces 4 KiB
+        self.provider.text = "Long selected code explained."
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "mode": "selected_code",
+            "message": "Explain this.",
+            "selected_context": {
+                "relative_path": "src/big.py",
+                "start_line": 1,
+                "end_line": 200,
+                "code": "x = 1\n" * 1000,
+            },
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["mode"], "selected_code")
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "mode": "general",
+            "message": "x" * 5000,
+        })
+        self.assertEqual(status, 413)
+        self.assertEqual(json.loads(body), {"error": "request_too_large"})
+
 
 if __name__ == "__main__":
     unittest.main()
