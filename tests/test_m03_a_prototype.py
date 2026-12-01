@@ -91,7 +91,10 @@ class M03APrototypeTests(unittest.TestCase):
 
     def test_no_private_or_mutating_api_and_no_cors_preflight(self) -> None:
         for path in ("/api/session", "/api/workspaces", "/api/search", "/api/chat"):
-            request = Request(self.base_url + path, data=b"{}", method="POST",
+            # The handler rejects the method without consuming a request body.
+            # Sending one can race the intentional Connection: close response
+            # on Windows and make urllib report a transport abort instead.
+            request = Request(self.base_url + path, method="POST",
                               headers={"Origin": "https://attacker.example"})
             with self.subTest(path=path), self.assertRaises(HTTPError) as caught:
                 urlopen(request, timeout=2)
