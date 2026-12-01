@@ -1,0 +1,2 @@
+# Evaluation skill manifests hash exact canonical bytes; do not convert line endings.
+eval/skills/m11/** -text

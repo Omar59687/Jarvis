@@ -1,14 +1,19 @@
 from __future__ import annotations
 
-import threading
 import json
+import shutil
+import subprocess
+import tempfile
+import threading
 import unittest
+from pathlib import Path
 
 from eval.m11_experiment import (
     AgentBudget,
     BUDGET,
     CompactDiagnosticDecision,
     LogicalAgentDispatcher,
+    SKILL_ROOT,
     activate_skills,
 )
 from jarvis_core.diagnostic_evidence import DiagnosticEvidenceSelector
@@ -50,6 +55,52 @@ class M11ExperimentTests(unittest.TestCase):
         self.assertFalse(any(skill.reference for skill in skills))
         with self.assertRaises(ValueError):
             activate_skills("debug failure", root="eval/skills/does-not-exist")
+
+    def test_skill_integrity_survives_autocrlf_enabled_git_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            skill_root = repository / "eval" / "skills" / "m11"
+            skill_root.parent.mkdir(parents=True)
+            shutil.copytree(SKILL_ROOT, skill_root)
+            (repository / ".gitattributes").write_text(
+                "eval/skills/m11/** -text\n", encoding="utf-8"
+            )
+            expected_bytes = {
+                path.relative_to(repository): path.read_bytes()
+                for path in skill_root.rglob("*") if path.is_file()
+            }
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args], cwd=repository, check=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+
+            git("init", "--quiet")
+            git("config", "user.name", "Jarvis test")
+            git("config", "user.email", "jarvis-test@example.invalid")
+            git("add", ".gitattributes", "eval/skills/m11")
+            git("commit", "--quiet", "-m", "skill checkout fixture")
+
+            for relative_path in expected_bytes:
+                (repository / relative_path).unlink()
+            git("-c", "core.autocrlf=true", "checkout-index", "--all", "--force")
+
+            for relative_path, expected in expected_bytes.items():
+                self.assertEqual((repository / relative_path).read_bytes(), expected)
+            activated = activate_skills(
+                "Diagnose workflow failure using source evidence", root=skill_root
+            )
+            self.assertEqual(len(activated), 2)
+
+    def test_skill_integrity_rejects_tampered_skill_content(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            skill_root = Path(temporary) / "m11"
+            shutil.copytree(SKILL_ROOT, skill_root)
+            tampered = skill_root / "systematic-debugging" / "SKILL.md"
+            tampered.write_bytes(tampered.read_bytes() + b"\nTampered content.\n")
+            with self.assertRaisesRegex(ValueError, "skill integrity check failed"):
+                activate_skills("debug failure", root=skill_root)
 
     def test_compact_decision_maps_ordinal_not_internal_finding_ids(self):
         selection, bundle = selection_and_bundle()
