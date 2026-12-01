@@ -1,0 +1,52 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { boundedContext, JarvisApi, validateBackendUrl, validateCitation } from "./api";
+
+test("only numeric loopback HTTP endpoints are accepted", () => {
+  assert.equal(validateBackendUrl("http://127.0.0.1:8765"), "http://127.0.0.1:8765");
+  assert.equal(validateBackendUrl("http://[::1]:8765"), "http://[::1]:8765");
+  for (const url of ["http://localhost:8765", "https://127.0.0.1", "http://127.0.0.2", "http://127.0.0.1/x", "http://user@127.0.0.1"]) {
+    assert.throws(() => validateBackendUrl(url));
+  }
+});
+
+test("authenticated writes carry session cookie and CSRF; caller identity is never added", async () => {
+  let observed: RequestInit | undefined;
+  const api = new JarvisApi("http://127.0.0.1:8765", { cookie: "jarvis_local_session=opaque", csrf: "csrf" },
+    async (_input, init) => { observed = init; return new Response("{}", { status: 200 }); });
+  await api.request("/api/v1/session/workspace", { method: "PUT", body: { workspace_id: "authorized" } });
+  const headers = observed!.headers as Record<string, string>;
+  assert.equal(headers.Cookie, "jarvis_local_session=opaque");
+  assert.equal(headers["X-Jarvis-CSRF"], "csrf");
+  assert.equal(headers.Origin, "http://127.0.0.1:8765");
+  assert.deepEqual(JSON.parse(String(observed!.body)), { workspace_id: "authorized" });
+});
+
+test("redirects and cross-workspace endpoint paths are rejected; abort propagates", async () => {
+  const api = new JarvisApi("http://127.0.0.1:8765", undefined, async () => { throw new TypeError("redirect"); });
+  await assert.rejects(api.request("/api/v1/workspaces"), /disconnected/);
+  await assert.rejects(api.request("/api/v1/other-workspace/data"), /Unsupported/);
+  const abort = new AbortController(); abort.abort();
+  const aborting = new JarvisApi("http://127.0.0.1:8765", undefined,
+    async () => { const e = new Error("aborted"); e.name = "AbortError"; throw e; });
+  await assert.rejects(aborting.request("/api/v1/chat", { signal: abort.signal }), { name: "AbortError" });
+});
+
+test("selected context is bounded by configured limit and hard cap", () => {
+  assert.equal(boundedContext("x".repeat(30_000), 5000).length, 5000);
+  assert.equal(boundedContext("x".repeat(30_000), 50_000).length, 20_000);
+  assert.equal(boundedContext("x".repeat(30_000), 500).length, 500);
+});
+
+test("source citations require normalized repository-relative paths and valid lines", () => {
+  assert.equal(validateCitation({ relative_path: "src/file.py", start_line: 4, end_line: 6, excerpt: "x" }), true);
+  assert.equal(validateCitation({ relative_path: "../secret", start_line: 1, end_line: 2 }), false);
+  assert.equal(validateCitation({ relative_path: "C:/secret", start_line: 1, end_line: 2 }), false);
+  assert.equal(validateCitation({ relative_path: "src/file.py", start_line: 0, end_line: 2 }), false);
+});
+
+test("malformed or untrusted response bodies are not treated as success", async () => {
+  const api = new JarvisApi("http://127.0.0.1:8765", undefined,
+    async () => new Response("<script>bad</script>", { status: 200 }));
+  await assert.rejects(api.request("/api/v1/chat"), /invalid response/);
+});

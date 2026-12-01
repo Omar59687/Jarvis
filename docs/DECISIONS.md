@@ -505,3 +505,11 @@ security gates. See [M11-A limited-scope closure](M11A_CLOSURE.md).
 **Live acceptance update (2026-11-29):** Owner GitHub App authorization is confirmed for `Omar59687`; Windows Credential Manager retrieval and read-only core-service operations against `Omar59687/Jarvis` passed. The Actions log receiver is allowlisted only at the exact official `results-receiver.actions.githubusercontent.com` hostname, in addition to validated Azure Blob subdomains. See [M11-A live acceptance](M11_A_GITHUB.md) for measured results and the transport regression.
 
 **Open:** Controlled restart, Windows Credential Manager persistence, authenticated HTTP reads, workflow-log retrieval, permission isolation, and HTTP 423 are confirmed. The general diagnostic evidence/claim-validation repair and full regressions pass. Live Qwen revalidation and the frozen eight-case set are pending because current RAM admission failed closed at 1,640 MiB free against a 4,630 MiB load reserve/floor; no inference process was started. See [M11-A live acceptance](M11_A_GITHUB.md). Discussion-specific GraphQL is not included. Independent human security review remains required before any production execution activation.
+
+### M11-B VS Code integration (2026-12-01)
+
+**Confirmed:** Use a TypeScript VS Code extension, distributed privately as a VSIX, as a client of the existing Python backend. Reuse backend authentication, workspace authorization, chat, developer-intelligence, GitHub and review-proposal contracts. No duplicate model runtime, server, repository index, or authority is introduced.
+
+**Implemented (bounded slice):** Activity-bar sidebar, secure paired session in VS Code SecretStorage, explicit authorized workspace selection, chat, explicit selected-text commands, bounded registered-repository search, cancellation, loopback-only transport, Workspace Trust checks, strict webview CSP/message checks, pinned build dependencies, and Windows/Ubuntu CI.
+
+**Open:** Live owner acceptance; native proposal diff/application and source-citation navigation. The extension does not provide a route around registration or permission checks. Production execution remains HTTP 423 and M11-A workflow diagnosis remains HTTP 503.

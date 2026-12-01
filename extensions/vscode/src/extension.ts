@@ -1,0 +1,200 @@
+import * as vscode from "vscode";
+import { boundedContext, JarvisApi, Reply, Session, validateBackendUrl, validateCitation, Workspace } from "./api";
+
+const SECRET_KEY = "jarvis.session.v1";
+
+export function activate(context: vscode.ExtensionContext): void {
+  const api = createApi(context);
+  const provider = new SidebarProvider(context, api);
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider("jarvis.sidebar", provider, { webviewOptions: { retainContextWhenHidden: true } }),
+    vscode.commands.registerCommand("jarvis.pair", () => pair(context, api, provider)),
+    vscode.commands.registerCommand("jarvis.selectWorkspace", () => selectWorkspace(api, provider)),
+    vscode.commands.registerCommand("jarvis.explainSelection", () => explain(api, "Explain this explicitly selected code. Use only the provided context; cite source lines when available.")),
+    vscode.commands.registerCommand("jarvis.askJarvis", () => explain(api)),
+    vscode.commands.registerCommand("jarvis.searchRepository", () => searchRepository(api)),
+    vscode.commands.registerCommand("jarvis.browseGithub", () => browseGithub(api)),
+    vscode.commands.registerCommand("jarvis.cancel", () => provider.cancel()),
+    vscode.commands.registerCommand("jarvis.disconnect", () => disconnect(context, api, provider)),
+  );
+}
+
+function createApi(context: vscode.ExtensionContext): JarvisApi {
+  const base = validateBackendUrl(vscode.workspace.getConfiguration("jarvis").get("backendUrl", "http://127.0.0.1:8765"));
+  const api = new JarvisApi(base);
+  void context.secrets.get(SECRET_KEY).then(value => {
+    if (!value) return;
+    try {
+      const session = JSON.parse(value) as Session;
+      if (typeof session.cookie === "string" && typeof session.csrf === "string") api.setSession(session);
+    } catch { void context.secrets.delete(SECRET_KEY); }
+  });
+  return api;
+}
+
+async function pair(context: vscode.ExtensionContext, api: JarvisApi, provider: SidebarProvider): Promise<void> {
+  const backend = await api.request<{ status?: string }>("/health").catch(() => undefined);
+  if (!backend || backend.status !== "ok") { provider.notice("Jarvis backend is disconnected."); return; }
+  const code = await vscode.window.showInputBox({ prompt: "Enter the one-time pairing code shown by your running Jarvis backend", password: true, ignoreFocusOut: true, validateInput: v => v.trim().length > 0 && v.length <= 256 ? undefined : "Enter a valid pairing code." });
+  if (!code) return;
+  try {
+    const session = await api.pair(code.trim());
+    api.setSession(session);
+    await context.secrets.store(SECRET_KEY, JSON.stringify(session));
+    provider.notice("Paired securely with Jarvis.");
+    await provider.refresh();
+  } catch (e) { provider.notice(errorText(e)); }
+}
+
+async function disconnect(context: vscode.ExtensionContext, api: JarvisApi, provider: SidebarProvider): Promise<void> {
+  try {
+    if (api.getSession()) await api.request("/api/v1/session", { method: "DELETE" });
+    provider.notice("Jarvis session revoked.");
+  } catch (e) { provider.notice(`Local credentials cleared; backend revocation could not be confirmed: ${errorText(e)}`); }
+  finally { api.setSession(undefined); await context.secrets.delete(SECRET_KEY); }
+}
+
+async function selectWorkspace(api: JarvisApi, provider: SidebarProvider): Promise<void> {
+  if (!vscode.workspace.isTrusted) { provider.notice("Trust this VS Code workspace before selecting a Jarvis workspace."); return; }
+  try {
+    const result = await api.request<{ workspaces: Workspace[] }>("/api/v1/workspaces");
+    const rows = Array.isArray(result.workspaces) ? result.workspaces : [];
+    if (!rows.length) { provider.notice("No workspaces are authorized for this paired principal."); return; }
+    const picked = await vscode.window.showQuickPick(rows.map(w => ({ label: w.name, description: w.kind, detail: w.id })), { placeHolder: "Select an authorized Jarvis workspace" });
+    if (!picked) return;
+    await api.request("/api/v1/session/workspace", { method: "PUT", body: { workspace_id: picked.detail } });
+    provider.notice(`Selected authorized workspace: ${picked.label}`);
+    await provider.refresh();
+  } catch (e) { provider.notice(errorText(e)); }
+}
+
+async function explain(api: JarvisApi, instruction?: string): Promise<void> {
+  if (!vscode.workspace.isTrusted) { void vscode.window.showWarningMessage("Trust this VS Code workspace before sending selected source to Jarvis."); return; }
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || editor.selection.isEmpty) { void vscode.window.showInformationMessage("Select code first; Jarvis never uploads the entire file automatically."); return; }
+  const cap = vscode.workspace.getConfiguration("jarvis").get<number>("maxContextCharacters", 12000);
+  const relative = vscode.workspace.asRelativePath(editor.document.uri, false);
+  const question = instruction ?? await vscode.window.showInputBox({ prompt: "Ask Jarvis about the selected text", placeHolder: "What would you like to know?", ignoreFocusOut: true, validateInput: v => v.length <= 500 ? undefined : "Keep the question under 500 characters." });
+  if (!question) return;
+  const header = `${question.trim().slice(0, 500)}\nSelected ${relative}:${editor.selection.start.line + 1}-${editor.selection.end.line + 1}\n`;
+  const selectionBudget = Math.max(0, Math.min(cap, 1000 - header.length - 1));
+  if (!selectionBudget) { void vscode.window.showWarningMessage("The selected file path and question leave no room in Jarvis's bounded chat request."); return; }
+  const selected = boundedContext(editor.document.getText(editor.selection), selectionBudget);
+  const message = `${header}${selected}`;
+  const apiBase = api;
+  const controller = new AbortController();
+  try {
+    const result = await apiBase.request<Reply>("/api/v1/chat", { method: "POST", body: { message }, signal: controller.signal });
+    void vscode.window.showInformationMessage(result.reply.slice(0, 1000), "Open Answer").then(choice => {
+      if (choice === "Open Answer") void vscode.workspace.openTextDocument({ content: formatReply(result), language: "markdown" }).then(vscode.window.showTextDocument);
+    });
+  } catch (e) { void vscode.window.showErrorMessage(errorText(e)); }
+}
+
+async function searchRepository(api: JarvisApi): Promise<void> {
+  if (!vscode.workspace.isTrusted) { void vscode.window.showWarningMessage("Workspace Trust is required."); return; }
+  try {
+    const response = await api.request<{ repositories: Array<{ id: string; name: string }> }>("/api/v1/developer/repositories");
+    const repos = Array.isArray(response.repositories) ? response.repositories : [];
+    if (!repos.length) { void vscode.window.showInformationMessage("No authorized, registered repositories in the selected Jarvis workspace."); return; }
+    const selected = await vscode.window.showQuickPick(repos.map(r => ({ label: r.name, description: r.id })), { placeHolder: "Select an authorized registered repository" });
+    if (!selected) return;
+    const query = await vscode.window.showInputBox({ prompt: "Search indexed repository evidence", placeHolder: "Search terms", ignoreFocusOut: true });
+    if (!query?.trim()) return;
+    const results = await api.request<{ results: Array<{ relative_path: string; start_line: number; end_line: number; excerpt: string }> }>(`/api/v1/developer/repositories/${encodeURIComponent(selected.description!)}/files?q=${encodeURIComponent(query.trim())}`);
+    const lines = (results.results ?? []).map(r => `${r.relative_path}:${r.start_line}-${r.end_line}\n${r.excerpt}`);
+    const doc = await vscode.workspace.openTextDocument({ content: lines.join("\n\n---\n\n") || "No source-grounded matches.", language: "markdown" });
+    void vscode.window.showTextDocument(doc);
+  } catch (e) { void vscode.window.showErrorMessage(errorText(e)); }
+}
+
+async function browseGithub(api: JarvisApi): Promise<void> {
+  if (!vscode.workspace.isTrusted) { void vscode.window.showWarningMessage("Workspace Trust is required."); return; }
+  try {
+    const response = await api.request<{ repositories: Array<{ id: number; full_name: string; private: boolean }> }>("/api/v1/github/repositories");
+    const repos = Array.isArray(response.repositories) ? response.repositories : [];
+    const selected = await vscode.window.showQuickPick(repos.map(r => ({ label: r.full_name, description: `ID ${r.id}${r.private ? " · private" : ""}`, id: r.id })), { placeHolder: "Select an authorized GitHub repository (read-only)" });
+    if (!selected) return;
+    const kind = await vscode.window.showQuickPick([
+      { label: "Pull requests", route: "pulls", key: "pull_requests" },
+      { label: "Issues", route: "issues", key: "issues" },
+      { label: "Commits", route: "commits", key: "commits" },
+      { label: "Branches", route: "branches", key: "branches" },
+      { label: "CI workflow runs", route: "actions/runs", key: "workflow_runs" },
+      { label: "CI check runs for a commit", route: "checks", key: "check_runs" },
+      { label: "Repository metadata", route: "", key: "" },
+    ], { placeHolder: "Choose read-only evidence" });
+    if (!kind) return;
+    let route = kind.route;
+    if (route === "checks") {
+      const sha = await vscode.window.showInputBox({ prompt: "Enter a commit SHA", validateInput: v => /^[0-9a-f]{40,64}$/i.test(v) ? undefined : "Enter a 40–64 character commit SHA." });
+      if (!sha) return;
+      route = `checks/${sha}`;
+    }
+    const data = await api.request<Record<string, unknown>>(`/api/v1/github/repositories/${selected.id}${route ? `/${route}` : ""}`);
+    const items = kind.key ? data[kind.key] : data;
+    const doc = await vscode.workspace.openTextDocument({ content: JSON.stringify(items, null, 2).slice(0, 100_000), language: "json" });
+    void vscode.window.showTextDocument(doc, { preview: true });
+  } catch (e) { void vscode.window.showErrorMessage(errorText(e)); }
+}
+
+function formatReply(result: Reply): string {
+  const refs = (Array.isArray(result.citations) ? result.citations : []).filter(validateCitation).map(c => `- \`${c.relative_path}:${c.start_line}-${c.end_line}\`${c.excerpt ? `\n\n  > ${c.excerpt.replace(/\n/g, "\n  > ")}` : ""}`).join("\n");
+  return `${result.reply}${refs ? `\n\n### Sources\n${refs}` : ""}`;
+}
+
+function errorText(error: unknown): string { return error instanceof Error ? error.message : "Jarvis request failed."; }
+
+class SidebarProvider implements vscode.WebviewViewProvider {
+  private view?: vscode.WebviewView;
+  private controller?: AbortController;
+  constructor(private readonly context: vscode.ExtensionContext, private readonly api: JarvisApi) {}
+  resolveWebviewView(view: vscode.WebviewView): void {
+    this.view = view;
+    view.webview.options = { enableScripts: true, localResourceRoots: [] };
+    view.webview.html = this.html(view.webview);
+    view.webview.onDidReceiveMessage((message: unknown) => { void this.onMessage(message); }, undefined, this.context.subscriptions);
+    void this.refresh();
+  }
+  notice(text: string): void { void this.view?.webview.postMessage({ type: "status", text: safeText(text) }); }
+  cancel(): void { this.controller?.abort(); this.controller = undefined; this.notice("Request cancelled."); }
+  async refresh(): Promise<void> {
+    if (!this.view) return;
+    try {
+      const health = await this.api.request<{ status?: string }>("/health");
+      const session = await this.api.request<{ authenticated?: boolean; active_workspace_id?: string }>("/api/v1/session");
+      this.notice(`Connected${session.authenticated ? ` · paired${session.active_workspace_id ? " · workspace selected" : " · select a workspace"}` : " · pair required"}`);
+      if (health.status !== "ok") this.notice("Jarvis backend is unavailable.");
+    } catch (e) { this.notice(errorText(e)); }
+  }
+  private async onMessage(message: unknown): Promise<void> {
+    if (!message || typeof message !== "object") return;
+    const value = message as Record<string, unknown>;
+    if (value.type === "pair" && Object.keys(value).length === 1) return pair(this.context, this.api, this);
+    if (value.type === "disconnect" && Object.keys(value).length === 1) return disconnect(this.context, this.api, this);
+    if (value.type === "workspace" && Object.keys(value).length === 1) return selectWorkspace(this.api, this);
+    if (value.type === "cancel" && Object.keys(value).length === 1) { this.cancel(); return; }
+    if (value.type !== "chat" || Object.keys(value).some(k => !["type", "text"].includes(k)) || typeof value.text !== "string" || !value.text.trim() || value.text.length > 2000) {
+      this.notice("Rejected invalid sidebar message."); return;
+    }
+    if (!vscode.workspace.isTrusted) { this.notice("Workspace Trust is required."); return; }
+    this.controller?.abort();
+    const controller = this.controller = new AbortController();
+    this.notice("Jarvis is thinking…");
+    try {
+      const result = await this.api.request<Reply>("/api/v1/chat", { method: "POST", body: { message: value.text.trim() }, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      await this.view?.webview.postMessage({ type: "answer", text: safeText(formatReply(result)) });
+    } catch (e) { if (!controller.signal.aborted) this.notice(errorText(e)); }
+    finally { if (this.controller === controller) this.controller = undefined; }
+  }
+  private html(webview: vscode.Webview): string {
+    const nonce = cryptoNonce();
+    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font:var(--vscode-font-size) var(--vscode-font-family);color:var(--vscode-foreground);padding:8px}textarea{width:100%;box-sizing:border-box;min-height:90px}button{margin:4px 4px 4px 0}.answer{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:12px}</style></head><body><div id="status" role="status">Checking Jarvis…</div><button id="pair">Pair</button><button id="workspace">Select workspace</button><button id="disconnect">Disconnect</button><textarea id="input" maxlength="2000" aria-label="Message to Jarvis" placeholder="Ask Jarvis…"></textarea><button id="send">Send</button><button id="cancel">Cancel</button><div id="answer" class="answer" aria-live="polite"></div><script nonce="${nonce}">const vscode=acquireVsCodeApi();const status=document.getElementById('status'),answer=document.getElementById('answer'),input=document.getElementById('input');document.getElementById('pair').onclick=()=>vscode.postMessage({type:'pair'});document.getElementById('workspace').onclick=()=>vscode.postMessage({type:'workspace'});document.getElementById('disconnect').onclick=()=>vscode.postMessage({type:'disconnect'});document.getElementById('send').onclick=()=>vscode.postMessage({type:'chat',text:input.value});document.getElementById('cancel').onclick=()=>vscode.postMessage({type:'cancel'});window.addEventListener('message',e=>{const m=e.data;if(!m||typeof m!=='object')return;if(m.type==='status'&&typeof m.text==='string')status.textContent=m.text;if(m.type==='answer'&&typeof m.text==='string')answer.textContent=m.text});</script></body></html>`;
+  }
+}
+
+function safeText(value: string): string { return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").slice(0, 20_000); }
+function cryptoNonce(): string { return require("node:crypto").randomBytes(18).toString("base64"); }
+
+export function deactivate(): void {}
