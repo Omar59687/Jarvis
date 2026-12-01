@@ -79,18 +79,30 @@ async function explain(api: JarvisApi, instruction?: string): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor || editor.selection.isEmpty) { void vscode.window.showInformationMessage("Select code first; Jarvis never uploads the entire file automatically."); return; }
   const cap = vscode.workspace.getConfiguration("jarvis").get<number>("maxContextCharacters", 12000);
-  const relative = vscode.workspace.asRelativePath(editor.document.uri, false);
+  const relative = vscode.workspace.asRelativePath(editor.document.uri, false).replace(/\\/g, "/");
+  const fallbackName = relative.split("/").pop() || "selection.txt";
+  const safePath = isSafeRepositoryPath(relative) ? relative : (isSafeRepositoryPath(fallbackName) ? fallbackName : "selection.txt");
   const question = instruction ?? await vscode.window.showInputBox({ prompt: "Ask Jarvis about the selected text", placeHolder: "What would you like to know?", ignoreFocusOut: true, validateInput: v => v.length <= 500 ? undefined : "Keep the question under 500 characters." });
   if (!question) return;
-  const header = `${question.trim().slice(0, 500)}\nSelected ${relative}:${editor.selection.start.line + 1}-${editor.selection.end.line + 1}\n`;
-  const selectionBudget = Math.max(0, Math.min(cap, 1000 - header.length - 1));
-  if (!selectionBudget) { void vscode.window.showWarningMessage("The selected file path and question leave no room in Jarvis's bounded chat request."); return; }
-  const selected = boundedContext(editor.document.getText(editor.selection), selectionBudget);
-  const message = `${header}${selected}`;
+  const selected = boundedContext(editor.document.getText(editor.selection), Math.min(cap, 12000));
+  if (!selected.trim()) { void vscode.window.showInformationMessage("Select non-empty code first; Jarvis never uploads the entire file automatically."); return; }
   const apiBase = api;
   const controller = new AbortController();
   try {
-    const result = await apiBase.request<Reply>("/api/v1/chat", { method: "POST", body: { message }, signal: controller.signal });
+    const result = await apiBase.request<Reply>("/api/v1/chat", {
+      method: "POST",
+      body: {
+        mode: "selected_code",
+        message: question.trim().slice(0, 500),
+        selected_context: {
+          relative_path: safePath,
+          start_line: editor.selection.start.line + 1,
+          end_line: editor.selection.end.line + 1,
+          code: selected,
+        },
+      },
+      signal: controller.signal,
+    });
     void vscode.window.showInformationMessage(result.reply.slice(0, 1000), "Open Answer").then(choice => {
       if (choice === "Open Answer") void vscode.workspace.openTextDocument({ content: formatReply(result), language: "markdown" }).then(vscode.window.showTextDocument);
     });
@@ -173,7 +185,7 @@ async function proposeChange(api: JarvisApi, previews: ProposalPreviewProvider):
   if (!vscode.workspace.isTrusted) { void vscode.window.showWarningMessage("Workspace Trust is required."); return; }
   const editor = vscode.window.activeTextEditor;
   if (!editor || editor.selection.isEmpty) { void vscode.window.showInformationMessage("Select code before proposing a repository change."); return; }
-  const pathGuess = vscode.workspace.asRelativePath(editor.document.uri, false);
+  const pathGuess = vscode.workspace.asRelativePath(editor.document.uri, false).replace(/\\/g, "/");
   const repos = await api.request<{ repositories: Array<{ id: string; name: string }> }>("/api/v1/developer/repositories").catch(e => {
     void vscode.window.showErrorMessage(errorText(e)); return undefined;
   });
@@ -314,7 +326,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     if (value.type === "disconnect" && Object.keys(value).length === 1) return disconnect(this.context, this.api, this);
     if (value.type === "workspace" && Object.keys(value).length === 1) return selectWorkspace(this.api, this);
     if (value.type === "cancel" && Object.keys(value).length === 1) { this.cancel(); return; }
-    if (value.type !== "chat" || Object.keys(value).some(k => !["type", "text"].includes(k)) || typeof value.text !== "string" || !value.text.trim() || value.text.length > 2000) {
+    if (value.type !== "chat" || Object.keys(value).some(k => !["type", "text"].includes(k)) || typeof value.text !== "string" || !value.text.trim() || value.text.length > 1000) {
       this.notice("Rejected invalid sidebar message."); return;
     }
     if (!vscode.workspace.isTrusted) { this.notice("Workspace Trust is required."); return; }
@@ -322,7 +334,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     const controller = this.controller = new AbortController();
     this.notice("Jarvis is thinking…");
     try {
-      const result = await this.api.request<Reply>("/api/v1/chat", { method: "POST", body: { message: value.text.trim() }, signal: controller.signal });
+      const result = await this.api.request<Reply>("/api/v1/chat", { method: "POST", body: { mode: "general", message: value.text.trim() }, signal: controller.signal });
       if (controller.signal.aborted) return;
       await this.view?.webview.postMessage({ type: "answer", text: safeText(formatReply(result)) });
       this.notice("Ready.");
@@ -331,7 +343,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
   }
   private html(webview: vscode.Webview): string {
     const nonce = cryptoNonce();
-    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';"><meta name="viewport" content="width=device-width,initial-scale=1"><style nonce="${nonce}">body{font:var(--vscode-font-size) var(--vscode-font-family);color:var(--vscode-foreground);padding:8px}textarea{width:100%;box-sizing:border-box;min-height:90px}button{margin:4px 4px 4px 0}.answer{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:12px}</style></head><body><div id="status" role="status">Checking Jarvis…</div><button id="pair">Pair</button><button id="workspace">Select workspace</button><button id="disconnect">Disconnect</button><textarea id="input" maxlength="2000" aria-label="Message to Jarvis" placeholder="Ask Jarvis…"></textarea><button id="send">Send</button><button id="cancel">Cancel</button><div id="answer" class="answer" aria-live="polite"></div><script nonce="${nonce}">const vscode=acquireVsCodeApi();const status=document.getElementById('status'),answer=document.getElementById('answer'),input=document.getElementById('input');document.getElementById('pair').onclick=()=>vscode.postMessage({type:'pair'});document.getElementById('workspace').onclick=()=>vscode.postMessage({type:'workspace'});document.getElementById('disconnect').onclick=()=>vscode.postMessage({type:'disconnect'});document.getElementById('send').onclick=()=>vscode.postMessage({type:'chat',text:input.value});document.getElementById('cancel').onclick=()=>vscode.postMessage({type:'cancel'});window.addEventListener('message',e=>{const m=e.data;if(!m||typeof m!=='object')return;if(m.type==='status'&&typeof m.text==='string')status.textContent=m.text;if(m.type==='answer'&&typeof m.text==='string')answer.textContent=m.text});</script></body></html>`;
+    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';"><meta name="viewport" content="width=device-width,initial-scale=1"><style nonce="${nonce}">body{font:var(--vscode-font-size) var(--vscode-font-family);color:var(--vscode-foreground);padding:8px}textarea{width:100%;box-sizing:border-box;min-height:90px}button{margin:4px 4px 4px 0}.answer{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:12px}</style></head><body><div id="status" role="status">Checking Jarvis…</div><button id="pair">Pair</button><button id="workspace">Select workspace</button><button id="disconnect">Disconnect</button><textarea id="input" maxlength="1000" aria-label="Message to Jarvis" placeholder="Ask Jarvis…"></textarea><button id="send">Send</button><button id="cancel">Cancel</button><div id="answer" class="answer" aria-live="polite"></div><script nonce="${nonce}">const vscode=acquireVsCodeApi();const status=document.getElementById('status'),answer=document.getElementById('answer'),input=document.getElementById('input');document.getElementById('pair').onclick=()=>vscode.postMessage({type:'pair'});document.getElementById('workspace').onclick=()=>vscode.postMessage({type:'workspace'});document.getElementById('disconnect').onclick=()=>vscode.postMessage({type:'disconnect'});document.getElementById('send').onclick=()=>vscode.postMessage({type:'chat',text:input.value});document.getElementById('cancel').onclick=()=>vscode.postMessage({type:'cancel'});window.addEventListener('message',e=>{const m=e.data;if(!m||typeof m!=='object')return;if(m.type==='status'&&typeof m.text==='string')status.textContent=m.text;if(m.type==='answer'&&typeof m.text==='string')answer.textContent=m.text});</script></body></html>`;
   }
 }
 

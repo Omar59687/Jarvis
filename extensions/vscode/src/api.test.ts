@@ -79,3 +79,12 @@ test("sidebar view is declared as a webview matching registerWebviewViewProvider
   const entry = readFileSync(join(root, "out", "extension.js"), "utf8");
   assert.match(entry, /registerWebviewViewProvider\("jarvis\.sidebar"/);
 });
+
+test("sidebar chat uses general mode, selection uses selected_code, repo Q&A uses developer chat", () => {
+  const root = join(__dirname, "..");
+  const entry = readFileSync(join(root, "out", "extension.js"), "utf8");
+  assert.match(entry, /mode:\s*"general"/);
+  assert.match(entry, /mode:\s*"selected_code"/);
+  assert.match(entry, /selected_context:\s*\{/);
+  assert.match(entry, /"\/api\/v1\/developer\/chat"/);
+});
