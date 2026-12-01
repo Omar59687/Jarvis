@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { boundedContext, JarvisApi, validateBackendUrl, validateCitation } from "./api";
 
 test("only numeric loopback HTTP endpoints are accepted", () => {
@@ -60,4 +62,20 @@ test("malformed or untrusted response bodies are not treated as success", async 
   const api = new JarvisApi("http://127.0.0.1:8765", undefined,
     async () => new Response("<script>bad</script>", { status: 200 }));
   await assert.rejects(api.request("/api/v1/chat", { method: "POST", body: { message: "x" } }), /invalid response/);
+});
+
+test("sidebar view is declared as a webview matching registerWebviewViewProvider", () => {
+  const root = join(__dirname, "..");
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+    main?: string;
+    activationEvents?: string[];
+    contributes?: { views?: { jarvis?: Array<{ id?: string; type?: string }> } };
+  };
+  const sidebar = manifest.contributes?.views?.jarvis?.find(v => v.id === "jarvis.sidebar");
+  assert.ok(sidebar, "jarvis.sidebar view contribution must exist");
+  assert.equal(sidebar.type, "webview");
+  assert.ok(manifest.activationEvents?.includes("onView:jarvis.sidebar"));
+  assert.equal(manifest.main, "./out/extension.js");
+  const entry = readFileSync(join(root, "out", "extension.js"), "utf8");
+  assert.match(entry, /registerWebviewViewProvider\("jarvis\.sidebar"/);
 });

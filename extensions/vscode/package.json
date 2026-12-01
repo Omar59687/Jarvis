@@ -45,6 +45,7 @@
     "views": {
       "jarvis": [
         {
+          "type": "webview",
           "id": "jarvis.sidebar",
           "name": "Assistant"
         }
