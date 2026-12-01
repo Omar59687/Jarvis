@@ -380,6 +380,44 @@ class RoutingContextValidationReasoningTests(unittest.TestCase):
         self.assertEqual(len(bad_provider.calls), 3)
         self.assertTrue(res2.stopped_by_budget)
 
+    def test_reasoning_cumulative_input_token_budget_stops_before_provider_call(self) -> None:
+        provider = ScriptedProvider(['{"answer": "unused"}'])
+        orchestrator = ReasoningOrchestrator(
+            provider,
+            budget=ReasoningBudget(max_inference_calls=3, max_context_chars=1_000,
+                                   max_output_tokens=128, max_cumulative_input_tokens=32),
+        )
+        result = orchestrator.run(
+            "A prompt that is intentionally larger than the shared cumulative input allowance",
+            expected_output=OutputStructure.JSON, required_json_keys={"answer"},
+        )
+        self.assertEqual(provider.calls, [])
+        self.assertTrue(result.stopped_by_budget)
+        self.assertEqual(result.cumulative_input_tokens_estimated, 0)
+
+    def test_reasoning_passes_remaining_deadline_to_timeout_aware_provider(self) -> None:
+        class TimeoutProvider:
+            timeout = 50.0
+
+            def __init__(self):
+                self.received_timeout = None
+
+            def generate(self, prompt, model, *, system_prompt=None, temperature=0.1,
+                         max_output_tokens=128, timeout=None):
+                self.received_timeout = timeout
+                return GenerationResult(model, "done", True)
+
+        provider = TimeoutProvider()
+        result = ReasoningOrchestrator(
+            provider, budget=ReasoningBudget(max_inference_calls=1, max_output_tokens=128,
+                                             max_elapsed_seconds=10.0,
+                                             require_bounded_provider_timeout=True),
+            clock=lambda: 1.0,
+        ).run("simple diagnostic")
+        self.assertEqual(result.inference_calls_used, 1)
+        self.assertGreater(provider.received_timeout, 9.8)
+        self.assertLessEqual(provider.received_timeout, 10.0)
+
     def test_answer_validator_checks_ast_without_execution_and_detects_invalid_citations(self) -> None:
         validator = AnswerValidator()
         rep = validator.validate(

@@ -29,6 +29,15 @@ from jarvis_core.intelligence_router import IntelligenceRouter, OutputStructure
 from jarvis_core.model_lifecycle import BionicLifecycleAdapter, ModelLifecycleCoordinator
 from jarvis_core.reasoning import ReasoningBudget, ReasoningOrchestrator
 from jarvis_core.developer import DeveloperRepositoryService, RepositoryError, StaleRepository
+from jarvis_core.github_auth import GitHubAppDeviceAuthorization, WindowsCredentialManager
+from jarvis_core.github_client import GitHubClient, GitHubError
+from jarvis_core.github_service import GitHubService
+from jarvis_core.diagnostic_evidence import (
+    DIAGNOSTIC_REQUIRED_JSON_KEYS,
+    DIAGNOSTIC_SYSTEM_PROMPT,
+    DiagnosticReportValidator,
+)
+from jarvis_core.context_intelligence import ContextCandidate
 from jarvis_core.approved_changes import ApprovedFileChangeService
 from jarvis_core.coding_agents import CodingAuthorizationDenied
 from jarvis_core.engineering_jobs import (
@@ -664,7 +673,9 @@ class LocalChatServer(ThreadingHTTPServer):
                  engineering_execution_enabled: bool = False,
                  engineering_backend_factory: Callable[[], object] | None = None,
                  engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None,
-                 model_lifecycle: ModelLifecycleCoordinator | None = None):
+                 model_lifecycle: ModelLifecycleCoordinator | None = None,
+                 github_app_client_id: str | None = None, github_client: GitHubClient | None = None,
+                 github_credentials=None):
         if actor_id is None:
             if database is not None or database_path is not None:
                 raise ValueError("database configuration requires an explicit actor ID")
@@ -711,6 +722,18 @@ class LocalChatServer(ThreadingHTTPServer):
         self.memory_service = MemoryService(configured_database, self.decision_key) if configured_database else None
         self.rag = DocumentRAG(self.search_index, generator) if configured_database else None
         self.developer = DeveloperRepositoryService(configured_database) if configured_database else None
+        self.github = None
+        if configured_database is not None:
+            client = github_client or GitHubClient()
+            credentials = github_credentials
+            authorization = None
+            if github_app_client_id:
+                if credentials is None:
+                    credentials = WindowsCredentialManager()
+                authorization = GitHubAppDeviceAuthorization(github_app_client_id, client)
+            if credentials is not None:
+                self.github = GitHubService(configured_database, self.developer, client,
+                                            credentials, authorization)
         self.engineering_jobs = (
             EngineeringJobService(
                 configured_database,
@@ -1046,6 +1069,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             return
         path, query = self._request_path()
         if query and not (path.startswith(f"{API_PREFIX}/developer/repositories")
+                          or path.startswith(f"{API_PREFIX}/github")
                           or self._is_task_route(path) or self._is_coding_change_route(path)):
             self._json(404, {"error": "not_found"})
             return
@@ -1127,6 +1151,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         if path.startswith(f"{API_PREFIX}/developer/repositories"):
             self._developer_get(path, query)
             return
+        if path.startswith(f"{API_PREFIX}/github"):
+            self._github_get(path, query)
+            return
         if path.startswith(f"{API_PREFIX}/engineering/jobs"):
             if self._reject_foreign_origin_if_present():
                 return
@@ -1184,6 +1211,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "not_found"})
                 return
             self._engineering_post(path)
+            return
+        if path.startswith(f"{API_PREFIX}/github"):
+            if query:
+                self._discard_bounded_request_body(8192)
+                self._json(404, {"error": "not_found"})
+                return
+            self._github_post(path)
             return
         if query:
             self._discard_bounded_request_body(post_body_limit)
@@ -1401,7 +1435,32 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             return
         try:
             if path == base:
-                if set(value) == {"repository_id", "request", "paths"}:
+                if set(value) in ({"repository_id", "request", "paths"},
+                                  {"repository_id", "request", "paths", "github_evidence"}):
+                    remote_evidence = None
+                    if "github_evidence" in value:
+                        selection = value["github_evidence"]
+                        github = self.server.github
+                        if (not isinstance(selection, dict)
+                                or set(selection) != {"github_repository_id", "kind", "identifier"}
+                                or type(selection.get("github_repository_id")) is not int
+                                or not isinstance(selection.get("kind"), str)
+                                or not isinstance(selection.get("identifier"), str)
+                                or github is None):
+                            raise ValueError("invalid GitHub evidence selection")
+                        if selection["kind"] == "workflow_run":
+                            self._json(503, {
+                                "error": "feature_unavailable",
+                                "feature": "github_failure_diagnosis",
+                            })
+                            return
+                        linked = next((item for item in github.linked_repositories(actor, workspace)
+                                       if item["local_repository_id"] == value["repository_id"]), None)
+                        if (linked is None or linked["github_repository_id"] != selection["github_repository_id"]):
+                            raise CodingAuthorizationDenied("github_repository_not_linked")
+                        remote_evidence = github.evidence(
+                            actor, workspace, selection["github_repository_id"],
+                            selection["kind"], selection["identifier"]).to_dict()
                     def context_is_current() -> bool:
                         current = self.server.sessions.resolve(session_id)
                         return bool(current is not None and current.actor_id == actor
@@ -1409,7 +1468,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     proposal = service.propose_from_local_model(
                         actor, workspace, value["repository_id"], value["request"],
                         value["paths"], self.server.generator, self.server.model,
-                        context_is_current=context_is_current)
+                        context_is_current=context_is_current, remote_evidence=remote_evidence)
                 elif set(value) == {"repository_id", "operations"}:
                     proposal = service.propose(actor, workspace,
                                                value["repository_id"], value["operations"])
@@ -1670,6 +1729,269 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(503, {"error": "engineering_service_unavailable"})
             return
         self._json(404, {"error": "not_found"})
+
+    def _github_get(self, path: str, query: str) -> None:
+        context = self._authenticated_workspace()
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.github
+        if service is None:
+            self._json(503, {"error": "github_not_configured"})
+            return
+        base = f"{API_PREFIX}/github"
+        try:
+            if path == f"{base}/status" and not query:
+                self._json(200, {"workspace_id": workspace, **service.status(actor, workspace)})
+                return
+            if path == f"{base}/repositories" and query in ("", "page=1"):
+                repositories = service.repositories_list(actor, workspace)
+                self._json(200, {"workspace_id": workspace,
+                                 "repositories": repositories,
+                                 "truncated": len(repositories) >= 1000})
+                return
+            if path == f"{base}/repository-links" and not query:
+                self._json(200, {"workspace_id": workspace,
+                                 "repositories": service.linked_repositories(actor, workspace)})
+                return
+            if path == f"{base}/local-context":
+                params = parse_qs(query, strict_parsing=True, max_num_fields=3)
+                if set(params) != {"local_repository_id", "q"} or any(len(v) != 1 for v in params.values()):
+                    raise ValueError("invalid_query")
+                self._json(200, service.local_context(actor, workspace,
+                    params["local_repository_id"][0], params["q"][0]))
+                return
+            pieces = path[len(base):].strip("/").split("/")
+            if pieces and pieces[0] == "repositories" and len(pieces) >= 2:
+                repo_id = int(pieces[1])
+                if len(pieces) == 2 and not query:
+                    self._json(200, service.metadata(actor, workspace, repo_id)); return
+                if len(pieces) == 3 and not query:
+                    if pieces[2] == "branches":
+                        items = service.branches(actor, workspace, repo_id)
+                        self._json(200, {"repository_id": repo_id, "branches": items,
+                                         "truncated": len(items) >= 1000}); return
+                    if pieces[2] == "commits":
+                        items = service.commits(actor, workspace, repo_id)
+                        self._json(200, {"repository_id": repo_id, "commits": items,
+                                         "truncated": len(items) >= 1000}); return
+                    if pieces[2] == "pulls":
+                        items = service.pull_requests(actor, workspace, repo_id)
+                        self._json(200, {"repository_id": repo_id, "pull_requests": items,
+                                         "truncated": len(items) >= 1000}); return
+                    if pieces[2] == "issues":
+                        items = service.issues(actor, workspace, repo_id)
+                        self._json(200, {"repository_id": repo_id, "issues": items,
+                                         "truncated": len(items) >= 1000}); return
+                if len(pieces) == 3 and pieces[2] == "commits" and query:
+                    params = parse_qs(query, strict_parsing=True, max_num_fields=1)
+                    if set(params) == {"ref"} and len(params["ref"]) == 1:
+                        self._json(200, service.commits(actor, workspace, repo_id, params["ref"][0])); return
+                if len(pieces) == 4 and pieces[2] == "commits" and not query:
+                    self._json(200, service.commit(actor, workspace, repo_id, pieces[3])); return
+                if len(pieces) == 4 and pieces[2] == "pulls":
+                    number = int(pieces[3])
+                    if not query:
+                        self._json(200, service.pull_request(actor, workspace, repo_id, number)); return
+                    if query == "view=files":
+                        self._json(200, {"files": service.pull_files(actor, workspace, repo_id, number)}); return
+                    if query == "view=diff":
+                        self._json(200, service.pull_diff(actor, workspace, repo_id, number)); return
+                if len(pieces) == 5 and pieces[2] == "issues" and pieces[4] == "comments" and not query:
+                    items = service.issue_comments(actor, workspace, repo_id, int(pieces[3]))
+                    self._json(200, {"comments": items, "truncated": len(items) >= 1000}); return
+                if len(pieces) == 4 and pieces[2] == "issues" and not query:
+                    self._json(200, service.issue(actor, workspace, repo_id, int(pieces[3]))); return
+                if len(pieces) == 4 and pieces[2] == "checks" and not query:
+                    self._json(200, service.check_runs(actor, workspace, repo_id, pieces[3])); return
+                if len(pieces) == 4 and pieces[2:4] == ["actions", "runs"]:
+                    params = parse_qs(query, strict_parsing=bool(query), max_num_fields=1)
+                    if set(params) - {"branch"} or len(params.get("branch", [""])) > 1:
+                        raise ValueError("invalid_query")
+                    items = service.workflow_runs(actor, workspace, repo_id, params.get("branch", [None])[0])
+                    self._json(200, {"workflow_runs": items, "truncated": len(items) >= 1000}); return
+                if len(pieces) == 6 and pieces[2:4] == ["actions", "runs"] and pieces[5] == "logs" and not query:
+                    self._json(200, service.workflow_log(actor, workspace, repo_id, int(pieces[4]))); return
+            self._json(404, {"error": "not_found"})
+        except AccessDenied:
+            self._json(404, {"error": "resource_unavailable"})
+        except GitHubError as exc:
+            status = 503
+            if exc.code in {"github_not_connected", "github_credential_unavailable", "github_credential_expired",
+                            "github_credential_revoked", "authorization_expired", "authorization_transaction_unavailable"}:
+                status = 401
+            elif exc.code in {"github_permission_or_rate_limited", "github_rate_limited"}:
+                status = 429 if exc.status == 429 or exc.retry_after is not None else 403
+            elif exc.status == 404:
+                status = 404
+            elif exc.code in {"authorization_pending"}:
+                status = 202
+            self._json(status, {"error": exc.code, **({"retry_after": exc.retry_after}
+                                                       if exc.retry_after is not None else {})})
+        except (ValueError, TypeError):
+            self._json(400, {"error": "invalid_request"})
+        except RepositoryError as exc:
+            self._json(409 if exc.code == "repository_index_stale" else 503, {"error": exc.code})
+        except Exception as exc:
+            LOGGER.warning("GitHub request failed (%s)", type(exc).__name__)
+            self._json(503, {"error": "github_unavailable"})
+
+    def _github_post(self, path: str) -> None:
+        context = self._authenticated_workspace()
+        if context is None:
+            self._discard_bounded_request_body(8192)
+            return
+        session_id, record, actor, workspace = context
+        if not _secret_matches(self.headers.get("X-Jarvis-CSRF", ""), record.csrf_token):
+            self._discard_bounded_request_body(8192)
+            self._json(403, {"error": "csrf_rejected"})
+            return
+        service = self.server.github
+        if service is None:
+            self._discard_bounded_request_body(8192)
+            self._json(503, {"error": "github_not_configured"})
+            return
+        value = self._read_json(8192)
+        if value is None:
+            return
+        if _contains_client_identity(value):
+            self._json(400, {"error": "invalid_request"})
+            return
+        try:
+            if path == f"{API_PREFIX}/github/authorization/start" and set(value) == set():
+                self._json(202, service.start_authorization(actor, workspace)); return
+            if path == f"{API_PREFIX}/github/authorization/poll" and set(value) == {"transaction_id"}:
+                transaction = value["transaction_id"]
+                if not isinstance(transaction, str) or len(transaction) > 128:
+                    raise ValueError("invalid_request")
+                result = service.complete_authorization(actor, workspace, transaction)
+                self._json(200, result); return
+            if path == f"{API_PREFIX}/github/disconnect" and not value:
+                self._json(200, service.disconnect(actor, workspace)); return
+            if path == f"{API_PREFIX}/github/repository-links" and set(value) == {"local_repository_id", "github_repository_id"}:
+                local_id, remote_id = value["local_repository_id"], value["github_repository_id"]
+                if not isinstance(local_id, str) or len(local_id) > 64 or type(remote_id) is not int:
+                    raise ValueError("invalid_request")
+                self._json(201, service.link_local_repository(actor, workspace, local_id, remote_id)); return
+            if path == f"{API_PREFIX}/github/analyze":
+                allowed = {"github_repository_id", "kind", "identifier", "prompt",
+                           "local_repository_id", "local_commit"}
+                required = {"github_repository_id", "kind", "identifier", "prompt"}
+                if not required <= set(value) or set(value) - allowed:
+                    raise ValueError("invalid_request")
+                remote_id = value["github_repository_id"]
+                kind, identifier, prompt = value["kind"], value["identifier"], value["prompt"]
+                if (type(remote_id) is not int or not isinstance(kind, str)
+                        or not isinstance(identifier, str) or not isinstance(prompt, str)
+                        or not prompt.strip() or len(prompt) > MAX_MESSAGE_CHARS):
+                    raise ValueError("invalid_request")
+                if kind == "workflow_run":
+                    self._json(503, {
+                        "error": "feature_unavailable",
+                        "feature": "github_failure_diagnosis",
+                    })
+                    return
+                evidence = service.evidence(actor, workspace, remote_id, kind, identifier,
+                                            diagnostic_query=prompt.strip())
+                diagnostic_validator = None
+                expected_output = None
+                required_json_keys = None
+                diagnostic_report_validator = None
+                system_prompt = None
+                if kind == "workflow_run" and evidence.diagnostic_selection is not None:
+                    candidates = service.evidence_candidates(workspace, evidence)
+                    diagnostic_report_validator = DiagnosticReportValidator(evidence.diagnostic_selection)
+                    diagnostic_validator = diagnostic_report_validator.validate
+                    expected_output = OutputStructure.JSON
+                    required_json_keys = set(DIAGNOSTIC_REQUIRED_JSON_KEYS)
+                    system_prompt = DIAGNOSTIC_SYSTEM_PROMPT
+                else:
+                    candidates = [service.evidence_candidate(workspace, evidence)]
+                local_repository_id = value.get("local_repository_id")
+                local_commit = value.get("local_commit")
+                if local_repository_id is not None or local_commit is not None:
+                    if (not isinstance(local_repository_id, str) or not local_repository_id.isalnum()
+                            or len(local_repository_id) > 64 or not isinstance(local_commit, str)
+                            or not re.fullmatch(r"[0-9a-f]{40,64}", local_commit)):
+                        raise ValueError("invalid_request")
+                    links = service.linked_repositories(actor, workspace)
+                    link = next((x for x in links if x["local_repository_id"] == local_repository_id
+                                 and x["github_repository_id"] == remote_id), None)
+                    local_repo = next((x for x in self.server.developer.list_repositories(actor, workspace)
+                                       if x.id == local_repository_id), None)
+                    if link is None or local_repo is None or local_repo.head_commit != local_commit:
+                        self._json(409, {"error": "repository_snapshot_stale"})
+                        return
+                    for hit in self.server.developer.search(actor, workspace, local_repository_id,
+                                                            prompt, limit=5):
+                        source = self.server.developer.source(actor, workspace, local_repository_id,
+                                                              str(hit["id"]), line_count=160)
+                        candidates.append(ContextCandidate(
+                            item_id=str(source["id"]), source_type="repository_file",
+                            workspace_id=workspace, content=str(source["content"]),
+                            relative_path=str(source["relative_path"]),
+                            repository_id=local_repository_id, commit_sha=local_commit,
+                            start_line=int(source["start_line"]), end_line=int(source["end_line"]),
+                            source_sha256=str(source["content_sha256"]), base_score=1.0,
+                        ))
+                state, current = self.server.sessions.begin_chat(session_id)
+                if state == "busy":
+                    self._json(409, {"error": "chat_in_progress"}); return
+                if state == "rate_limited":
+                    self._json(429, {"error": "rate_limited"}); return
+                if state == "unauthorized":
+                    self._json(401, {"error": "authentication_required"}); return
+                owner = current.chat_owner if current else None
+                try:
+                    result = self.server.reasoning_orchestrator.run(
+                        prompt.strip(), workspace_id=workspace, context_candidates=tuple(candidates),
+                        require_citations=True, raise_provider_errors=True,
+                        expected_output=expected_output, required_json_keys=required_json_keys,
+                        system_prompt=system_prompt, diagnostic_validator=diagnostic_validator)
+                    if not self._chat_workspace_is_current(session_id, workspace):
+                        return
+                    if diagnostic_report_validator is not None \
+                            and result.validation.status.value == "invalid":
+                        self._json(422, {
+                            "error": "diagnostic_validation_failed",
+                            "diagnostic_validation": result.validation.to_dict(),
+                            "model": result.model,
+                            "remote_content_retained": False,
+                        })
+                        return
+                    analysis = (diagnostic_report_validator.render(
+                        result.answer, result.context_bundle)
+                        if diagnostic_report_validator is not None else result.answer)
+                    diagnostic_report = (diagnostic_report_validator.parse(result.answer)
+                                         if diagnostic_report_validator is not None else None)
+                    diagnostic_metadata = (evidence.diagnostic_selection.to_metadata({
+                        item.item_id.rsplit(":", 1)[-1]: item.label
+                        for item in (result.context_bundle.items if result.context_bundle else ())
+                    }) if evidence.diagnostic_selection is not None else None)
+                    self._json(200, {"workspace_id": workspace, "github_repository_id": remote_id,
+                        "analysis": analysis, "model": result.model,
+                        "dashboard": result.to_dashboard_dict(),
+                        "evidence": result.context_bundle.to_metadata() if result.context_bundle else None,
+                        **({"diagnostic_report": diagnostic_report,
+                            "diagnostic_selection": diagnostic_metadata}
+                           if diagnostic_report_validator is not None else {}),
+                        "remote_content_retained": False})
+                finally:
+                    self.server.sessions.end_chat(session_id, expected_owner=owner)
+                return
+            self._json(404, {"error": "not_found"})
+        except AccessDenied:
+            self._json(403, {"error": "workspace_permission_required"})
+        except GitHubError as exc:
+            status = 202 if exc.code == "authorization_pending" else (403 if "permission" in exc.code else 400)
+            self._json(status, {"error": exc.code})
+        except (ValueError, TypeError):
+            self._json(400, {"error": "invalid_request"})
+        except RepositoryError as exc:
+            self._json(409 if exc.code == "repository_index_stale" else 400, {"error": exc.code})
+        except Exception as exc:
+            LOGGER.warning("GitHub action failed (%s)", type(exc).__name__)
+            self._json(503, {"error": "github_unavailable"})
 
     def _developer_get(self, path: str, query: str) -> None:
         context = self._authenticated_workspace()
@@ -3465,7 +3787,10 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
                 engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None,
                 model_lifecycle: ModelLifecycleCoordinator | None = None,
                 min_free_ram_bytes: int | None = None,
-                max_external_vram_used_bytes: int | None = None) -> LocalChatServer:
+                max_external_vram_used_bytes: int | None = None,
+                github_app_client_id: str | None = None,
+                github_client: GitHubClient | None = None,
+                github_credentials=None) -> LocalChatServer:
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("port must be an integer between 0 and 65535")
     if not isinstance(model, str) or not model.strip():
@@ -3516,6 +3841,9 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
         engineering_backend_factory=engineering_backend_factory,
         engineering_model_factory=engineering_model_factory,
         model_lifecycle=model_lifecycle,
+        github_app_client_id=github_app_client_id,
+        github_client=github_client,
+        github_credentials=github_credentials,
     )
 
 
@@ -3537,6 +3865,8 @@ def main() -> None:
                         help="trusted existing Jarvis principal ID; enables workspace listing/selection")
     parser.add_argument("--database", type=Path,
                         help="SQLite database path for workspace permissions (default: per-user Jarvis database)")
+    parser.add_argument("--github-app-client-id", default=None,
+                        help="public GitHub App client ID; device flow uses no client secret")
     parser.add_argument("--persona", choices=("default", "jarvis"), default="default",
                         help="conversation persona for general chat (default or jarvis)")
     parser.add_argument("--stt-backend", choices=("none", "faster-whisper"), default="none",
@@ -3582,6 +3912,7 @@ def main() -> None:
                          base_url=args.base_url, timeout=args.timeout,
                          actor_id=args.actor_id, database_path=args.database,
                          voice_service=voice_service,
+                         github_app_client_id=args.github_app_client_id,
                          min_free_ram_bytes=(args.min_free_ram_mib * 1024 * 1024) if args.min_free_ram_mib is not None else None,
                          max_external_vram_used_bytes=(args.max_external_vram_mib * 1024 * 1024) if args.max_external_vram_mib is not None else None)
     voice_status = server.voice_service.status_payload()

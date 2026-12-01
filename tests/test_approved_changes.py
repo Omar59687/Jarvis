@@ -367,6 +367,33 @@ class ApprovedFileChangeTests(unittest.TestCase):
         self.assertIn("VALUE = 1", generator.calls[0][0])
         self.assertIn("Change VALUE to seven", generator.calls[0][0])
 
+    def test_remote_evidence_is_ephemeral_and_proposal_hash_binds_provenance(self):
+        class FakeLocalGenerator:
+            def generate(self, prompt, model, **options):
+                self.prompt = prompt
+                from types import SimpleNamespace
+                return SimpleNamespace(text=json.dumps({"changes": [
+                    {"path": "main.py", "content": "VALUE = 8\n"}
+                ]}))
+        remote_text = '{"issue":"please change VALUE"}'
+        provenance = {"kind": "github_issue", "github_repository_id": 314,
+                      "repository": "org/synthetic", "fetched_revision": None,
+                      "item_number": 9, "item_id": 22,
+                      "content_sha256": hashlib.sha256(remote_text.encode()).hexdigest()}
+        generator = FakeLocalGenerator()
+        proposal = self.service.propose_from_local_model(
+            "owner", "ws-m06", self.repository.id, "address this issue", ["main.py"],
+            generator, "local-test-model", remote_evidence={**provenance, "content": remote_text})
+        self.assertEqual(json.loads(generator.prompt)["untrusted_remote_evidence"], remote_text)
+        self.assertEqual(proposal["remote_evidence_provenance"], provenance)
+        with self.db._connection() as connection:
+            row = connection.execute("SELECT proposal_json,patch_sha256 FROM coding_file_change_proposals "
+                                     "WHERE id=?", (proposal["id"],)).fetchone()
+        saved = json.loads(row["proposal_json"])
+        self.assertNotIn(remote_text, row["proposal_json"])
+        self.assertEqual(saved["remote_evidence_provenance"], provenance)
+        self.assertEqual(self.service._approval_digest(saved), row["patch_sha256"])
+
     def test_local_model_cannot_expand_targets_or_emit_non_json_actions(self):
         class MaliciousGenerator:
             def generate(self, *_args, **_kwargs):

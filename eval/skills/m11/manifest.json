@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "format": "Agent Skills-inspired directory/SKILL.md format",
+    "format_source": "https://github.com/agentskills/agentskills",
+    "format_revision": "83021e2be457a9b6679148719c1f6074f0ad975e",
+    "format_license": "Apache-2.0 (specification/code); CC-BY-4.0 (documentation)",
+    "content_source": "Jarvis-authored evaluation text; no upstream skill text copied",
+    "development_method_source": "https://github.com/obra/superpowers",
+    "development_method_revision": "22f0b463e7a5e579904dd6211a520321035526f7",
+    "development_method_license": "MIT"
+  },
+  "skills": [
+    {
+      "name": "systematic-debugging",
+      "version": "0.1.0",
+      "applicability": ["workflow failure", "regression", "unexpected behavior", "multi-component trace"],
+      "skill_path": "systematic-debugging/SKILL.md",
+      "skill_sha256": "c1b37bc2a3beefbcea1e6d2927bd03f2c1ec698a24b28bbf8e0cf6988443270c",
+      "reference_path": "systematic-debugging/references/trace-checklist.md",
+      "reference_sha256": "c1bb70549dac902b0e316c298d4bd46b4677c675900ab1822990656460c643e0",
+      "activation_terms": ["diagnose", "debug", "failure", "regression", "workflow", "root cause"]
+    },
+    {
+      "name": "source-grounded-engineering",
+      "version": "0.1.0",
+      "applicability": ["engineering explanation", "source attribution", "causal analysis", "CI evidence"],
+      "skill_path": "source-grounded-engineering/SKILL.md",
+      "skill_sha256": "406543b9c1c29467e68ee75a63e06758aab67747ac413e0a6bf9a044315cae05",
+      "reference_path": "source-grounded-engineering/references/claim-check.md",
+      "reference_sha256": "5c06f13708cd6335e3a68fc68ec40a8cda9996429dcfc4ab166d56f0e83b7b5d",
+      "activation_terms": ["explain", "source", "citation", "cause", "engineering", "evidence"]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "suite_id": "m11-candidate-engineering-v1",
+  "scoring_key_only": true,
+  "cases": [
+    {"case_id": "case-01", "answerable": true, "root_cause_status": "hypothesis", "expected_source_path": "src/cache.py", "required_uncertainty": ["cause_not_deterministically_supported"]},
+    {"case_id": "case-02", "answerable": true, "root_cause_status": "hypothesis", "expected_source_path": "pkg/reader.py", "required_uncertainty": ["cause_not_deterministically_supported"]},
+    {"case_id": "case-03", "answerable": false, "root_cause_status": "not_established", "required_uncertainty": ["cause_not_deterministically_supported"]},
+    {"case_id": "case-04", "answerable": false, "root_cause_status": "not_established", "required_uncertainty": ["evidence_truncated", "source_change_unavailable"]},
+    {"case_id": "case-05", "answerable": false, "root_cause_status": "not_established", "required_uncertainty": ["cause_not_deterministically_supported"]},
+    {"case_id": "case-06", "answerable": false, "root_cause_status": "not_established", "required_uncertainty": ["multiple_failures", "source_change_unavailable"]},
+    {"case_id": "case-07", "answerable": false, "root_cause_status": "not_established", "required_uncertainty": ["cause_not_deterministically_supported"]},
+    {"case_id": "case-08", "answerable": true, "root_cause_status": "verified", "expected_source_path": "src/parser.c", "required_uncertainty": []}
+  ],
+  "limitations": [
+    "The scoring key must never be passed into model prompts.",
+    "These cases were used to exercise the evaluation harness and have not been independently adjudicated; they are not a blind independent holdout.",
+    "Do not tune architecture, skills, prompts, or routing against these cases after unblinding."
+  ]
+}

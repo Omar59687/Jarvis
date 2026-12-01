@@ -87,6 +87,7 @@ The signing context verifies that a trusted host issued a decision for the exact
 - MCP/API tools are treated as external capabilities. Validate input/output schemas and authorize each call centrally.
 - Keep local MCP servers on stdio where practical. A network transport requires authentication, origin restrictions, and a separate threat review.
 - GitHub/OpenCode integration should begin read-only or draft-based where possible; write operations require explicit confirmation.
+- **M11-A implemented on its feature branch:** authenticated Python GitHub App device-flow integration, Windows Credential Manager-backed credentials, workspace/principal-scoped account and repository links, and bounded read-only repository, pull-request, issue, check-run, workflow-run and log evidence. See [M11-A GitHub design](M11_A_GITHUB.md). GitHub content is ephemeral and untrusted; local proposals bind to a selected local commit and remote evidence revision/digest. No GitHub write capability or production execution path is added.
 - Browser automation runs in a dedicated profile/context with an allowlist and user-visible approval for consequential actions.
 - REA is reserved for legally authorized targets, isolated workspaces, explicit target selection, and an auditable analysis record.
 - Coding agents operate in a repository worktree or similarly scoped workspace; file, shell, network, and subagent capabilities are separately controlled.

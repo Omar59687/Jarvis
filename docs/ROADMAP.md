@@ -25,6 +25,7 @@ For each milestone:
 | M06 | AI Software Factory | Approval-controlled bounded file-change proposals in private task workspaces | M06-A: separate apply capability, exact-diff approval, stale/replay denial, atomic writes/recovery; M06-B: Windows isolation assessment only; execution/verification/promotion remain gated |
 | M07 | Native Windows Desktop Assistant | Local tray companion for the existing authenticated dashboard, backend status, optional shortcut, opt-in notifications, and existing push-to-talk UI; no computer automation | Single-instance and graceful companion lifecycle; numeric-loopback-only health; no autostart; preserve browser session and M04/M06 permissions |
 | M08 | Mission Mode, Proactivity and Reliability | Opt-in proactive suggestions and bounded multi-step missions | Explicit goals, permission policy, budget/time limits, audit, stop control, failure recovery |
+| M11-A | Read-only GitHub engineering intelligence | Workspace-scoped GitHub App device authorization, credential-vault storage, repository/PR/issue/CI evidence, provenance-aware local planning and proposals | Mocked security/permission tests; owner-configured live acceptance on a synthetic repository; no GitHub writes; preserve HTTP 423 execution gate |
 | P2-A | Authenticated Memory and Evidence Chat | Proposed first memory-powered chat using one authorized workspace, citations, and explicit memory approval | Server-derived actor identity; READ/WRITE checks; one-workspace RAG; citation provenance; no transcript persistence; approval snapshot/replay tests |
 | P2-A1 | Trusted Principal and Workspace Session Binding | Bind paired sessions to one explicitly configured principal; expose READ-filtered workspace listing and validated session selection | Identity spoof rejection; exact Host/Origin/CSRF; cross-workspace denial; revocation clears selection; existing chat regressions |
 | P2-A2 | Evidence-backed Chat | Reuse provider-neutral RAG and permission-filtered documents plus approved memories | READ rechecks; strict citation validation; bounded provenance; abstention; no cross-workspace access |
@@ -120,5 +121,28 @@ Windows Python and Node regression suites passed after those fixes. See
 - **Remaining limitations & gates:** Production code execution remains strictly disabled (`HTTP 423 real_execution_disabled`) pending independent human security review of the Docker Desktop/WSL2 host boundary. Jarvis is **not** hallucination-proof or fully autonomous in production. Everyday multitasking with both Zen and VS Code simultaneously open remains **pending** (VS Code was not open, and a `3.52 GiB` Zen session + WSL2 VM left `2.47 GiB` free RAM on the 15.31 GiB host). All original 170 frozen benchmark checkpoints and verified backup remain preserved. See [M10 implementation and acceptance](M10_IMPLEMENTATION.md) and [LOCAL_ENGINEERING_PROFILE.md](LOCAL_ENGINEERING_PROFILE.md).
 
 ## Current state and next task
+
+### M11-A limited-scope closure (2026-12-01)
+
+**Implemented and verified:** Retain the authenticated, workspace/principal
+isolated read-only GitHub integration and its bounded evidence/provenance
+collection. No GitHub write API is exposed. Previously accepted Jarvis
+capabilities outside M11-A are preserved.
+
+**Deferred:** Automated workflow-failure diagnosis is unavailable through
+production APIs. Both GitHub analysis and coding-proposal workflow-evidence
+entry points fail closed with an explicit unavailable response before evidence
+retrieval or model invocation. Diagnostic implementation and evaluation
+artifacts are retained locally, not removed or staged. The fresh holdout passed
+fixture verification, semantic review, and integrity freezing, but final
+readiness stopped before inference: 20 empty candidate sets, ten with reported
+truncation. No final semantic accuracy was established and the internal cause
+is undetermined. Qwen intelligence failure was not demonstrated. See
+[M11-A limited-scope closure](M11A_CLOSURE.md).
+
+Operational local-model lifecycle verification does not establish independent
+diagnostic accuracy. Production diagnostic activation and engineering execution
+remain disabled behind separate acceptance/security gates. Do not expand
+M11-B as part of this closure.
 
 M01's acceptance report retains unresolved cross-workspace consent and other documented limitations; aggregation remains unsupported and denied by default. P2-A1 through A4 are implemented, with owner live acceptance and independent review still required. P3 includes terminal-approved repositories under existing approved roots, commit-pinned Git-object indexing, multi-language partial metadata, a bounded permission-scoped graph, commit changes, source citations, and the developer dashboard. M05 extends that foundation; it is not a complete semantic analyzer and never executes repository code. **M09 implementation delivery is complete; merge with production execution strictly disabled is GO (subject to CI and final owner approval); production execution activation remains NO-GO:** it includes a digest-pinned opt-in Docker acceptance backend, durable replay receipts, bounded automatic repair, schema-v19 durable scoped engineering jobs, authenticated plan/approval/cancellation/patch-review routes, a bilingual English/Arabic dashboard workflow, and a bounded `EngineeringJobWorkerManager` wired behind the default-off `engineering_execution_enabled=False` gate (HTTP `423 real_execution_disabled`). Full Python regression (504 run, 494 passed, 10 platform/privilege skips, 0 failures), Node regression (28/28), live Qwen 3.5 4B authenticated coding/testing/repair workflow, authenticated browser acceptance, and Docker containment/cancellation acceptance passed within their documented test scopes with zero residual containers. Per the project owner's approved acceptance revision (2026-11-28), independent human security review of the Docker Desktop/WSL2 host boundary is deferred as a merge prerequisite and remains mandatory before production execution can be activated, along with image supply-chain governance, operator activation policy, and quarantine-clearance policy; no later milestone may bypass these activation gates. See [M09 implementation status](M09_IMPLEMENTATION.md), [M09 security review handoff](M09_SECURITY_REVIEW_HANDOFF.md), [M06 approval-controlled execution](M06_APPROVAL_CONTROLLED_EXECUTION.md), [P3 implementation and limits](P3_DEVELOPER_INTELLIGENCE.md), [M05 Developer Intelligence 2.0](M05_DEVELOPER_INTELLIGENCE_2.md), [P4 architecture](P4_SUPERVISED_CODING_AGENTS_DESIGN.md), and [P4 acceptance plan](P4_SECURITY_AND_ACCEPTANCE_PLAN.md).

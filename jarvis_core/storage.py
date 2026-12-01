@@ -20,7 +20,7 @@ from typing import Iterator, Protocol, Sequence
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 REQUIRED_BACKUP_COLUMNS = {
     "workspaces": {"id", "name", "kind", "created_at"},
     "workspace_permissions": {
@@ -1335,6 +1335,45 @@ DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
             FOREIGN KEY(job_id,workspace_id,principal_id)
                 REFERENCES engineering_jobs(id,workspace_id,principal_id) ON DELETE CASCADE
         )""",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=20,
+    statements=(
+        """CREATE TABLE github_connections (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            github_user_id INTEGER NOT NULL CHECK(github_user_id > 0),
+            login TEXT NOT NULL CHECK(length(trim(login)) BETWEEN 1 AND 200),
+            credential_ref TEXT NOT NULL UNIQUE CHECK(length(credential_ref) BETWEEN 1 AND 200),
+            granted_permissions_json TEXT NOT NULL CHECK(json_valid(granted_permissions_json) AND json_type(granted_permissions_json)='object'),
+            access_expires_at TEXT,
+            refresh_expires_at TEXT,
+            state TEXT NOT NULL CHECK(state IN ('active','revoked','expired')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(id,workspace_id,principal_id)
+        )""",
+        "CREATE INDEX github_connections_scope_state ON github_connections(workspace_id,principal_id,state)",
+        "CREATE UNIQUE INDEX github_connections_one_active ON github_connections(workspace_id,principal_id) WHERE state='active'",
+        """CREATE TABLE github_repository_links (
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            connection_id TEXT NOT NULL,
+            local_repository_id TEXT NOT NULL,
+            github_repository_id INTEGER NOT NULL CHECK(github_repository_id > 0),
+            full_name TEXT NOT NULL CHECK(length(trim(full_name)) BETWEEN 3 AND 500),
+            default_branch TEXT NOT NULL CHECK(length(default_branch) BETWEEN 1 AND 255),
+            linked_at TEXT NOT NULL,
+            PRIMARY KEY(workspace_id,principal_id,local_repository_id),
+            FOREIGN KEY(connection_id,workspace_id,principal_id)
+                REFERENCES github_connections(id,workspace_id,principal_id) ON DELETE CASCADE,
+            FOREIGN KEY(local_repository_id,workspace_id)
+                REFERENCES developer_repositories(id,workspace_id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX github_repository_links_remote ON github_repository_links(workspace_id,principal_id,github_repository_id)",
     ),
 ))
 
