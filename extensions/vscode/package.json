@@ -22,6 +22,7 @@
       "onCommand:jarvis.pair",
       "onCommand:jarvis.explainSelection",
       "onCommand:jarvis.askJarvis",
+      "onCommand:jarvis.askRepository",
       "onCommand:jarvis.selectWorkspace",
       "onCommand:jarvis.searchRepository",
       "onCommand:jarvis.browseGithub",
@@ -65,6 +66,10 @@
       {
         "command": "jarvis.searchRepository",
         "title": "Jarvis: Search Registered Repository"
+      },
+      {
+        "command": "jarvis.askRepository",
+        "title": "Jarvis: Ask About Registered Repository"
       },
       {
         "command": "jarvis.browseGithub",

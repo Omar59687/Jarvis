@@ -16,6 +16,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("jarvis.explainSelection", () => explain(api, "Explain this explicitly selected code. Use only the provided context; cite source lines when available.")),
     vscode.commands.registerCommand("jarvis.askJarvis", () => explain(api)),
     vscode.commands.registerCommand("jarvis.searchRepository", () => searchRepository(api)),
+    vscode.commands.registerCommand("jarvis.askRepository", () => askRepository(api)),
     vscode.commands.registerCommand("jarvis.browseGithub", () => browseGithub(api)),
     vscode.commands.registerCommand("jarvis.proposeChange", () => proposeChange(api, previewProvider)),
     vscode.commands.registerCommand("jarvis.reviewProposal", () => reviewProposal(api, previewProvider)),
@@ -110,6 +111,22 @@ async function searchRepository(api: JarvisApi): Promise<void> {
     const lines = (results.results ?? []).map(r => `${r.relative_path}:${r.start_line}-${r.end_line}\n${r.excerpt}`);
     const doc = await vscode.workspace.openTextDocument({ content: lines.join("\n\n---\n\n") || "No source-grounded matches.", language: "markdown" });
     void vscode.window.showTextDocument(doc);
+  } catch (e) { void vscode.window.showErrorMessage(errorText(e)); }
+}
+
+async function askRepository(api: JarvisApi): Promise<void> {
+  if (!vscode.workspace.isTrusted) { void vscode.window.showWarningMessage("Workspace Trust is required."); return; }
+  try {
+    const response = await api.request<{ repositories: Array<{ id: string; name: string }> }>("/api/v1/developer/repositories");
+    const selected = await vscode.window.showQuickPick((response.repositories ?? []).map(r => ({ label: r.name, description: r.id })), { placeHolder: "Choose an authorized, registered repository" });
+    if (!selected?.description) return;
+    const message = await vscode.window.showInputBox({ prompt: "Ask a source-grounded question about this registered repository", ignoreFocusOut: true, validateInput: v => v.trim().length > 0 && v.length <= 1000 ? undefined : "Enter a question of 1–1,000 characters." });
+    if (!message) return;
+    const answer = await api.request<Reply>("/api/v1/developer/chat", {
+      method: "POST", body: { repository_id: selected.description, message: message.trim() },
+    });
+    const document = await vscode.workspace.openTextDocument({ content: safeText(formatReply(answer)).slice(0, 20_000), language: "markdown" });
+    void vscode.window.showTextDocument(document, { preview: true });
   } catch (e) { void vscode.window.showErrorMessage(errorText(e)); }
 }
 
