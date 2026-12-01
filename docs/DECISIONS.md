@@ -465,6 +465,37 @@ completed and reviewed. M08 mission execution remains simulation-only.
 - Original M10 v1 30-case held-out split (`eval/datasets/m10_benchmark_cases.json`) scored `17/30` M10 vs `12/30` M09; rigid exact-substring scoring rules and omitted raw responses prevented retrospective semantic classification. A separately prepared advanced V2 benchmark is **unavailable** in the current repository.
 
 **Open / Preserved Gates:** Production code execution remains disabled (`HTTP 423 real_execution_disabled`) pending independent host-isolation security review; Zen + VS Code simultaneous multitasking remains pending; Jarvis is not hallucination-proof or fully autonomous in production; original 170 frozen checkpoints and backup remain preserved.
+
+### M11-A limited-scope closure - 2026-12-01
+
+**Confirmed by owner:** Close only the limited-scope M11-A integration. Preserve
+the verified read-only GitHub capabilities and accepted prior Jarvis behavior;
+stop diagnostic intelligence experiments; keep unaccepted automated
+workflow-failure diagnosis unavailable in production; preserve research
+artifacts locally; do not access or commit sealed answer keys.
+
+**Implemented for closure:** The two production entry points accepting
+workflow-run evidence (`/api/v1/github/analyze` and the `github_evidence`
+selector on `/api/v1/coding/file-changes`) fail closed with an explicit
+feature-unavailable response before workflow evidence retrieval or model
+invocation. No public bypass or fallback is provided. Read operations,
+authentication, permission checks, and engineering execution restrictions
+remain in place.
+
+**Acceptance outcome:** The original holdout was invalid due to the
+snapshot-to-patch input-contract mismatch. Evaluation infrastructure was
+corrected; the fresh holdout passed fixture verification, semantic review, and
+integrity freezing. The final readiness gate stopped before inference after
+all 20 candidate sets were empty despite selected source and log components;
+ten cases reported evidence truncation. No final semantic accuracy was
+established, the precise cause is undetermined, and Qwen intelligence failure
+was not demonstrated. Automated diagnostic acceptance remains unachieved.
+
+**Deferred:** Automated diagnostic intelligence is future research, not an
+M11-A production capability. Operational local-model lifecycle verification
+does not establish independent diagnostic accuracy. Production diagnosis and
+engineering execution remain disabled pending their separate acceptance and
+security gates. See [M11-A limited-scope closure](M11A_CLOSURE.md).
 # M11-A GitHub engineering intelligence (2026-11-29)
 
 **Confirmed by owner:** Python backend; read-only GitHub in M11-A; least-privilege GitHub App user authorization; Windows Credential Manager persistence with no plaintext fallback; GitHub metadata/logs ephemeral; VS Code first IDE (future M11-B TypeScript extension, private VSIX); local proposals bind to explicitly selected commits; remote evidence binds to fetched revisions; synthetic live acceptance; production execution remains disabled.

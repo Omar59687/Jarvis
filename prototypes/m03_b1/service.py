@@ -1448,6 +1448,12 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                                 or not isinstance(selection.get("identifier"), str)
                                 or github is None):
                             raise ValueError("invalid GitHub evidence selection")
+                        if selection["kind"] == "workflow_run":
+                            self._json(503, {
+                                "error": "feature_unavailable",
+                                "feature": "github_failure_diagnosis",
+                            })
+                            return
                         linked = next((item for item in github.linked_repositories(actor, workspace)
                                        if item["local_repository_id"] == value["repository_id"]), None)
                         if (linked is None or linked["github_repository_id"] != selection["github_repository_id"]):
@@ -1879,6 +1885,12 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                         or not isinstance(identifier, str) or not isinstance(prompt, str)
                         or not prompt.strip() or len(prompt) > MAX_MESSAGE_CHARS):
                     raise ValueError("invalid_request")
+                if kind == "workflow_run":
+                    self._json(503, {
+                        "error": "feature_unavailable",
+                        "feature": "github_failure_diagnosis",
+                    })
+                    return
                 evidence = service.evidence(actor, workspace, remote_id, kind, identifier,
                                             diagnostic_query=prompt.strip())
                 diagnostic_validator = None

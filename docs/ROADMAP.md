@@ -122,4 +122,27 @@ Windows Python and Node regression suites passed after those fixes. See
 
 ## Current state and next task
 
+### M11-A limited-scope closure (2026-12-01)
+
+**Implemented and verified:** Retain the authenticated, workspace/principal
+isolated read-only GitHub integration and its bounded evidence/provenance
+collection. No GitHub write API is exposed. Previously accepted Jarvis
+capabilities outside M11-A are preserved.
+
+**Deferred:** Automated workflow-failure diagnosis is unavailable through
+production APIs. Both GitHub analysis and coding-proposal workflow-evidence
+entry points fail closed with an explicit unavailable response before evidence
+retrieval or model invocation. Diagnostic implementation and evaluation
+artifacts are retained locally, not removed or staged. The fresh holdout passed
+fixture verification, semantic review, and integrity freezing, but final
+readiness stopped before inference: 20 empty candidate sets, ten with reported
+truncation. No final semantic accuracy was established and the internal cause
+is undetermined. Qwen intelligence failure was not demonstrated. See
+[M11-A limited-scope closure](M11A_CLOSURE.md).
+
+Operational local-model lifecycle verification does not establish independent
+diagnostic accuracy. Production diagnostic activation and engineering execution
+remain disabled behind separate acceptance/security gates. Do not expand
+M11-B as part of this closure.
+
 M01's acceptance report retains unresolved cross-workspace consent and other documented limitations; aggregation remains unsupported and denied by default. P2-A1 through A4 are implemented, with owner live acceptance and independent review still required. P3 includes terminal-approved repositories under existing approved roots, commit-pinned Git-object indexing, multi-language partial metadata, a bounded permission-scoped graph, commit changes, source citations, and the developer dashboard. M05 extends that foundation; it is not a complete semantic analyzer and never executes repository code. **M09 implementation delivery is complete; merge with production execution strictly disabled is GO (subject to CI and final owner approval); production execution activation remains NO-GO:** it includes a digest-pinned opt-in Docker acceptance backend, durable replay receipts, bounded automatic repair, schema-v19 durable scoped engineering jobs, authenticated plan/approval/cancellation/patch-review routes, a bilingual English/Arabic dashboard workflow, and a bounded `EngineeringJobWorkerManager` wired behind the default-off `engineering_execution_enabled=False` gate (HTTP `423 real_execution_disabled`). Full Python regression (504 run, 494 passed, 10 platform/privilege skips, 0 failures), Node regression (28/28), live Qwen 3.5 4B authenticated coding/testing/repair workflow, authenticated browser acceptance, and Docker containment/cancellation acceptance passed within their documented test scopes with zero residual containers. Per the project owner's approved acceptance revision (2026-11-28), independent human security review of the Docker Desktop/WSL2 host boundary is deferred as a merge prerequisite and remains mandatory before production execution can be activated, along with image supply-chain governance, operator activation policy, and quarantine-clearance policy; no later milestone may bypass these activation gates. See [M09 implementation status](M09_IMPLEMENTATION.md), [M09 security review handoff](M09_SECURITY_REVIEW_HANDOFF.md), [M06 approval-controlled execution](M06_APPROVAL_CONTROLLED_EXECUTION.md), [P3 implementation and limits](P3_DEVELOPER_INTELLIGENCE.md), [M05 Developer Intelligence 2.0](M05_DEVELOPER_INTELLIGENCE_2.md), [P4 architecture](P4_SUPERVISED_CODING_AGENTS_DESIGN.md), and [P4 acceptance plan](P4_SECURITY_AND_ACCEPTANCE_PLAN.md).

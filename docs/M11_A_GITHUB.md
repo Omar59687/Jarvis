@@ -1,6 +1,6 @@
 # M11-A — Read-only GitHub intelligence
 
-**Status:** Implemented locally on `feature/m11-developer-integrations`; owner authorization, controlled backend-restart acceptance, and authenticated HTTP read-only acceptance are confirmed. The general diagnostic evidence/reasoning repair is implemented and regression-tested; live inference revalidation is pending resource admission. Independent security review remains open. No GitHub write API is exposed.
+**Status:** Read-only GitHub integration is implemented and verified within the acceptance scope below. Automated workflow-failure diagnosis is deferred and fail-closed in production; see [M11-A limited-scope closure](M11A_CLOSURE.md). Independent security review and production activation restrictions remain.
 
 ## Authentication setup
 
@@ -17,6 +17,12 @@ All endpoints are under `/api/v1/github`, require an authenticated Jarvis worksp
 - `GET /status`, `/repositories`, `/repositories/{id}`, `/repositories/{id}/branches`, `/repositories/{id}/commits`, `/repositories/{id}/pulls`, `/repositories/{id}/pulls/{number}`, `/repositories/{id}/pulls/{number}?view=files|diff`, `/repositories/{id}/issues/{number}`, `/repositories/{id}/issues/{number}/comments`, `/repositories/{id}/checks/{sha}`, `/repositories/{id}/actions/runs`, `/repositories/{id}/actions/runs/{run_id}/logs`, `/repository-links`, `/local-context?local_repository_id=…&q=…`.
 - `POST /authorization/start`, `/authorization/poll`, `/disconnect`, `/repository-links`, `/analyze`.
 - Existing `POST /api/v1/coding/file-changes` optionally accepts a server-fetched `github_evidence` selector alongside explicitly selected local files. It requires an existing local-to-GitHub link, is bound to the current local indexed commit and selected GitHub revision/item, and creates only a normal pending review proposal. Remote text is ephemeral; proposal approval integrity includes evidence provenance and digest.
+
+**Production diagnosis gate:** workflow-run input to `POST /analyze` and
+workflow-run evidence supplied to the coding proposal route return HTTP 503
+`feature_unavailable` / `github_failure_diagnosis` before fetching workflow
+evidence or invoking a model. No public bypass or automatic fallback exists.
+Other listed read operations remain available.
 
 The GitHub client only calls fixed `api.github.com` and `github.com` OAuth endpoints. It rejects API redirects and arbitrary URLs. Actions log destinations are validated as HTTPS `*.blob.core.windows.net` or the exact `results-receiver.actions.githubusercontent.com` host documented by [GitHub-hosted runner communication requirements](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#communication-requirements-for-github-hosted-runners); the bearer token is never forwarded to the download host. Pagination, transport retries/timeouts, response bodies and decompressed logs are bounded. Discussion-specific GraphQL is not implemented; issue descriptions and issue comments are supported.
 
@@ -48,7 +54,7 @@ The authenticated analysis used the correct PR #30 run; an initial candidate was
 
 **Regression evidence after the transport correction:** Focused HTTP tests passed 10/10; GitHub integration tests passed 22/22. The full Python 3.12 suite passed 595 tests with 10 platform/privilege skips and no failures; Node passed 32/32.
 
-## General diagnostic evidence and reasoning repair
+## Diagnostic research (deferred; not production-enabled)
 
 **Root causes:** Workflow-run evidence was JSON-serialized and cut at the beginning of the 20,000-character envelope, discarding decisive late log lines. The shared context selector deduplicated content without a distinct remote source identifier, so independent identical log windows could be lost. The existing answer validator checked citation labels and simple numeric consistency but did not verify causal claims against source changes; a cited, contradictory claim could therefore pass.
 
@@ -58,6 +64,20 @@ The authenticated analysis used the correct PR #30 run; an initial candidate was
 
 **Regression evidence on the implementation:** Focused diagnostic tests **13/13**, GitHub integration tests **24/24**, and authenticated HTTP tests **11/11** passed. Full Python 3.12 regression: **611 run, 601 passed, 10 platform/privilege skips, 0 failures**. Node: **32/32 passed**.
 
-**Live inference gate:** The corrected runner verified the supplied llama.cpp b12843 runtime and Qwen3.5-4B model, then refused to start either backend or inference because current free RAM was **1,640 MiB**, below the required **4,630 MiB** (2,048 MiB runtime floor plus 2,582 MiB model-file reserve). VRAM was **8,151 MiB total / 345 MiB used / 7,806 MiB free**, at 0% utilization; the reported compute process was Windows Desktop Window Manager. Ports `18765` and `1236` remained free. No process was stopped. The frozen set has therefore **not** been model-scored.
+**Final acceptance outcome (2026-12-01):** The original holdout was invalid
+because of a demonstrated snapshot-to-patch input-contract mismatch. Evaluation
+infrastructure was corrected. The fresh holdout passed fixture verification,
+semantic review, and integrity freezing. The final readiness gate stopped
+execution because all 20 cases produced empty diagnostic candidate sets despite
+selected source and log components; ten cases reported evidence truncation.
+No final holdout inference occurred and no final semantic accuracy was
+established. The precise internal cause of the latest empty-candidate outcome
+has not been established. Qwen intelligence failure was not demonstrated.
+Automated diagnostic acceptance remains unachieved. Existing research and
+evaluation artifacts remain preserved locally and are not part of the closure
+commit. Do not access or commit sealed answer keys.
 
-**Open for M11-A closure:** Owner assistance is required to free at least 4.7 GiB RAM and confirm competing inference is inactive. Then rerun the authenticated PR #30 analysis and all eight frozen cases once, without changing the dataset or exposing its expected outcomes to the model. Independent human security review remains required before production execution activation.
+Automated diagnostic intelligence is deferred future research. Operational
+verification of the local model lifecycle is not evidence of independent
+diagnostic accuracy. Neither production diagnosis nor engineering execution is
+activated by M11-A.

@@ -261,63 +261,57 @@ class GitHubHTTPTests(unittest.TestCase):
         self.assertEqual(result["evidence"]["provenance"][0]["source_revision"], sha)
         self.assertFalse(result["remote_content_retained"])
 
-    def test_workflow_diagnostic_http_rejects_unissued_root_cause(self):
-        sha = "c" * 40
-        archive_out = io.BytesIO()
-        with zipfile.ZipFile(archive_out, "w") as archive:
-            archive.writestr("job/windows.log",
-                "FAIL: test_retry\nTraceback (most recent call last):\nAssertionError: 2 != 1\n")
-        run = {"id": 123, "name": "CI", "event": "pull_request", "status": "completed",
-               "conclusion": "failure", "head_branch": "feature/retry", "head_sha": sha,
-               "html_url": "https://github.com/owner/repo/actions/runs/123",
-               "pull_requests": [{"number": 13, "head": {"sha": sha}, "base": {"sha": "b" * 40}}]}
-        pull = {"id": 901, "number": 13, "title": "Retry guard", "state": "open",
-                "base": {"sha": "b" * 40}, "head": {"sha": sha},
-                "html_url": "https://github.com/owner/repo/pull/13", "updated_at": "now"}
-        patch_text = ("@@ -1,2 +1,2 @@\n-    if timeout > remaining:\n"
-                      "+    if timeout >= remaining:\n         break\n")
-        unified_diff = "\n".join(["diff --git a/src/retry.py b/src/retry.py",
-            "--- a/src/retry.py", "+++ b/src/retry.py", patch_text])
-        repo = {"id": 77, "full_name": "owner/repo", "private": True,
-                "default_branch": "main", "updated_at": "now", "permissions": {}}
-        def ok(value):
-            return HTTPResponse(200, {}, json.dumps(value).encode())
-        self.transport.responses = [
-            ok(repo), ok({"workflow_runs": [run]}),
-            ok(repo),
-            HTTPResponse(302, {"Location": "https://abc.blob.core.windows.net/logs?sig=x",
-                               "Content-Type": "application/zip"}, b""),
-            HTTPResponse(200, {"Content-Type": "application/zip"}, archive_out.getvalue()),
-            ok(repo), ok(pull),
-            ok(repo), HTTPResponse(200, {}, unified_diff.encode()),
-            ok(repo), ok({"sha":sha,"commit":{"message":"synthetic"},"files":[{
-                "filename":"src/retry.py","sha":"d"*40,"status":"modified","patch":patch_text}]}),
-            ok(repo),
-        ]
-
-        class InvalidDiagnosticProvider:
-            def __init__(self): self.calls = 0
+    def test_workflow_diagnosis_is_unavailable_without_evidence_or_model_invocation(self):
+        class CountingProvider:
+            calls = 0
             def generate(self, prompt, model, **kwargs):
                 self.calls += 1
-                return GenerationResult(model, json.dumps({
-                    "observed_failure_ids": [], "source_component_ids": [],
-                    "root_cause_finding_id": "fabricated-finding",
-                    "root_cause_source_component_id": "fabricated-source",
-                    "citations": [], "uncertainty": [],
-                    "recommended_source_component_ids": [], "comparison_checks": [],
-                }), True)
+                raise AssertionError("disabled GitHub diagnosis must not invoke a model")
 
-        invalid = InvalidDiagnosticProvider()
-        self.server.generator = invalid
-        self.server.reasoning_orchestrator.provider = invalid
+        provider = CountingProvider()
+        self.server.generator = provider
+        self.server.reasoning_orchestrator.provider = provider
         status, _, body = self.request(f"{API_PREFIX}/github/analyze", method="POST",
             payload={"github_repository_id":77,"kind":"workflow_run","identifier":"123",
                      "prompt":"Diagnose the failed retry test."}, csrf=self.csrf)
-        self.assertEqual(status, 422, body.decode())
+        self.assertEqual(status, 503, body.decode())
         result = json.loads(body)
-        self.assertEqual(result["error"], "diagnostic_validation_failed")
-        self.assertGreaterEqual(invalid.calls, 1)
-        self.assertFalse(self.service_retains_remote_content(result))
+        self.assertEqual(result, {
+            "error": "feature_unavailable",
+            "feature": "github_failure_diagnosis",
+        })
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(self.transport.calls, [])
+
+    def test_coding_proposal_cannot_use_workflow_run_as_alternate_diagnosis_path(self):
+        class CountingProvider:
+            calls = 0
+            def generate(self, prompt, model, **kwargs):
+                self.calls += 1
+                raise AssertionError("disabled GitHub diagnosis must not invoke a model")
+
+        provider = CountingProvider()
+        self.server.generator = provider
+        self.server.reasoning_orchestrator.provider = provider
+        status, _, body = self.request(
+            f"{API_PREFIX}/coding/file-changes", method="POST", csrf=self.csrf,
+            payload={
+                "repository_id": "localrepo",
+                "request": "Diagnose and fix the failed workflow",
+                "paths": ["module.py"],
+                "github_evidence": {
+                    "github_repository_id": 77,
+                    "kind": "workflow_run",
+                    "identifier": "123",
+                },
+            })
+        self.assertEqual(status, 503, body.decode())
+        self.assertEqual(json.loads(body), {
+            "error": "feature_unavailable",
+            "feature": "github_failure_diagnosis",
+        })
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(self.transport.calls, [])
 
     @staticmethod
     def service_retains_remote_content(value):
