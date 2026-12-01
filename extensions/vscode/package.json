@@ -25,6 +25,8 @@
       "onCommand:jarvis.selectWorkspace",
       "onCommand:jarvis.searchRepository",
       "onCommand:jarvis.browseGithub",
+      "onCommand:jarvis.proposeChange",
+      "onCommand:jarvis.reviewProposal",
       "onCommand:jarvis.cancel",
       "onCommand:jarvis.disconnect"
     ],
@@ -67,6 +69,14 @@
       {
         "command": "jarvis.browseGithub",
         "title": "Jarvis: Browse GitHub Evidence (Read Only)"
+      },
+      {
+        "command": "jarvis.proposeChange",
+        "title": "Jarvis: Propose Change for Selected File"
+      },
+      {
+        "command": "jarvis.reviewProposal",
+        "title": "Jarvis: Review Jarvis Proposal"
       },
       {
         "command": "jarvis.selectWorkspace",

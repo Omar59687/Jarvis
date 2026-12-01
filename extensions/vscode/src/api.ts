@@ -16,6 +16,7 @@ export function validateCitation(value: unknown): value is Citation {
   const path = citation.relative_path;
   return typeof path === "string" && path.length > 0 && path.length <= 500 &&
     !path.startsWith("/") && !/^[A-Za-z]:/.test(path) && !path.includes("\\") &&
+    !/[\u0000-\u001f<>:"|?*]/.test(path) &&
     path.split("/").every(part => part !== "" && part !== "." && part !== "..") &&
     Number.isSafeInteger(citation.start_line) && Number.isSafeInteger(citation.end_line) &&
     (citation.start_line as number) >= 1 && (citation.end_line as number) >= (citation.start_line as number) &&
@@ -44,8 +45,10 @@ export class JarvisApi {
     const allowed = path === "/health" ||
       ["/api/v1/session", "/api/v1/session/pair", "/api/v1/session/workspace", "/api/v1/workspaces", "/api/v1/chat", "/api/v1/developer/chat", "/api/v1/developer/repositories"].includes(path) ||
       /^\/api\/v1\/developer\/repositories\/[A-Za-z0-9_-]+\/(?:files|commits|graph|changes)(?:\?.*)?$/.test(path) ||
-      /^\/api\/v1\/github\/[A-Za-z0-9_./?=&%-]+$/.test(path);
-    if (!allowed || path.includes("..")) throw new Error("Unsupported Jarvis API path.");
+      /^\/api\/v1\/github\/[A-Za-z0-9_./?=&%-]+$/.test(path) ||
+      /^\/api\/v1\/coding\/file-changes(?:\?.*)?$/.test(path) ||
+      /^\/api\/v1\/coding\/file-changes\/[0-9a-f]{32}(?:\/(?:preview|approve|reject))?(?:\?.*)?$/.test(path);
+    if (!allowed || path.includes("..") || !allowedMethod(path, options.method ?? "GET")) throw new Error("Unsupported Jarvis API path or method.");
     const headers: Record<string, string> = { "Accept": "application/json", "Origin": this.base };
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
     if (this.session) {
@@ -89,6 +92,20 @@ export class JarvisApi {
     if (!match) throw new Error("Backend session cookie was not recognized.");
     return { cookie: `jarvis_local_session=${match[1]}`, csrf: data.csrf_token };
   }
+}
+
+function allowedMethod(path: string, method: string): boolean {
+  const route = path.split("?", 1)[0];
+  if (route === "/health" || route === "/api/v1/workspaces" || route === "/api/v1/developer/repositories" ||
+      route.startsWith("/api/v1/developer/repositories/") || route.startsWith("/api/v1/github/")) return method === "GET";
+  if (route === "/api/v1/session") return method === "GET" || method === "DELETE";
+  if (route === "/api/v1/session/pair" || route === "/api/v1/chat" || route === "/api/v1/developer/chat") return method === "POST";
+  if (route === "/api/v1/session/workspace") return method === "PUT" || method === "DELETE";
+  if (route === "/api/v1/coding/file-changes") return method === "GET" || method === "POST";
+  if (/^\/api\/v1\/coding\/file-changes\/[0-9a-f]{32}$/.test(route) ||
+      /^\/api\/v1\/coding\/file-changes\/[0-9a-f]{32}\/preview$/.test(route)) return method === "GET";
+  if (/^\/api\/v1\/coding\/file-changes\/[0-9a-f]{32}\/(?:approve|reject)$/.test(route)) return method === "POST";
+  return false;
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {

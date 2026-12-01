@@ -1403,6 +1403,20 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 return
             suffix = path[len(base) + 1:]
             pieces = suffix.split("/")
+            if (len(pieces) == 2 and pieces[1] == "preview"
+                    and re.fullmatch(r"[0-9a-f]{32}", pieces[0])):
+                params = parse_qs(query, strict_parsing=True, max_num_fields=1)
+                if set(params) != {"path"} or len(params["path"]) != 1:
+                    self._json(400, {"error": "invalid_request"})
+                    return
+                preview = service.preview(actor, workspace, pieces[0], params["path"][0])
+                if (preview["before_content"] is not None and preview["after_content"] is not None
+                        and len(str(preview["before_content"]).encode("utf-8"))
+                            + len(str(preview["after_content"]).encode("utf-8")) > 512 * 1024):
+                    self._json(413, {"error": "preview_too_large"})
+                    return
+                self._json(200, preview)
+                return
             if len(pieces) == 1 and re.fullmatch(r"[0-9a-f]{32}", pieces[0]) and not query:
                 proposal = service.get(actor, workspace, pieces[0])
                 proposal["audit"] = service.audit(actor, workspace, pieces[0])

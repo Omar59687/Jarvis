@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { randomUUID } from "node:crypto";
 import { boundedContext, JarvisApi, Reply, Session, validateBackendUrl, validateCitation, Workspace } from "./api";
 
 const SECRET_KEY = "jarvis.session.v1";
@@ -6,14 +7,18 @@ const SECRET_KEY = "jarvis.session.v1";
 export function activate(context: vscode.ExtensionContext): void {
   const api = createApi(context);
   const provider = new SidebarProvider(context, api);
+  const previewProvider = new ProposalPreviewProvider();
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider("jarvis.sidebar", provider, { webviewOptions: { retainContextWhenHidden: true } }),
+    vscode.workspace.registerTextDocumentContentProvider("jarvis-proposal", previewProvider),
     vscode.commands.registerCommand("jarvis.pair", () => pair(context, api, provider)),
     vscode.commands.registerCommand("jarvis.selectWorkspace", () => selectWorkspace(api, provider)),
     vscode.commands.registerCommand("jarvis.explainSelection", () => explain(api, "Explain this explicitly selected code. Use only the provided context; cite source lines when available.")),
     vscode.commands.registerCommand("jarvis.askJarvis", () => explain(api)),
     vscode.commands.registerCommand("jarvis.searchRepository", () => searchRepository(api)),
     vscode.commands.registerCommand("jarvis.browseGithub", () => browseGithub(api)),
+    vscode.commands.registerCommand("jarvis.proposeChange", () => proposeChange(api, previewProvider)),
+    vscode.commands.registerCommand("jarvis.reviewProposal", () => reviewProposal(api, previewProvider)),
     vscode.commands.registerCommand("jarvis.cancel", () => provider.cancel()),
     vscode.commands.registerCommand("jarvis.disconnect", () => disconnect(context, api, provider)),
   );
@@ -138,6 +143,118 @@ async function browseGithub(api: JarvisApi): Promise<void> {
   } catch (e) { void vscode.window.showErrorMessage(errorText(e)); }
 }
 
+type Proposal = {
+  id: string; repository_id: string; base_commit: string; patch_sha256: string;
+  status: string; diff: string; operations: Array<{ path: string; operation: string }>;
+};
+type FilePreview = {
+  proposal_id: string; patch_sha256: string; path: string; operation: string;
+  before_content: string | null; after_content: string | null;
+};
+
+async function proposeChange(api: JarvisApi, previews: ProposalPreviewProvider): Promise<void> {
+  if (!vscode.workspace.isTrusted) { void vscode.window.showWarningMessage("Workspace Trust is required."); return; }
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || editor.selection.isEmpty) { void vscode.window.showInformationMessage("Select code before proposing a repository change."); return; }
+  const pathGuess = vscode.workspace.asRelativePath(editor.document.uri, false);
+  const repos = await api.request<{ repositories: Array<{ id: string; name: string }> }>("/api/v1/developer/repositories").catch(e => {
+    void vscode.window.showErrorMessage(errorText(e)); return undefined;
+  });
+  if (!repos) return;
+  const repo = await vscode.window.showQuickPick((repos.repositories ?? []).map(r => ({ label: r.name, description: r.id })), { placeHolder: "Choose an authorized, registered repository" });
+  if (!repo?.description) return;
+  const path = await vscode.window.showInputBox({
+    prompt: "Confirm the selected file's path relative to the registered repository",
+    value: pathGuess, ignoreFocusOut: true,
+    validateInput: value => isSafeRepositoryPath(value) ? undefined : "Use a normalized repository-relative path without '..', absolute roots, or backslashes.",
+  });
+  if (!path) return;
+  const request = await vscode.window.showInputBox({
+    prompt: "Describe the proposed change (Jarvis will create a review-only proposal)",
+    ignoreFocusOut: true,
+    validateInput: value => value.trim().length > 0 && value.length <= 500 ? undefined : "Enter a request of 1–500 characters.",
+  });
+  if (!request) return;
+  try {
+    const result = await api.request<{ id: string }>("/api/v1/coding/file-changes", {
+      method: "POST", body: { repository_id: repo.description, request: request.trim(), paths: [path] },
+    });
+    if (!/^[0-9a-f]{32}$/.test(result.id)) throw new Error("Jarvis returned an invalid proposal reference.");
+    await reviewProposalById(api, previews, result.id);
+  } catch (e) { void vscode.window.showErrorMessage(errorText(e)); }
+}
+
+async function reviewProposal(api: JarvisApi, previews: ProposalPreviewProvider): Promise<void> {
+  const id = await vscode.window.showInputBox({
+    prompt: "Enter a pending Jarvis proposal ID",
+    validateInput: value => /^[0-9a-f]{32}$/.test(value) ? undefined : "Enter the 32-character proposal ID.",
+  });
+  if (id) await reviewProposalById(api, previews, id);
+}
+
+async function reviewProposalById(api: JarvisApi, previews: ProposalPreviewProvider, id: string): Promise<void> {
+  try {
+    const proposal = await api.request<Proposal>(`/api/v1/coding/file-changes/${id}`);
+    if (proposal.id !== id || typeof proposal.status !== "string" || typeof proposal.repository_id !== "string" ||
+        !Array.isArray(proposal.operations) || typeof proposal.diff !== "string" ||
+        proposal.diff.length > 1_000_000 || !/^[0-9a-f]{64}$/.test(proposal.patch_sha256)) {
+      throw new Error("Jarvis returned an invalid proposal review.");
+    }
+    const operations = proposal.operations.filter(op => op && isSafeRepositoryPath(op.path) && ["create", "modify", "delete"].includes(op.operation));
+    if (!operations.length || operations.length !== proposal.operations.length) throw new Error("Proposal paths or operations failed validation.");
+    const selected = await vscode.window.showQuickPick(operations.map(op => ({ label: op.path, description: op.operation, path: op.path })), { placeHolder: "Choose a proposal file for native Diff preview" });
+    if (!selected) return;
+    const preview = await api.request<FilePreview>(`/api/v1/coding/file-changes/${id}/preview?path=${encodeURIComponent(selected.path)}`);
+    if (preview.proposal_id !== id || preview.patch_sha256 !== proposal.patch_sha256 || preview.path !== selected.path ||
+        preview.operation !== selected.description ||
+        (preview.before_content !== null && typeof preview.before_content !== "string") ||
+        (preview.after_content !== null && typeof preview.after_content !== "string") ||
+        new TextEncoder().encode(preview.before_content ?? "").length > 256 * 1024 ||
+        new TextEncoder().encode(preview.after_content ?? "").length > 256 * 1024) {
+      throw new Error("Proposal snapshot did not match its reviewed digest or bounds.");
+    }
+    const left = previews.add(preview.path, "before", preview.before_content ?? "");
+    const right = previews.add(preview.path, "after", preview.after_content ?? "");
+    const patchDoc = await vscode.workspace.openTextDocument({ content: safeText(proposal.diff).slice(0, 100_000), language: "diff" });
+    await vscode.window.showTextDocument(patchDoc, { preview: true });
+    await vscode.commands.executeCommand("vscode.diff", left, right, `${preview.path} · Jarvis proposal`, { preview: true });
+    if (proposal.status !== "pending_approval") {
+      void vscode.window.showInformationMessage(`Proposal status is ${safeText(proposal.status)}; only pending proposals can be applied.`);
+      return;
+    }
+    const deletePresent = operations.some(op => op.operation === "delete");
+    const label = deletePresent ? "Confirm delete and apply" : "Apply in task workspace";
+    const choice = await vscode.window.showWarningMessage(
+      `Proposal ${id} · SHA-256 ${proposal.patch_sha256}\n${operations.length} file(s): ${operations.map(op => op.path).join(", ")}\n\nApply the exact reviewed proposal only to Jarvis's private proposal workspace? The registered repository is not modified; no commands, commits, or pushes run.`,
+      { modal: true }, label,
+    );
+    if (choice !== label) return;
+    const applied = await api.request<{ status?: string }>(`/api/v1/coding/file-changes/${id}/approve`, {
+      method: "POST",
+      body: { patch_sha256: proposal.patch_sha256, confirmed: true, ...(deletePresent ? { delete_confirmed: true } : {}) },
+    });
+    void vscode.window.showInformationMessage(`Jarvis proposal result: ${safeText(String(applied.status ?? "completed"))}. The registered source repository was not changed.`);
+  } catch (e) { void vscode.window.showErrorMessage(errorText(e)); }
+}
+
+function isSafeRepositoryPath(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 500 &&
+    !value.startsWith("/") && !/^[A-Za-z]:/.test(value) && !value.includes("\\") &&
+    value.split("/").every(part => part !== "" && part !== "." && part !== "..");
+}
+
+class ProposalPreviewProvider implements vscode.TextDocumentContentProvider {
+  private readonly contents = new Map<string, string>();
+  onDidChange?: vscode.Event<vscode.Uri>;
+  add(path: string, side: "before" | "after", content: string): vscode.Uri {
+    const uri = vscode.Uri.from({ scheme: "jarvis-proposal", path: `/${randomUUID()}/${side}/${encodeURIComponent(path)}` });
+    this.contents.set(uri.toString(), content);
+    while (this.contents.size > 40) this.contents.delete(this.contents.keys().next().value!);
+    return uri;
+  }
+  provideTextDocumentContent(uri: vscode.Uri): string { return this.contents.get(uri.toString()) ?? ""; }
+}
+
 function formatReply(result: Reply): string {
   const refs = (Array.isArray(result.citations) ? result.citations : []).filter(validateCitation).map(c => `- \`${c.relative_path}:${c.start_line}-${c.end_line}\`${c.excerpt ? `\n\n  > ${c.excerpt.replace(/\n/g, "\n  > ")}` : ""}`).join("\n");
   return `${result.reply}${refs ? `\n\n### Sources\n${refs}` : ""}`;
@@ -157,7 +274,13 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     void this.refresh();
   }
   notice(text: string): void { void this.view?.webview.postMessage({ type: "status", text: safeText(text) }); }
-  cancel(): void { this.controller?.abort(); this.controller = undefined; this.notice("Request cancelled."); }
+  cancel(): void {
+    const active = this.controller;
+    if (!active) { this.notice("No request is active."); return; }
+    active.abort();
+    this.controller = undefined;
+    this.notice("Cancelled locally; Jarvis may finish the already-started backend request.");
+  }
   async refresh(): Promise<void> {
     if (!this.view) return;
     try {
@@ -185,6 +308,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
       const result = await this.api.request<Reply>("/api/v1/chat", { method: "POST", body: { message: value.text.trim() }, signal: controller.signal });
       if (controller.signal.aborted) return;
       await this.view?.webview.postMessage({ type: "answer", text: safeText(formatReply(result)) });
+      this.notice("Ready.");
     } catch (e) { if (!controller.signal.aborted) this.notice(errorText(e)); }
     finally { if (this.controller === controller) this.controller = undefined; }
   }

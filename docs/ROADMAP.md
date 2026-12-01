@@ -153,8 +153,8 @@ workspace selection, chat, explicitly selected editor context, registered
 repository search, and read-only GitHub/CI browsing. See
 [M11-B VS Code integration](M11B_VSCODE.md).
 
-**Open / NO-GO:** Live VS Code owner acceptance, proposal UI/native diff preview
-and apply, source citation navigation, and final full regression. Do not claim
+**Open / NO-GO:** Live VS Code owner acceptance and source citation navigation.
+Do not claim
 M11-B delivery acceptance until these gates are resolved; M11-A diagnosis
 remains unavailable and production engineering execution remains HTTP 423.
 

@@ -22,6 +22,17 @@ test("authenticated writes carry session cookie and CSRF; caller identity is nev
   assert.deepEqual(JSON.parse(String(observed!.body)), { workspace_id: "authorized" });
 });
 
+test("proposal preview and approval paths are narrowly allowed and CSRF-bound", async () => {
+  const observed: RequestInit[] = [];
+  const api = new JarvisApi("http://127.0.0.1:8765", { cookie: "jarvis_local_session=opaque", csrf: "csrf" },
+    async (_input, init) => { observed.push(init ?? {}); return new Response("{}", { status: 200 }); });
+  await api.request("/api/v1/coding/file-changes/0123456789abcdef0123456789abcdef/preview?path=src%2Fmain.py");
+  await api.request("/api/v1/coding/file-changes/0123456789abcdef0123456789abcdef/approve", { method: "POST", body: { confirmed: true } });
+  assert.equal((observed[1].headers as Record<string, string>)["X-Jarvis-CSRF"], "csrf");
+  await assert.rejects(api.request("/api/v1/coding/file-changes/not-a-proposal/approve", { method: "POST", body: {} }), /Unsupported/);
+  await assert.rejects(api.request("/api/v1/coding/file-changes/0123456789abcdef0123456789abcdef/approve"), /Unsupported/);
+});
+
 test("redirects and cross-workspace endpoint paths are rejected; abort propagates", async () => {
   const api = new JarvisApi("http://127.0.0.1:8765", undefined, async () => { throw new TypeError("redirect"); });
   await assert.rejects(api.request("/api/v1/workspaces"), /disconnected/);
@@ -29,7 +40,7 @@ test("redirects and cross-workspace endpoint paths are rejected; abort propagate
   const abort = new AbortController(); abort.abort();
   const aborting = new JarvisApi("http://127.0.0.1:8765", undefined,
     async () => { const e = new Error("aborted"); e.name = "AbortError"; throw e; });
-  await assert.rejects(aborting.request("/api/v1/chat", { signal: abort.signal }), { name: "AbortError" });
+  await assert.rejects(aborting.request("/api/v1/chat", { method: "POST", body: { message: "x" }, signal: abort.signal }), { name: "AbortError" });
 });
 
 test("selected context is bounded by configured limit and hard cap", () => {
@@ -48,5 +59,5 @@ test("source citations require normalized repository-relative paths and valid li
 test("malformed or untrusted response bodies are not treated as success", async () => {
   const api = new JarvisApi("http://127.0.0.1:8765", undefined,
     async () => new Response("<script>bad</script>", { status: 200 }));
-  await assert.rejects(api.request("/api/v1/chat"), /invalid response/);
+  await assert.rejects(api.request("/api/v1/chat", { method: "POST", body: { message: "x" } }), /invalid response/);
 });
