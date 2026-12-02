@@ -20,7 +20,7 @@ from typing import Iterator, Protocol, Sequence
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 REQUIRED_BACKUP_COLUMNS = {
     "workspaces": {"id", "name", "kind", "created_at"},
     "workspace_permissions": {
@@ -1374,6 +1374,160 @@ DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
                 REFERENCES developer_repositories(id,workspace_id) ON DELETE CASCADE
         )""",
         "CREATE INDEX github_repository_links_remote ON github_repository_links(workspace_id,principal_id,github_repository_id)",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=21,
+    statements=(
+        """CREATE TABLE projects (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            slug TEXT NOT NULL CHECK(length(trim(slug)) BETWEEN 1 AND 120),
+            name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 200),
+            description TEXT NOT NULL DEFAULT '' CHECK(length(description)<=4000),
+            status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','active','paused','completed','archived')),
+            complexity TEXT NOT NULL DEFAULT 'standard' CHECK(complexity IN ('small','standard','complex')),
+            repository_id TEXT,
+            goals_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(goals_json) AND json_type(goals_json)='array'),
+            non_goals_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(non_goals_json) AND json_type(non_goals_json)='array'),
+            plan_status TEXT NOT NULL DEFAULT 'none' CHECK(plan_status IN ('none','proposed','approved')),
+            plan_revision INTEGER NOT NULL DEFAULT 0 CHECK(plan_revision >= 0),
+            plan_sha256 TEXT CHECK(plan_sha256 IS NULL OR length(plan_sha256)=64),
+            approved_by TEXT,
+            approved_at TEXT,
+            approved_plan_sha256 TEXT CHECK(approved_plan_sha256 IS NULL OR length(approved_plan_sha256)=64),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            archived_at TEXT,
+            UNIQUE(id,workspace_id,principal_id),
+            UNIQUE(workspace_id,principal_id,slug),
+            FOREIGN KEY(repository_id,workspace_id)
+                REFERENCES developer_repositories(id,workspace_id) ON DELETE SET NULL,
+            CHECK((approved_by IS NULL AND approved_at IS NULL AND approved_plan_sha256 IS NULL)
+               OR (approved_by IS NOT NULL AND approved_at IS NOT NULL AND approved_plan_sha256 IS NOT NULL))
+        )""",
+        "CREATE INDEX projects_scope_updated ON projects(workspace_id,principal_id,updated_at DESC,id)",
+        """CREATE TABLE project_requirements (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            project_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            req_key TEXT NOT NULL CHECK(length(trim(req_key)) BETWEEN 1 AND 40),
+            kind TEXT NOT NULL CHECK(kind IN ('functional','non_functional','constraint')),
+            title TEXT NOT NULL CHECK(length(trim(title)) BETWEEN 1 AND 240),
+            description TEXT NOT NULL DEFAULT '' CHECK(length(description)<=4000),
+            status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed','confirmed','rejected','superseded')),
+            priority TEXT NOT NULL DEFAULT 'must' CHECK(priority IN ('must','should','could')),
+            source_ref TEXT CHECK(source_ref IS NULL OR length(source_ref)<=500),
+            confirmed_by TEXT,
+            confirmed_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(project_id,req_key),
+            FOREIGN KEY(project_id,workspace_id,principal_id)
+                REFERENCES projects(id,workspace_id,principal_id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX project_requirements_scope ON project_requirements(project_id,workspace_id,principal_id,status,req_key)",
+        """CREATE TABLE project_decisions (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            project_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            decision_key TEXT NOT NULL CHECK(length(trim(decision_key)) BETWEEN 1 AND 40),
+            category TEXT NOT NULL CHECK(category IN ('architecture','technology','security','process','other')),
+            title TEXT NOT NULL CHECK(length(trim(title)) BETWEEN 1 AND 240),
+            rationale TEXT NOT NULL DEFAULT '' CHECK(length(rationale)<=4000),
+            consequences TEXT NOT NULL DEFAULT '' CHECK(length(consequences)<=4000),
+            status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed','approved','rejected','superseded')),
+            approved_by TEXT,
+            approved_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(project_id,decision_key),
+            FOREIGN KEY(project_id,workspace_id,principal_id)
+                REFERENCES projects(id,workspace_id,principal_id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX project_decisions_scope ON project_decisions(project_id,workspace_id,principal_id,status,decision_key)",
+        """CREATE TABLE project_milestones (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            project_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            milestone_key TEXT NOT NULL CHECK(length(trim(milestone_key)) BETWEEN 1 AND 40),
+            title TEXT NOT NULL CHECK(length(trim(title)) BETWEEN 1 AND 240),
+            description TEXT NOT NULL DEFAULT '' CHECK(length(description)<=4000),
+            status TEXT NOT NULL DEFAULT 'planned' CHECK(status IN ('planned','in_progress','blocked','completed','cancelled')),
+            depends_on_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(depends_on_json) AND json_type(depends_on_json)='array'),
+            acceptance_criteria_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(acceptance_criteria_json) AND json_type(acceptance_criteria_json)='array'),
+            mission_id TEXT,
+            sort_order INTEGER NOT NULL DEFAULT 0 CHECK(sort_order >= 0),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(project_id,milestone_key),
+            FOREIGN KEY(project_id,workspace_id,principal_id)
+                REFERENCES projects(id,workspace_id,principal_id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX project_milestones_scope ON project_milestones(project_id,workspace_id,principal_id,sort_order,milestone_key)",
+        """CREATE TABLE project_tasks (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            project_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            milestone_id TEXT REFERENCES project_milestones(id) ON DELETE SET NULL,
+            task_key TEXT NOT NULL CHECK(length(trim(task_key)) BETWEEN 1 AND 40),
+            title TEXT NOT NULL CHECK(length(trim(title)) BETWEEN 1 AND 240),
+            description TEXT NOT NULL DEFAULT '' CHECK(length(description)<=4000),
+            status TEXT NOT NULL DEFAULT 'todo' CHECK(status IN ('todo','in_progress','blocked','in_review','completed','cancelled')),
+            blocker_reason TEXT CHECK(blocker_reason IS NULL OR length(blocker_reason)<=1000),
+            depends_on_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(depends_on_json) AND json_type(depends_on_json)='array'),
+            acceptance_criteria_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(acceptance_criteria_json) AND json_type(acceptance_criteria_json)='array'),
+            orchestration_task_id TEXT,
+            coding_task_id TEXT,
+            source_refs_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(source_refs_json) AND json_type(source_refs_json)='array'),
+            commit_refs_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(commit_refs_json) AND json_type(commit_refs_json)='array'),
+            pr_refs_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(pr_refs_json) AND json_type(pr_refs_json)='array'),
+            verification_evidence_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(verification_evidence_json) AND json_type(verification_evidence_json)='array'),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(project_id,task_key),
+            FOREIGN KEY(project_id,workspace_id,principal_id)
+                REFERENCES projects(id,workspace_id,principal_id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX project_tasks_scope ON project_tasks(project_id,workspace_id,principal_id,status,task_key)",
+        """CREATE TABLE project_memories (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            project_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('fact','context','blocker','summary','lesson','daily_summary','weekly_summary')),
+            title TEXT NOT NULL CHECK(length(trim(title)) BETWEEN 1 AND 240),
+            content TEXT NOT NULL CHECK(length(trim(content)) BETWEEN 1 AND 4000),
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','superseded','deleted')),
+            source_ref TEXT CHECK(source_ref IS NULL OR length(source_ref)<=500),
+            retention_until TEXT,
+            created_by TEXT NOT NULL CHECK(length(trim(created_by)) BETWEEN 1 AND 200),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT,
+            FOREIGN KEY(project_id,workspace_id,principal_id)
+                REFERENCES projects(id,workspace_id,principal_id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX project_memories_scope ON project_memories(project_id,workspace_id,principal_id,status,updated_at DESC)",
+        """CREATE TABLE project_doc_sync (
+            project_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            relative_path TEXT NOT NULL CHECK(length(trim(relative_path)) BETWEEN 1 AND 240),
+            last_generated_sha256 TEXT NOT NULL CHECK(length(last_generated_sha256)=64),
+            last_proposal_id TEXT,
+            project_state_sha256 TEXT NOT NULL CHECK(length(project_state_sha256)=64),
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(project_id,relative_path),
+            FOREIGN KEY(project_id,workspace_id,principal_id)
+                REFERENCES projects(id,workspace_id,principal_id) ON DELETE CASCADE
+        )""",
     ),
 ))
 

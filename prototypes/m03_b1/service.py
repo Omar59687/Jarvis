@@ -77,6 +77,13 @@ from jarvis_core.orchestration import (
 )
 from jarvis_core.proactivity import ProactivityError, ProactivityService, suggestion_payload
 from jarvis_core.missions import MissionService
+from jarvis_core.project_intelligence import (
+    ProjectConflictError,
+    ProjectIntelligenceError,
+    ProjectIntelligenceService,
+    ProjectVerificationRequiredError,
+)
+from jarvis_core.project_docs import ProjectDocumentationService
 from jarvis_core.storage import (
     AccessDenied,
     ConversationMemoryChanged,
@@ -827,6 +834,19 @@ class LocalChatServer(ThreadingHTTPServer):
             ApprovedFileChangeService(configured_database, repositories=self.developer)
             if configured_database else None
         )
+        self.projects = (
+            ProjectIntelligenceService(configured_database)
+            if configured_database else None
+        )
+        self.project_docs = (
+            ProjectDocumentationService(
+                configured_database,
+                projects=self.projects,
+                repositories=self.developer,
+                file_changes=self.approved_changes,
+            )
+            if configured_database else None
+        )
         self.orchestration = (
             TaskOrchestrationService(configured_database, repositories=self.developer)
             if configured_database else None
@@ -1139,6 +1159,8 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         path, query = self._request_path()
         if query and not (path.startswith(f"{API_PREFIX}/developer/repositories")
                           or path.startswith(f"{API_PREFIX}/github")
+                          or path == f"{API_PREFIX}/projects"
+                          or path.startswith(f"{API_PREFIX}/projects/")
                           or self._is_task_route(path) or self._is_coding_change_route(path)):
             self._json(404, {"error": "not_found"})
             return
@@ -1238,6 +1260,11 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 return
             self._tasks_get(path, query)
             return
+        if path == f"{API_PREFIX}/projects" or path.startswith(f"{API_PREFIX}/projects/"):
+            if self._reject_foreign_origin_if_present():
+                return
+            self._projects_get(path, query)
+            return
         if path == f"{API_PREFIX}/memory-candidates":
             self._list_memory_candidates()
             return
@@ -1288,6 +1315,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 return
             self._github_post(path)
             return
+        if path == f"{API_PREFIX}/projects" or path.startswith(f"{API_PREFIX}/projects/"):
+            if query:
+                self._discard_bounded_request_body(ENGINEERING_REQUEST_MAX_BYTES)
+                self._json(404, {"error": "not_found"})
+                return
+            self._projects_post(path)
+            return
         if query:
             self._discard_bounded_request_body(post_body_limit)
             self._json(404, {"error": "not_found"})
@@ -1328,6 +1362,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         path, query = self._request_path()
         if self._is_task_route(path):
             self._json(405, {"error": "method_not_allowed"}, extra_headers={"Allow": "GET"})
+            return
+        if not query and path.startswith(f"{API_PREFIX}/projects/"):
+            self._projects_delete(path)
             return
         conversation_memory_prefix = f"{API_PREFIX}/conversation-memory/conversations/"
         if not query and path.startswith(conversation_memory_prefix):
@@ -1502,6 +1539,275 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "invalid_request"})
         except Exception:
             self._json(503, {"error": "coding_service_unavailable"})
+
+    def _projects_get(self, path: str, query: str) -> None:
+        context = self._authenticated_workspace(write=False)
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.projects
+        if service is None:
+            self._json(503, {"error": "project_service_unavailable"})
+            return
+        base = f"{API_PREFIX}/projects"
+        params = parse_qs(query, keep_blank_values=False)
+        try:
+            if path == base:
+                include_archived = params.get("include_archived", ["false"])[0].lower() == "true"
+                items = service.list_projects(actor, workspace, include_archived=include_archived)
+                self._json(200, {"projects": [p.to_dict() for p in items]})
+                return
+            rest = path[len(base) + 1:]
+            parts = rest.split("/")
+            project_id = parts[0]
+            if not re.fullmatch(r"[0-9a-f]{32}", project_id):
+                self._json(404, {"error": "not_found"})
+                return
+            if len(parts) == 1:
+                self._json(200, service.get_project_overview(actor, project_id, workspace_id=workspace))
+                return
+            if len(parts) == 2 and parts[1] == "context":
+                q = params.get("q", [None])[0]
+                max_chars_raw = params.get("max_chars", ["8000"])[0]
+                max_chars = int(max_chars_raw)
+                bundle = service.retrieve_project_context(
+                    actor, project_id, query=q, max_chars=max_chars, workspace_id=workspace
+                )
+                self._json(200, bundle.to_dict())
+                return
+            if len(parts) == 2 and parts[1] == "memories":
+                mems = service.list_memories(actor, project_id, workspace_id=workspace)
+                self._json(200, {"memories": [m.to_dict() for m in mems]})
+                return
+            self._json(404, {"error": "not_found"})
+        except AccessDenied:
+            self._json(403, {"error": "access_denied"})
+        except (ProjectIntelligenceError, ValueError) as exc:
+            self._json(400, {"error": str(exc)})
+
+    def _projects_post(self, path: str) -> None:
+        base = f"{API_PREFIX}/projects"
+        is_discuss_only = (path == f"{base}/discuss")
+        context = self._authenticated_workspace(write=not is_discuss_only)
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.projects
+        docs_service = self.server.project_docs
+        if service is None or docs_service is None:
+            self._json(503, {"error": "project_service_unavailable"})
+            return
+        value = self._read_json(ENGINEERING_REQUEST_MAX_BYTES)
+        if value is None:
+            return
+        try:
+            if path == base:
+                project = service.create_project(
+                    actor, workspace,
+                    str(value.get("name", "")),
+                    description=str(value.get("description", "")),
+                    slug=value.get("slug"),
+                    complexity=str(value.get("complexity", "standard")),
+                    repository_id=value.get("repository_id"),
+                    goals=value.get("goals"),
+                    non_goals=value.get("non_goals"),
+                )
+                self._json(201, {"project": project.to_dict()})
+                return
+            if path == f"{base}/discuss":
+                use_model = bool(value.get("use_local_model", False))
+                draft = service.discuss_project_idea(
+                    actor, workspace,
+                    str(value.get("idea", "")),
+                    answers=value.get("answers") if isinstance(value.get("answers"), dict) else None,
+                    complexity=value.get("complexity"),
+                    provider=self.server.generator if use_model else None,
+                    model=self.server.model if use_model else None,
+                )
+                if value.get("persist") is True:
+                    # Persisting requires WRITE permission
+                    self.server.database.require_access(actor, workspace, Permission.WRITE)
+                    overview = service.persist_discussion_draft(
+                        actor, workspace, draft,
+                        slug=value.get("slug"),
+                        repository_id=value.get("repository_id"),
+                    )
+                    self._json(201, {"draft": draft.to_dict(), "overview": overview})
+                    return
+                self._json(200, {"draft": draft.to_dict()})
+                return
+            rest = path[len(base) + 1:]
+            parts = rest.split("/")
+            project_id = parts[0]
+            if not re.fullmatch(r"[0-9a-f]{32}", project_id):
+                self._json(404, {"error": "not_found"})
+                return
+            sub = "/".join(parts[1:])
+            if sub == "requirements":
+                if "action" in value and value["action"] == "set_status":
+                    req = service.set_requirement_status(
+                        actor, project_id, str(value.get("req_key", "")),
+                        str(value.get("status", "")), workspace_id=workspace,
+                    )
+                    self._json(200, {"requirement": req.to_dict()})
+                    return
+                req = service.add_requirement(
+                    actor, project_id,
+                    str(value.get("req_key", "")),
+                    str(value.get("kind", "functional")),
+                    str(value.get("title", "")),
+                    description=str(value.get("description", "")),
+                    priority=str(value.get("priority", "must")),
+                    status=str(value.get("status", "proposed")),
+                    source_ref=value.get("source_ref"),
+                    workspace_id=workspace,
+                )
+                self._json(201, {"requirement": req.to_dict()})
+                return
+            if sub == "decisions":
+                if "action" in value and value["action"] == "set_status":
+                    dec = service.set_decision_status(
+                        actor, project_id, str(value.get("decision_key", "")),
+                        str(value.get("status", "")), workspace_id=workspace,
+                    )
+                    self._json(200, {"decision": dec.to_dict()})
+                    return
+                dec = service.add_decision(
+                    actor, project_id,
+                    str(value.get("decision_key", "")),
+                    str(value.get("category", "architecture")),
+                    str(value.get("title", "")),
+                    rationale=str(value.get("rationale", "")),
+                    consequences=str(value.get("consequences", "")),
+                    status=str(value.get("status", "proposed")),
+                    workspace_id=workspace,
+                )
+                self._json(201, {"decision": dec.to_dict()})
+                return
+            if sub == "milestones":
+                ms = service.add_milestone(
+                    actor, project_id,
+                    str(value.get("milestone_key", "")),
+                    str(value.get("title", "")),
+                    description=str(value.get("description", "")),
+                    depends_on=value.get("depends_on"),
+                    acceptance_criteria=value.get("acceptance_criteria"),
+                    mission_id=value.get("mission_id"),
+                    sort_order=int(value.get("sort_order", 0)),
+                    workspace_id=workspace,
+                )
+                self._json(201, {"milestone": ms.to_dict()})
+                return
+            if sub == "tasks":
+                action = value.get("action")
+                if action == "verify":
+                    task = service.record_task_verification(
+                        actor, project_id, str(value.get("task_key", "")),
+                        kind=str(value.get("kind", "test")),
+                        summary=str(value.get("summary", "")),
+                        passed=bool(value.get("passed", False)),
+                        reference=value.get("reference"),
+                        workspace_id=workspace,
+                    )
+                    self._json(200, {"task": task.to_dict()})
+                    return
+                if action == "update":
+                    task = service.update_task(
+                        actor, project_id, str(value.get("task_key", "")),
+                        status=value.get("status"),
+                        blocker_reason=value["blocker_reason"] if "blocker_reason" in value else ...,
+                        commit_refs=value.get("commit_refs"),
+                        pr_refs=value.get("pr_refs"),
+                        source_refs=value.get("source_refs"),
+                        workspace_id=workspace,
+                    )
+                    self._json(200, {"task": task.to_dict()})
+                    return
+                task = service.add_task(
+                    actor, project_id,
+                    str(value.get("task_key", "")),
+                    str(value.get("title", "")),
+                    description=str(value.get("description", "")),
+                    milestone_key=value.get("milestone_key"),
+                    depends_on=value.get("depends_on"),
+                    acceptance_criteria=value.get("acceptance_criteria"),
+                    orchestration_task_id=value.get("orchestration_task_id"),
+                    coding_task_id=value.get("coding_task_id"),
+                    source_refs=value.get("source_refs"),
+                    workspace_id=workspace,
+                )
+                self._json(201, {"task": task.to_dict()})
+                return
+            if sub == "plan/propose":
+                proj = service.propose_plan(actor, project_id, workspace_id=workspace)
+                self._json(200, {"project": proj.to_dict()})
+                return
+            if sub == "plan/approve":
+                result = service.approve_plan(
+                    actor, project_id,
+                    expected_plan_revision=int(value.get("expected_plan_revision", -1)),
+                    expected_plan_sha256=str(value.get("expected_plan_sha256", "")),
+                    confirmed=value.get("confirmed") is True,
+                    workspace_id=workspace,
+                )
+                self._json(200, result)
+                return
+            if sub == "memories":
+                mem = service.add_memory(
+                    actor, project_id,
+                    str(value.get("kind", "fact")),
+                    str(value.get("title", "")),
+                    str(value.get("content", "")),
+                    source_ref=value.get("source_ref"),
+                    retention_days=value.get("retention_days"),
+                    workspace_id=workspace,
+                )
+                self._json(201, {"memory": mem.to_dict()})
+                return
+            if sub == "docs/preview":
+                preview = docs_service.preview_documentation(
+                    actor, project_id, paths=value.get("paths"), workspace_id=workspace
+                )
+                preview.pop("_items", None)
+                self._json(200, preview)
+                return
+            if sub == "docs/propose":
+                proposal_result = docs_service.propose_documentation(
+                    actor, project_id,
+                    paths=value.get("paths"),
+                    allow_conflicts=bool(value.get("allow_conflicts", False)),
+                    expected_base_commit=value.get("expected_base_commit"),
+                    workspace_id=workspace,
+                )
+                self._json(201, proposal_result)
+                return
+            self._json(404, {"error": "not_found"})
+        except (AccessDenied, CodingAuthorizationDenied):
+            self._json(403, {"error": "access_denied"})
+        except (ProjectConflictError, ProjectVerificationRequiredError, StaleRepository) as exc:
+            self._json(409, {"error": str(exc)})
+        except (ProjectIntelligenceError, ValueError, TypeError) as exc:
+            self._json(400, {"error": str(exc)})
+
+    def _projects_delete(self, path: str) -> None:
+        context = self._authenticated_workspace(write=True)
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.projects
+        if service is None:
+            self._json(503, {"error": "project_service_unavailable"})
+            return
+        base = f"{API_PREFIX}/projects/"
+        parts = path[len(base):].split("/")
+        if len(parts) == 3 and parts[1] == "memories" and re.fullmatch(r"[0-9a-f]{32}", parts[0]) and re.fullmatch(r"[0-9a-f]{32}", parts[2]):
+            try:
+                deleted = service.delete_memory(actor, parts[0], parts[2], workspace_id=workspace)
+                self._json(200, {"deleted": deleted})
+            except AccessDenied:
+                self._json(403, {"error": "access_denied"})
+            return
+        self._json(404, {"error": "not_found"})
 
     def _coding_changes_post(self, path: str) -> None:
         context = self._authenticated_workspace(write=True)
