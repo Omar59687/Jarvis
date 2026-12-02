@@ -18,7 +18,7 @@ from jarvis_core.github_service import GitHubService, _remote_text
 from jarvis_core.diagnostic_evidence import DiagnosticReportValidator
 from jarvis_core.context_intelligence import ContextIntelligenceEngine
 from jarvis_core.intelligence_router import TaskCategory
-from jarvis_core.storage import AccessDenied, Database, Permission, WorkspaceKind
+from jarvis_core.storage import AccessDenied, Database, Permission, SCHEMA_VERSION, WorkspaceKind
 
 
 class MemoryCredentials:
@@ -218,7 +218,9 @@ class GitHubServiceTests(unittest.TestCase):
 
     def test_database_migration_v20_is_additive_and_workspace_scoped(self):
         with self.db._connection() as con:
-            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 20)
+            version = con.execute("PRAGMA user_version").fetchone()[0]
+            self.assertGreaterEqual(version, 20)
+            self.assertEqual(version, SCHEMA_VERSION)
             tables = {x[0] for x in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertIn("github_connections", tables)
         self.assertIn("github_repository_links", tables)

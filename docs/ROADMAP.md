@@ -26,6 +26,8 @@ For each milestone:
 | M07 | Native Windows Desktop Assistant | Local tray companion for the existing authenticated dashboard, backend status, optional shortcut, opt-in notifications, and existing push-to-talk UI; no computer automation | Single-instance and graceful companion lifecycle; numeric-loopback-only health; no autostart; preserve browser session and M04/M06 permissions |
 | M08 | Mission Mode, Proactivity and Reliability | Opt-in proactive suggestions and bounded multi-step missions | Explicit goals, permission policy, budget/time limits, audit, stop control, failure recovery |
 | M11-A | Read-only GitHub engineering intelligence | Workspace-scoped GitHub App device authorization, credential-vault storage, repository/PR/issue/CI evidence, provenance-aware local planning and proposals | Mocked security/permission tests; owner-configured live acceptance on a synthetic repository; no GitHub writes; preserve HTTP 423 execution gate |
+| M12 | Autonomous Intelligence & Engineering | Evolution into a persistent, resource-aware software engineering manager across five logical packages (M12-A through M12-E) | Workspace/principal isolation; human-approved plans and writes; controlled external coding-agent contracts; bounded retrieval; preserved security gates |
+| M13 | Production Readiness | Unified lifecycle, Windows installer/onboarding, refined UI/voice/companion, resource optimization, durable recovery, independent security review, and Jarvis V1 release | End-to-end autonomous project challenge; independent security review; packaging and V1 release criteria |
 | P2-A | Authenticated Memory and Evidence Chat | Proposed first memory-powered chat using one authorized workspace, citations, and explicit memory approval | Server-derived actor identity; READ/WRITE checks; one-workspace RAG; citation provenance; no transcript persistence; approval snapshot/replay tests |
 | P2-A1 | Trusted Principal and Workspace Session Binding | Bind paired sessions to one explicitly configured principal; expose READ-filtered workspace listing and validated session selection | Identity spoof rejection; exact Host/Origin/CSRF; cross-workspace denial; revocation clears selection; existing chat regressions |
 | P2-A2 | Evidence-backed Chat | Reuse provider-neutral RAG and permission-filtered documents plus approved memories | READ rechecks; strict citation validation; bounded provenance; abstention; no cross-workspace access |
@@ -167,5 +169,34 @@ citation click-navigation is not yet included, repository Q&A does not establish
 exhaustive call-site discovery, the UI is an initial functional integration,
 M11-A workflow diagnosis remains HTTP 503, and production engineering execution
 remains HTTP 423.
+
+## Approved Jarvis V1 Roadmap (M12–M13)
+
+**Confirmed:** The project owner has approved the revised M12/M13 direction for
+evolving Jarvis from a local AI assistant into a persistent, resource-aware
+software engineering manager capable of understanding projects, planning
+development, coordinating external coding agents, reviewing implementation, and
+eventually delivering tested applications through GitHub. These are logical
+implementation packages, not separate micro-milestones.
+
+### M12 — Autonomous Intelligence & Engineering
+
+- **M12-A:** Project intelligence, persistent project state, documentation management, and improved memory. *(Implemented on `feature/m12-a-project-intelligence`; see [M12-A Project Intelligence](M12A_PROJECT_INTELLIGENCE.md).)*
+- **M12-B:** T3 Code and external coding-agent integration.
+- **M12-C:** Autonomous engineering orchestration, controlled GitHub writes, implementation, testing, review, repair, commits, and pull requests.
+- **M12-D:** Advanced repository and website reverse engineering, reusable engineering skills, and visual verification.
+- **M12-E:** Personal assistant, Windows automation, browser workflows, reminders, and voice-controlled actions.
+
+### M13 — Production Readiness
+
+- Unified startup and shutdown.
+- Windows installer and onboarding.
+- Improved dashboard, VS Code, voice, and companion experience.
+- Resource optimization and reliable model lifecycle.
+- Durable workflow recovery.
+- Credential management, security, and privacy.
+- Independent security review.
+- Final end-to-end autonomous project challenge.
+- Packaging and Jarvis V1 release.
 
 M01's acceptance report retains unresolved cross-workspace consent and other documented limitations; aggregation remains unsupported and denied by default. P2-A1 through A4 are implemented, with owner live acceptance and independent review still required. P3 includes terminal-approved repositories under existing approved roots, commit-pinned Git-object indexing, multi-language partial metadata, a bounded permission-scoped graph, commit changes, source citations, and the developer dashboard. M05 extends that foundation; it is not a complete semantic analyzer and never executes repository code. **M09 implementation delivery is complete; merge with production execution strictly disabled is GO (subject to CI and final owner approval); production execution activation remains NO-GO:** it includes a digest-pinned opt-in Docker acceptance backend, durable replay receipts, bounded automatic repair, schema-v19 durable scoped engineering jobs, authenticated plan/approval/cancellation/patch-review routes, a bilingual English/Arabic dashboard workflow, and a bounded `EngineeringJobWorkerManager` wired behind the default-off `engineering_execution_enabled=False` gate (HTTP `423 real_execution_disabled`). Full Python regression (504 run, 494 passed, 10 platform/privilege skips, 0 failures), Node regression (28/28), live Qwen 3.5 4B authenticated coding/testing/repair workflow, authenticated browser acceptance, and Docker containment/cancellation acceptance passed within their documented test scopes with zero residual containers. Per the project owner's approved acceptance revision (2026-11-28), independent human security review of the Docker Desktop/WSL2 host boundary is deferred as a merge prerequisite and remains mandatory before production execution can be activated, along with image supply-chain governance, operator activation policy, and quarantine-clearance policy; no later milestone may bypass these activation gates. See [M09 implementation status](M09_IMPLEMENTATION.md), [M09 security review handoff](M09_SECURITY_REVIEW_HANDOFF.md), [M06 approval-controlled execution](M06_APPROVAL_CONTROLLED_EXECUTION.md), [P3 implementation and limits](P3_DEVELOPER_INTELLIGENCE.md), [M05 Developer Intelligence 2.0](M05_DEVELOPER_INTELLIGENCE_2.md), [P4 architecture](P4_SUPERVISED_CODING_AGENTS_DESIGN.md), and [P4 acceptance plan](P4_SECURITY_AND_ACCEPTANCE_PLAN.md).

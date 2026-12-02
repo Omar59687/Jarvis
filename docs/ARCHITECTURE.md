@@ -157,3 +157,20 @@ assessments remain non-executing, and M08 missions remain simulation-only. See
 [M09 implementation status](M09_IMPLEMENTATION.md), [M09 security review
 handoff](M09_SECURITY_REVIEW_HANDOFF.md), and [M06-B Windows execution
 isolation](M06B_WINDOWS_EXECUTION_ISOLATION.md).
+
+## 12. M12-A Project Intelligence & External-Agent Contract Layer
+
+M12-A extends the SQLite persistence layer to schema `v21` with workspace- and
+principal-isolated project state (`projects`, `project_requirements`,
+`project_decisions`, `project_milestones`, `project_tasks`, `project_memories`,
+and `project_doc_sync`). `ProjectIntelligenceService` reuses `Database`
+workspace permissions and links optionally to existing `developer_repositories`,
+`missions`, `orchestration_tasks`, and `coding_tasks` records without creating a
+parallel task engine. `ProjectDocumentationService` generates deterministic
+Markdown updates preserving user-authored sections and submits changes solely
+through `ApprovedFileChangeService`. `jarvis_core/external_agents.py` defines
+capability-checked contracts and deterministic mock adapters (`is_live=False`)
+for future local and external coding-agent integration in M12-B. Production
+engineering execution (`HTTP 423`), read-only GitHub, and M11-A workflow
+diagnosis (`HTTP 503`) restrictions remain unchanged. See
+[M12-A Project Intelligence](M12A_PROJECT_INTELLIGENCE.md).
