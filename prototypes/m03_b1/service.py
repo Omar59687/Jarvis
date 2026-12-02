@@ -2077,6 +2077,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                         actor, sid,
                         resolution_note=self._strict_str(value, "resolution_note", required=True),
                         confirmed=self._strict_bool(value, "confirmed", required=True),
+                        termination_evidence=value.get("termination_evidence"),
                         workspace_id=workspace,
                     )
                     self._json(200, {"session": session.to_dict()})

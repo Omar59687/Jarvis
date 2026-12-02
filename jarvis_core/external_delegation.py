@@ -1075,16 +1075,45 @@ class ExternalDelegationService:
         *,
         resolution_note: str,
         confirmed: bool,
+        termination_evidence: dict[str, Any] | None = None,
         workspace_id: str | None = None,
     ) -> DurableExternalSession:
         """Explicitly reconcile a quarantined session to release the concurrency slot.
 
-        Artifacts remain blocked (verification_state='rejected'); the session
-        transitions to 'interrupted' only after explicit owner confirmation.
+        Requires credible structured termination_evidence proving BOTH local container
+        termination/cleanup AND confirmed remote execution stop (e.g. provider API
+        confirmation or verified session TTL expiry). A bare confirmation flag or
+        arbitrary resolution note cannot release an unresolved active session.
         """
         if confirmed is not True:
             raise AccessDenied("explicit_owner_confirmation_required")
         note = _nonempty(resolution_note, "resolution_note", max_length=500)
+        if not isinstance(termination_evidence, dict):
+            raise ExternalDelegationConflictError("credible_termination_evidence_required")
+        local_stopped = termination_evidence.get("local_container_terminated")
+        cleanup_verified = termination_evidence.get("container_cleanup_verified")
+        remote_stopped = termination_evidence.get("remote_execution_stopped")
+        source = termination_evidence.get("evidence_source")
+        digest = termination_evidence.get("evidence_digest")
+        allowed_sources = frozenset({
+            "docker_inspect_absent",
+            "provider_api_confirmed",
+            "session_ttl_expired_verified",
+        })
+        if (
+            type(local_stopped) is not bool
+            or type(cleanup_verified) is not bool
+            or type(remote_stopped) is not bool
+            or not (local_stopped and cleanup_verified and remote_stopped)
+            or not isinstance(source, str)
+            or source not in allowed_sources
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+        ):
+            raise ExternalDelegationConflictError(
+                "credible_termination_evidence_incomplete_or_unconfirmed"
+            )
         now = _now()
         with self.db._connection() as connection:
             self.db._begin(connection)
@@ -1097,15 +1126,21 @@ class ExternalDelegationService:
                        SET state='interrupted', verification_state='rejected',
                            cancellation_reason=?, updated_at=?
                        WHERE id=?""",
-                    (f"reconciled: {note}"[:500], now, session.id),
+                    (f"reconciled ({source}): {note}"[:500], now, session.id),
                 )
                 self._append_event(
                     connection, session.id, session.workspace_id, session.principal_id,
-                    "delegation.quarantine_reconciled", {"resolution_note": note[:200]},
+                    "delegation.quarantine_reconciled",
+                    {
+                        "resolution_note": note[:200],
+                        "evidence_source": source,
+                        "evidence_digest": digest,
+                    },
                 )
                 self.db._insert_audit(
                     connection, session.workspace_id, actor_id, "external_agent.quarantine_reconciled",
-                    "external_agent_session", session.id, {"resolution_note": note[:200]},
+                    "external_agent_session", session.id,
+                    {"evidence_source": source, "evidence_digest": digest},
                 )
                 row = connection.execute("SELECT * FROM external_agent_sessions WHERE id=?", (session.id,)).fetchone()
                 self.db._commit(connection)

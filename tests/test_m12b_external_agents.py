@@ -427,9 +427,34 @@ class ExternalDelegationServiceTests(unittest.TestCase):
         with self.assertRaises(ExternalDelegationConflictError):
             svc.start_session("alice", s_blocked.id)
 
-        # Owner explicitly reconciles quarantined session -> releases concurrency slot, keeps artifacts rejected
+        # Bare confirmation without credible termination evidence MUST fail!
+        with self.assertRaises(ExternalDelegationConflictError):
+            svc.reconcile_quarantined_session(
+                "alice", s.id, resolution_note="Just trust me", confirmed=True,
+            )
+        # Local container stopped alone without remote_execution_stopped=True MUST fail!
+        with self.assertRaises(ExternalDelegationConflictError):
+            svc.reconcile_quarantined_session(
+                "alice", s.id, resolution_note="Local stopped only", confirmed=True,
+                termination_evidence={
+                    "local_container_terminated": True,
+                    "container_cleanup_verified": True,
+                    "remote_execution_stopped": False,
+                    "evidence_source": "docker_inspect_absent",
+                    "evidence_digest": "c" * 64,
+                },
+            )
+
+        # Owner reconciles with complete credible termination evidence -> releases concurrency slot
         reconciled = svc.reconcile_quarantined_session(
             "alice", s.id, resolution_note="Confirmed remote process stopped", confirmed=True,
+            termination_evidence={
+                "local_container_terminated": True,
+                "container_cleanup_verified": True,
+                "remote_execution_stopped": True,
+                "evidence_source": "provider_api_confirmed",
+                "evidence_digest": "d" * 64,
+            },
         )
         self.assertEqual(reconciled.state, "interrupted")
         self.assertEqual(reconciled.verification_state, "rejected")
