@@ -73,6 +73,22 @@ A minimal bilingual External Agent Delegation panel (`#external-delegation-panel
     - `non_root_uid=65532`, `read_only_root=True`, `zero_host_mounts=True`, `root_write_blocked=True`, `host_canary_inaccessible=True`, `direct_internet_blocked=True`, `proxy_disallowed_host_blocked=True` (`github.com:443` → `403`), `proxy_host_loopback_blocked=True` (`127.0.0.1:443` → `403`), `cleanup_verified=True` (`0` residual containers, `0` residual networks), `all_passed=True`.
     - **Measured resource usage:** Agent container `6.47 MiB` (`6,783,238` bytes); Docker Desktop + WSL2 engine startup reduced host free RAM from `5,959 MiB` to `3,127 MiB` (`~2,832 MiB` WSL2 VM overhead); canary execution delta was `72 MiB` (`3,127 MiB` → `3,055 MiB` free on `15,676 MiB` host).
   - Hardened `ExternalDelegationService.reconcile_quarantined_session()` to require structured `termination_evidence` (`local_container_terminated=True`, `container_cleanup_verified=True`, `remote_execution_stopped=True`, valid `evidence_source`, and 64-char hex `evidence_digest`) rather than a bare confirmation flag.
-- **Live Acceptance Boundary (Owner Auth & Route Approval Required):**
-  - Because direct containerized Codex (`codex-container`) is a distinct route from the previously approved Codex-through-T3-Code route, **Live Tests A & C** are paused at the owner-action boundary awaiting: (1) explicit owner approval for up to 2 bounded synthetic sessions on direct containerized Codex (`api.openai.com` only, 120s max), (2) building/pinning a digest-pinned Linux Codex CLI image, and (3) providing a dedicated, minimally scoped authentication credential (never extracted from T3 Code).
+- **Remediation 4 — Digest-Pinned Linux Codex Image, Live Codex Image Canaries & Trusted Reconciliation Receipts (COMPLETED):**
+  - Added `docker/codex-sandbox/Dockerfile` pinning:
+    - Base image: `node@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb` (`node:22-slim`)
+    - Package: `@openai/codex@0.173.0` (`Apache-2.0`, npm provenance attestations verified, integrity `sha512-DmeLXq5gNEktKqi4k3/VolB8oS5g36gtGbd5Oovuwj7wk5pRbtRb90KOvtUz4+2nZPh2GKC0apNxkVyYz/OD1A==`)
+    - Built image tag & immutable ID: `jarvis-codex-sandbox:0.173.0` (`sha256:7afc7e6647fc10a3290435dfbb9aab4b9e1c828c58a2cc9237f9ac3639c5c56f`).
+  - **Live Codex Image Canary Evidence (`ContainerizedAgentRunner.run_codex_image_canaries()`, zero provider calls, zero paid quota):**
+    - `codex_version="codex-cli 0.173.0"`, `non_root_uid=65532`, `read_only_root=True`, `zero_host_mounts=True`, `root_write_blocked=True`, `host_canary_inaccessible=True`, `auth_separate_from_workspace=True`, `direct_internet_blocked=True`, `proxy_disallowed_host_blocked=True`, `proxy_host_loopback_blocked=True`, `cleanup_verified=True` (`0` residual containers, `0` residual networks), `measured_memory_bytes=10165944` (`~9.69 MiB`), `all_passed=True`.
+  - **Quarantine Reconciliation Hardening:** Replaced caller-supplied `termination_evidence` with process-local HMAC-signed `TrustedReconciliationReceipt` (`jarvis_core/external_delegation.py`). HTTP `/reconcile` now calls `verify_and_reconcile_quarantined_session()`, which actively queries the adapter and retains quarantine (`HTTP 409`) whenever remote termination cannot be independently confirmed.
+  - **Subscription Authentication (ChatGPT Device Auth — Zero API Key Needed):**
+    - Verified `codex login --device-auth` is natively supported in `codex-cli 0.173.0`.
+    - Created dedicated isolated Docker volume `jarvis-m12b-codex-auth` (mounted at `/codex-auth`, separate from `/workspace`; never touches T3 Code's credentials).
+    - Exact allowlisted outbound HTTPS endpoints for subscription auth & inference: `auth.openai.com:443`, `chatgpt.com:443`, `api.openai.com:443` (all other hosts and private/loopback IPs remain blocked `403`).
+- **Owner Action Required to Execute Live Tests A & C:**
+  - Run the one-time ChatGPT subscription device-auth login inside the isolated container (stores session strictly in `jarvis-m12b-codex-auth`, zero API key or extra API spending):
+    ```powershell
+    docker run --rm -it --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 65532:65532 --memory 512m --pids-limit 64 --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,uid=65532,gid=65532,mode=700 -v jarvis-m12b-codex-auth:/codex-auth jarvis-codex-sandbox:0.173.0 login --device-auth
+    ```
+  - Once you complete the browser device-code sign-in, confirm here and I will run Live Tests A & C through Jarvis immediately.
 - **Deferred to M12-C:** Autonomous implementation/test/repair loop, independent trusted sandbox verifier integration, controlled GitHub writes, and live OpenCode ACP client.

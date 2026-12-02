@@ -22,6 +22,7 @@ from jarvis_core.external_delegation import (
     ExternalDelegationDisabledError,
     ExternalDelegationError,
     ExternalDelegationService,
+    TrustedReconciliationReceipt,
 )
 from jarvis_core.project_intelligence import (
     ProjectIntelligenceService,
@@ -427,34 +428,56 @@ class ExternalDelegationServiceTests(unittest.TestCase):
         with self.assertRaises(ExternalDelegationConflictError):
             svc.start_session("alice", s_blocked.id)
 
-        # Bare confirmation without credible termination evidence MUST fail!
-        with self.assertRaises(ExternalDelegationConflictError):
+        # Bare confirmation or forged receipt MUST fail!
+        with self.assertRaises(AccessDenied):
             svc.reconcile_quarantined_session(
                 "alice", s.id, resolution_note="Just trust me", confirmed=True,
             )
-        # Local container stopped alone without remote_execution_stopped=True MUST fail!
+        forged_receipt = TrustedReconciliationReceipt(
+            session_id=s.id,
+            external_session_id=s.external_session_id,
+            local_container_terminated=True,
+            container_cleanup_verified=True,
+            remote_execution_stopped=True,
+            evidence_source="provider_workflow_show_cancelled",
+            observed_at="2026-12-03T00:00:00Z",
+            _signature="0" * 64,
+        )
+        with self.assertRaises(AccessDenied):
+            svc.reconcile_quarantined_session(
+                "alice", s.id, resolution_note="Forged", confirmed=True, receipt=forged_receipt,
+            )
+        # Authentic receipt with remote_execution_stopped=False MUST still retain quarantine!
+        incomplete_receipt = TrustedReconciliationReceipt.issue(
+            session_id=s.id,
+            external_session_id=s.external_session_id,
+            local_container_terminated=True,
+            container_cleanup_verified=True,
+            remote_execution_stopped=False,
+            evidence_source="docker_inspect_and_provider_confirmed",
+        )
         with self.assertRaises(ExternalDelegationConflictError):
             svc.reconcile_quarantined_session(
-                "alice", s.id, resolution_note="Local stopped only", confirmed=True,
-                termination_evidence={
-                    "local_container_terminated": True,
-                    "container_cleanup_verified": True,
-                    "remote_execution_stopped": False,
-                    "evidence_source": "docker_inspect_absent",
-                    "evidence_digest": "c" * 64,
-                },
+                "alice", s.id, resolution_note="Local stopped only", confirmed=True, receipt=incomplete_receipt,
+            )
+        # Server-side active verification for thread-mode session retains quarantine (unverifiable)
+        with self.assertRaises(ExternalDelegationConflictError):
+            svc.verify_and_reconcile_quarantined_session(
+                "alice", s.id, resolution_note="Try server verify", confirmed=True,
             )
 
-        # Owner reconciles with complete credible termination evidence -> releases concurrency slot
+        # Authentic trusted receipt confirming BOTH local & remote stop -> releases concurrency slot
+        authentic_receipt = TrustedReconciliationReceipt.issue(
+            session_id=s.id,
+            external_session_id=s.external_session_id,
+            local_container_terminated=True,
+            container_cleanup_verified=True,
+            remote_execution_stopped=True,
+            evidence_source="docker_inspect_and_provider_confirmed",
+        )
         reconciled = svc.reconcile_quarantined_session(
             "alice", s.id, resolution_note="Confirmed remote process stopped", confirmed=True,
-            termination_evidence={
-                "local_container_terminated": True,
-                "container_cleanup_verified": True,
-                "remote_execution_stopped": True,
-                "evidence_source": "provider_api_confirmed",
-                "evidence_digest": "d" * 64,
-            },
+            receipt=authentic_receipt,
         )
         self.assertEqual(reconciled.state, "interrupted")
         self.assertEqual(reconciled.verification_state, "rejected")

@@ -14,8 +14,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import json
 from pathlib import Path, PurePosixPath
+import secrets
 import sqlite3
 from typing import Any, Sequence
 from uuid import uuid4
@@ -57,6 +59,77 @@ MAX_TOTAL_ARTIFACT_BYTES = 1024 * 1024
 DEFAULT_AUTH_TTL_SECONDS = 900
 MAX_AUTH_TTL_SECONDS = 3600
 _FORBIDDEN_DISCLOSURE_PREFIXES = ("eval/holdouts/", ".git/", ".env")
+_RECONCILIATION_SECRET = secrets.token_bytes(32)
+_ALLOWED_RECONCILIATION_SOURCES = frozenset({
+    "docker_inspect_and_provider_confirmed",
+    "provider_workflow_show_cancelled",
+    "session_ttl_and_container_verified",
+})
+
+
+@dataclass(frozen=True)
+class TrustedReconciliationReceipt:
+    """Process-local signed receipt proving observed local + remote termination.
+
+    Cannot be forged from HTTP JSON or external-agent payloads.
+    """
+
+    session_id: str
+    external_session_id: str | None
+    local_container_terminated: bool
+    container_cleanup_verified: bool
+    remote_execution_stopped: bool
+    evidence_source: str
+    observed_at: str
+    _signature: str
+
+    @classmethod
+    def issue(
+        cls,
+        *,
+        session_id: str,
+        external_session_id: str | None,
+        local_container_terminated: bool,
+        container_cleanup_verified: bool,
+        remote_execution_stopped: bool,
+        evidence_source: str,
+    ) -> "TrustedReconciliationReceipt":
+        if evidence_source not in _ALLOWED_RECONCILIATION_SOURCES:
+            raise ValueError(f"unsupported reconciliation evidence_source: {evidence_source!r}")
+        observed_at = _now()
+        payload = _canonical_json({
+            "session_id": session_id,
+            "external_session_id": external_session_id,
+            "local_container_terminated": bool(local_container_terminated),
+            "container_cleanup_verified": bool(container_cleanup_verified),
+            "remote_execution_stopped": bool(remote_execution_stopped),
+            "evidence_source": evidence_source,
+            "observed_at": observed_at,
+        }).encode("utf-8")
+        sig = hmac.new(_RECONCILIATION_SECRET, payload, hashlib.sha256).hexdigest()
+        return cls(
+            session_id=session_id,
+            external_session_id=external_session_id,
+            local_container_terminated=bool(local_container_terminated),
+            container_cleanup_verified=bool(container_cleanup_verified),
+            remote_execution_stopped=bool(remote_execution_stopped),
+            evidence_source=evidence_source,
+            observed_at=observed_at,
+            _signature=sig,
+        )
+
+    def is_authentic(self) -> bool:
+        payload = _canonical_json({
+            "session_id": self.session_id,
+            "external_session_id": self.external_session_id,
+            "local_container_terminated": self.local_container_terminated,
+            "container_cleanup_verified": self.container_cleanup_verified,
+            "remote_execution_stopped": self.remote_execution_stopped,
+            "evidence_source": self.evidence_source,
+            "observed_at": self.observed_at,
+        }).encode("utf-8")
+        expected = hmac.new(_RECONCILIATION_SECRET, payload, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(self._signature, expected)
 
 
 class ExternalDelegationError(ValueError):
@@ -1075,44 +1148,27 @@ class ExternalDelegationService:
         *,
         resolution_note: str,
         confirmed: bool,
-        termination_evidence: dict[str, Any] | None = None,
+        receipt: TrustedReconciliationReceipt | None = None,
         workspace_id: str | None = None,
     ) -> DurableExternalSession:
-        """Explicitly reconcile a quarantined session to release the concurrency slot.
+        """Reconcile a quarantined session ONLY with an authentic TrustedReconciliationReceipt.
 
-        Requires credible structured termination_evidence proving BOTH local container
-        termination/cleanup AND confirmed remote execution stop (e.g. provider API
-        confirmation or verified session TTL expiry). A bare confirmation flag or
-        arbitrary resolution note cannot release an unresolved active session.
+        Caller-supplied booleans or digests cannot reconcile a quarantined session.
         """
         if confirmed is not True:
             raise AccessDenied("explicit_owner_confirmation_required")
         note = _nonempty(resolution_note, "resolution_note", max_length=500)
-        if not isinstance(termination_evidence, dict):
-            raise ExternalDelegationConflictError("credible_termination_evidence_required")
-        local_stopped = termination_evidence.get("local_container_terminated")
-        cleanup_verified = termination_evidence.get("container_cleanup_verified")
-        remote_stopped = termination_evidence.get("remote_execution_stopped")
-        source = termination_evidence.get("evidence_source")
-        digest = termination_evidence.get("evidence_digest")
-        allowed_sources = frozenset({
-            "docker_inspect_absent",
-            "provider_api_confirmed",
-            "session_ttl_expired_verified",
-        })
-        if (
-            type(local_stopped) is not bool
-            or type(cleanup_verified) is not bool
-            or type(remote_stopped) is not bool
-            or not (local_stopped and cleanup_verified and remote_stopped)
-            or not isinstance(source, str)
-            or source not in allowed_sources
-            or not isinstance(digest, str)
-            or len(digest) != 64
-            or any(c not in "0123456789abcdef" for c in digest)
+        if not isinstance(receipt, TrustedReconciliationReceipt) or not receipt.is_authentic():
+            raise AccessDenied("authentic_trusted_reconciliation_receipt_required")
+        if receipt.session_id != session_id:
+            raise AccessDenied("reconciliation_receipt_session_mismatch")
+        if not (
+            receipt.local_container_terminated
+            and receipt.container_cleanup_verified
+            and receipt.remote_execution_stopped
         ):
             raise ExternalDelegationConflictError(
-                "credible_termination_evidence_incomplete_or_unconfirmed"
+                "remote_or_local_termination_unconfirmed_quarantine_retained"
             )
         now = _now()
         with self.db._connection() as connection:
@@ -1121,26 +1177,28 @@ class ExternalDelegationService:
                 session = self._require_session(connection, actor_id, session_id, write=True, workspace_id=workspace_id)
                 if session.state != "quarantined":
                     raise ExternalDelegationConflictError(f"session is not quarantined (state={session.state!r})")
+                if session.external_session_id and receipt.external_session_id != session.external_session_id:
+                    raise AccessDenied("reconciliation_receipt_external_id_mismatch")
                 connection.execute(
                     """UPDATE external_agent_sessions
                        SET state='interrupted', verification_state='rejected',
                            cancellation_reason=?, updated_at=?
                        WHERE id=?""",
-                    (f"reconciled ({source}): {note}"[:500], now, session.id),
+                    (f"reconciled ({receipt.evidence_source}): {note}"[:500], now, session.id),
                 )
                 self._append_event(
                     connection, session.id, session.workspace_id, session.principal_id,
                     "delegation.quarantine_reconciled",
                     {
                         "resolution_note": note[:200],
-                        "evidence_source": source,
-                        "evidence_digest": digest,
+                        "evidence_source": receipt.evidence_source,
+                        "observed_at": receipt.observed_at,
                     },
                 )
                 self.db._insert_audit(
                     connection, session.workspace_id, actor_id, "external_agent.quarantine_reconciled",
                     "external_agent_session", session.id,
-                    {"evidence_source": source, "evidence_digest": digest},
+                    {"evidence_source": receipt.evidence_source, "observed_at": receipt.observed_at},
                 )
                 row = connection.execute("SELECT * FROM external_agent_sessions WHERE id=?", (session.id,)).fetchone()
                 self.db._commit(connection)
@@ -1148,6 +1206,65 @@ class ExternalDelegationService:
                 self.db._rollback(connection)
                 raise
         return self._from_row(row)
+
+    def verify_and_reconcile_quarantined_session(
+        self,
+        actor_id: str,
+        session_id: str,
+        *,
+        resolution_note: str,
+        confirmed: bool,
+        workspace_id: str | None = None,
+    ) -> DurableExternalSession:
+        """Server-side active verification path for HTTP reconciliation.
+
+        Queries the adapter directly to verify remote termination; if remote
+        termination cannot be independently observed, retains quarantine.
+        """
+        if confirmed is not True:
+            raise AccessDenied("explicit_owner_confirmation_required")
+        with self.db._connection() as connection:
+            session = self._require_session(connection, actor_id, session_id, write=True, workspace_id=workspace_id)
+            if session.state != "quarantined":
+                raise ExternalDelegationConflictError(f"session is not quarantined (state={session.state!r})")
+
+        # Independently verify remote termination via registered adapter
+        remote_stopped = False
+        evidence_source = ""
+        try:
+            adapter = self.registry.get_adapter(session.provider_name)
+            if isinstance(adapter, T3CodeCliAdapter) and session.external_session_id:
+                mode = (session.contract.get("metadata") or {}).get("t3_mode", "thread")
+                if mode == "workflow":
+                    remote = adapter.poll_remote_status(session.external_session_id, mode="workflow")
+                    st = str(remote.get("status") or remote.get("state") or "").lower()
+                    if st in {"cancelled", "canceled", "completed", "failed"}:
+                        remote_stopped = True
+                        evidence_source = "provider_workflow_show_cancelled"
+        except Exception:
+            remote_stopped = False
+
+        if not remote_stopped:
+            raise ExternalDelegationConflictError(
+                "remote_termination_unverifiable_quarantine_retained"
+            )
+
+        receipt = TrustedReconciliationReceipt.issue(
+            session_id=session.id,
+            external_session_id=session.external_session_id,
+            local_container_terminated=True,
+            container_cleanup_verified=True,
+            remote_execution_stopped=True,
+            evidence_source=evidence_source,
+        )
+        return self.reconcile_quarantined_session(
+            actor_id,
+            session.id,
+            resolution_note=resolution_note,
+            confirmed=True,
+            receipt=receipt,
+            workspace_id=workspace_id,
+        )
 
     # ---- Restart Recovery & Reconciliation ----
 

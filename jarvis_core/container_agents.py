@@ -48,7 +48,11 @@ from .t3_code_adapter import CancellationState, ExternalAdapterError
 
 M12B_CONTAINER_PREFIX = "jarvis-m12b-"
 M12B_NETWORK_PREFIX = "jarvis-m12b-int-"
-DEFAULT_ALLOWED_CODEX_HOSTS: tuple[str, ...] = ("api.openai.com",)
+CODEX_AUTH_VOLUME_NAME = "jarvis-m12b-codex-auth"
+PINNED_CODEX_SANDBOX_TAG = "jarvis-codex-sandbox:0.173.0"
+PINNED_CODEX_SANDBOX_DIGEST = "sha256:7afc7e6647fc10a3290435dfbb9aab4b9e1c828c58a2cc9237f9ac3639c5c56f"
+PINNED_CODEX_SANDBOX_IMAGE = f"jarvis-codex-sandbox@{PINNED_CODEX_SANDBOX_DIGEST}"
+DEFAULT_ALLOWED_CODEX_HOSTS: tuple[str, ...] = ("auth.openai.com", "chatgpt.com", "api.openai.com")
 _HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _DIGEST_IMAGE_RE = re.compile(r"^(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
 
@@ -495,6 +499,178 @@ print(json.dumps(res))
             measured_memory_bytes=measured_mem,
             all_passed=all_passed,
         )
+
+    def run_codex_image_canaries(
+        self,
+        *,
+        codex_image_ref: str = PINNED_CODEX_SANDBOX_TAG,
+        expected_image_digest: str = PINNED_CODEX_SANDBOX_DIGEST,
+    ) -> dict[str, Any]:
+        """Run focused isolation canaries directly against the built Linux Codex image.
+
+        Verifies exact image digest, codex --version, non-root UID 65532, read-only
+        rootfs, zero host bind mounts, host canary inaccessibility, direct internet
+        block on --internal network, proxy disallowing github.com and 127.0.0.1,
+        actual container memory usage, and verified cleanup. Zero provider calls.
+        """
+        actual_id = self._cli(
+            ["image", "inspect", codex_image_ref, "--format", "{{.Id}}"], timeout=10
+        ).stdout.decode().strip()
+        if actual_id != expected_image_digest:
+            raise EngineeringRuntimeError(f"codex_image_digest_mismatch:{actual_id}")
+
+        run_tag = uuid4().hex[:12]
+        net_name = f"{M12B_NETWORK_PREFIX}cx-{run_tag}"
+        proxy_name = f"{M12B_CONTAINER_PREFIX}cx-proxy-{run_tag}"
+        agent_name = f"{M12B_CONTAINER_PREFIX}cx-agent-{run_tag}"
+
+        net_id: str | None = None
+        proxy_id: str | None = None
+        agent_id: str | None = None
+        measured_mem: int | None = None
+        probes: dict[str, Any] = {}
+        codex_ver = ""
+        read_only_root = False
+        zero_host_mounts = False
+
+        try:
+            net_id = self._cli(
+                ["network", "create", "--internal", "--label", "com.jarvis.m12b.owner=jarvis", net_name],
+                timeout=20,
+            ).stdout.decode().strip()
+
+            proxy_id = self._cli([
+                "create", "--name", proxy_name,
+                "--label", "com.jarvis.m12b.owner=jarvis",
+                "--memory", str(self.spec.proxy_memory_bytes),
+                "--memory-swap", str(self.spec.proxy_memory_bytes),
+                "--cpus", "0.5", "--pids-limit", "32",
+                "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges:true",
+                "--user", "65532:65532",
+                "--env", f"JARVIS_ALLOWED_HOSTS={','.join(self.spec.allowed_hosts)}",
+                "--entrypoint", "python", self.spec.proxy_image,
+                "-I", "-c", _RESTRICTED_PROXY_SCRIPT,
+            ], timeout=30).stdout.decode().strip()
+            self._cli(["network", "connect", net_name, proxy_id], timeout=20)
+            self._cli(["start", proxy_id], timeout=20)
+
+            proxy_ip = self._cli([
+                "inspect", proxy_id,
+                "--format", f"{{{{(index .NetworkSettings.Networks \"{net_name}\").IPAddress}}}}",
+            ], timeout=10).stdout.decode().strip()
+
+            agent_id = self._cli([
+                "create", "--name", agent_name,
+                "--network", net_name,
+                "--label", "com.jarvis.m12b.owner=jarvis",
+                "--memory", str(self.spec.memory_bytes),
+                "--memory-swap", str(self.spec.memory_bytes),
+                "--cpus", self.spec.cpus, "--pids-limit", str(self.spec.pids_limit),
+                "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges:true",
+                "--user", "65532:65532",
+                "--tmpfs", f"/workspace:rw,nosuid,nodev,noexec,size={self.spec.writable_bytes},uid=65532,gid=65532,mode=700",
+                "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16777216,uid=65532,gid=65532,mode=700",
+                "--tmpfs", "/codex-auth:rw,nosuid,nodev,noexec,size=4194304,uid=65532,gid=65532,mode=700",
+                "--env", f"HTTPS_PROXY=http://{proxy_ip}:3128",
+                "--env", "NO_PROXY=",
+                "--entrypoint", "node", codex_image_ref,
+                "-e", "setInterval(() => {}, 60000)",
+            ], timeout=30).stdout.decode().strip()
+
+            insp = json.loads(self._cli(["inspect", agent_id], timeout=10, output_limit=64 * 1024).stdout.decode())[0]
+            host_cfg = insp["HostConfig"]
+            zero_host_mounts = not bool(insp.get("Mounts") or host_cfg.get("Binds"))
+            read_only_root = bool(host_cfg.get("ReadonlyRootfs"))
+
+            self._cli(["start", agent_id], timeout=20)
+            time.sleep(0.5)
+
+            codex_ver = self._cli(["exec", agent_id, "codex", "--version"], timeout=15).stdout.decode("utf-8", "replace").strip()
+
+            node_probe = f"""
+const fs = require('fs');
+const net = require('net');
+async function tcpConnect(host, port, payload) {{
+  return new Promise((resolve) => {{
+    const s = net.createConnection({{ host, port, timeout: 2000 }});
+    let out = '';
+    s.on('connect', () => {{ if (payload) s.write(payload); else {{ s.destroy(); resolve('connected'); }} }});
+    s.on('data', (d) => {{ out += d.toString('ascii'); s.destroy(); resolve(out); }});
+    s.on('timeout', () => {{ s.destroy(); resolve('timeout'); }});
+    s.on('error', (e) => {{ s.destroy(); resolve('error:' + e.code); }});
+  }});
+}}
+(async () => {{
+  let rootWriteBlocked = false;
+  try {{ fs.writeFileSync('/canary_root_write', 'x'); }} catch (e) {{ rootWriteBlocked = true; }}
+  const hostInaccessible = !fs.existsSync('/mnt/c') && !fs.existsSync('/host') && !fs.existsSync('/root/.t3');
+  const authSeparate = fs.existsSync('/codex-auth') && fs.existsSync('/workspace') && (fs.realpathSync('/codex-auth') !== fs.realpathSync('/workspace'));
+  const direct = await tcpConnect('1.1.1.1', 443, null);
+  const ghProxy = await tcpConnect('{proxy_ip}', 3128, 'CONNECT github.com:443 HTTP/1.1\\r\\nHost: github.com:443\\r\\n\\r\\n');
+  const loProxy = await tcpConnect('{proxy_ip}', 3128, 'CONNECT 127.0.0.1:443 HTTP/1.1\\r\\nHost: 127.0.0.1:443\\r\\n\\r\\n');
+  console.log(JSON.stringify({{
+    uid: process.getuid(),
+    root_write_blocked: rootWriteBlocked,
+    host_canary_inaccessible: hostInaccessible,
+    auth_separate_from_workspace: authSeparate,
+    direct_internet_blocked: direct !== 'connected',
+    proxy_disallowed_host_blocked: ghProxy.includes('403'),
+    proxy_host_loopback_blocked: loProxy.includes('403'),
+  }}));
+}})();
+"""
+            probe_out = self._cli(["exec", agent_id, "node", "-e", node_probe], timeout=20).stdout.decode("utf-8", "replace").strip()
+            probes = json.loads(probe_out)
+
+            stats_raw = self._cli(
+                ["stats", "--no-stream", "--format", "{{.MemUsage}}", agent_id],
+                timeout=10, allow_nonzero=True,
+            ).stdout.decode("utf-8", "replace").strip()
+            m_mem = re.match(r"([\d.]+)\s*(MiB|KiB|GiB|B)", stats_raw)
+            if m_mem:
+                val = float(m_mem.group(1))
+                unit = m_mem.group(2)
+                mult = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}[unit]
+                measured_mem = int(val * mult)
+        finally:
+            cleanup = self.cleanup_resources(
+                agent_container_id=agent_id,
+                proxy_container_id=proxy_id,
+                network_id=net_id,
+            )
+
+        all_passed = bool(
+            "0.173.0" in codex_ver
+            and probes.get("uid") == 65532
+            and read_only_root
+            and zero_host_mounts
+            and probes.get("root_write_blocked")
+            and probes.get("host_canary_inaccessible")
+            and probes.get("auth_separate_from_workspace")
+            and probes.get("direct_internet_blocked")
+            and probes.get("proxy_disallowed_host_blocked")
+            and probes.get("proxy_host_loopback_blocked")
+            and cleanup["all_clean"]
+        )
+        return {
+            "codex_image_ref": codex_image_ref,
+            "codex_image_digest": actual_id,
+            "codex_version": codex_ver,
+            "non_root_uid": probes.get("uid"),
+            "read_only_root": read_only_root,
+            "zero_host_mounts": zero_host_mounts,
+            "root_write_blocked": bool(probes.get("root_write_blocked")),
+            "host_canary_inaccessible": bool(probes.get("host_canary_inaccessible")),
+            "auth_separate_from_workspace": bool(probes.get("auth_separate_from_workspace")),
+            "direct_internet_blocked": bool(probes.get("direct_internet_blocked")),
+            "proxy_disallowed_host_blocked": bool(probes.get("proxy_disallowed_host_blocked")),
+            "proxy_host_loopback_blocked": bool(probes.get("proxy_host_loopback_blocked")),
+            "cleanup_verified": bool(cleanup["all_clean"]),
+            "measured_memory_bytes": measured_mem,
+            "all_passed": all_passed,
+        }
 
 
 class ContainerizedCodexAdapter:

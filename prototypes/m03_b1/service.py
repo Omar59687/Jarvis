@@ -2073,11 +2073,10 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     self._json(200, {"session": session.to_dict()})
                     return
                 if action == "reconcile":
-                    session = service.reconcile_quarantined_session(
+                    session = service.verify_and_reconcile_quarantined_session(
                         actor, sid,
                         resolution_note=self._strict_str(value, "resolution_note", required=True),
                         confirmed=self._strict_bool(value, "confirmed", required=True),
-                        termination_evidence=value.get("termination_evidence"),
                         workspace_id=workspace,
                     )
                     self._json(200, {"session": session.to_dict()})
