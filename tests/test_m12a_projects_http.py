@@ -141,6 +141,125 @@ class M12AProjectsHttpTests(unittest.TestCase):
         )
         self.assertEqual(status, 409)
 
+    def test_strict_boolean_and_input_validation_on_project_routes(self) -> None:
+        status, created, _ = self._req(
+            "POST", "/api/v1/projects",
+            {"name": "Strict Validation Project"},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(status, 201)
+        pid = created["project"]["id"]
+
+        status, _, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/tasks",
+            {"task_key": "T-001", "title": "Verify strict booleans"},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(status, 201)
+
+        # String "false", string "0", integer 1, and missing "passed" must all be rejected with HTTP 400
+        for bad_payload in (
+            {"action": "verify", "task_key": "T-001", "kind": "unit_test", "summary": "bad", "passed": "false"},
+            {"action": "verify", "task_key": "T-001", "kind": "unit_test", "summary": "bad", "passed": "0"},
+            {"action": "verify", "task_key": "T-001", "kind": "unit_test", "summary": "bad", "passed": 1},
+            {"action": "verify", "task_key": "T-001", "kind": "unit_test", "summary": "missing passed"},
+        ):
+            st, _, _ = self._req(
+                "POST", f"/api/v1/projects/{pid}/tasks", bad_payload,
+                cookie=self.cookie, csrf=self.csrf,
+            )
+            self.assertEqual(st, 400, f"Expected 400 for {bad_payload}")
+
+        # Actual JSON false is accepted and recorded as failed (does NOT authorize completion)
+        st, resp, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/tasks",
+            {"action": "verify", "task_key": "T-001", "kind": "unit_test", "summary": "tests failed", "passed": False},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(resp["task"]["verified"])
+        self.assertIs(resp["task"]["verification_evidence"][-1]["passed"], False)
+        st, _, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/tasks",
+            {"action": "update", "task_key": "T-001", "status": "completed"},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 409)
+
+        # Untrusted agent_report over HTTP cannot authorize completion
+        st, resp, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/tasks",
+            {
+                "action": "verify", "task_key": "T-001", "kind": "unit_test",
+                "summary": "agent says ok", "passed": True, "provenance": "agent_report",
+            },
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(resp["task"]["verified"])
+        st, _, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/tasks",
+            {"action": "update", "task_key": "T-001", "status": "completed"},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 409)
+
+        # Valid trusted verification over HTTP permits completion
+        st, resp, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/tasks",
+            {
+                "action": "verify", "task_key": "T-001", "kind": "unit_test",
+                "summary": "all green", "passed": True, "provenance": "verified_execution",
+            },
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(resp["task"]["verified"])
+        st, done_resp, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/tasks",
+            {"action": "update", "task_key": "T-001", "status": "completed"},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(done_resp["task"]["status"], "completed")
+
+        # Adjacent M12-A routes reject permissive boolean coercion & malformed inputs
+        st, _, _ = self._req(
+            "POST", "/api/v1/projects/discuss",
+            {"idea": "Build a CLI", "use_local_model": "false"},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(
+            "POST", "/api/v1/projects/discuss",
+            {"idea": "Build a CLI", "persist": "true"},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/docs/propose",
+            {"allow_conflicts": "false"},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(
+            "GET", "/api/v1/projects?include_archived=banana",
+            cookie=self.cookie,
+        )
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/plan/approve",
+            {"expected_plan_revision": True, "expected_plan_sha256": "a" * 64, "confirmed": True},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/plan/approve",
+            {"expected_plan_revision": 1, "expected_plan_sha256": "a" * 64, "confirmed": "true"},
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 400)
+
     def test_existing_security_gates_preserved(self) -> None:
         # Production engineering execution remains disabled (HTTP 423)
         status, data, _ = self._req(

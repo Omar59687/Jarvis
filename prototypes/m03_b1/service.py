@@ -1540,6 +1540,39 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         except Exception:
             self._json(503, {"error": "coding_service_unavailable"})
 
+    @staticmethod
+    def _strict_bool(payload: dict[str, object], key: str, *, required: bool = False, default: bool = False) -> bool:
+        if key not in payload:
+            if required:
+                raise ValueError(f"{key} is required and must be a boolean")
+            return default
+        raw = payload[key]
+        if type(raw) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+        return raw
+
+    @staticmethod
+    def _strict_int(payload: dict[str, object], key: str, *, required: bool = False, default: int = 0) -> int:
+        if key not in payload:
+            if required:
+                raise ValueError(f"{key} is required and must be an integer")
+            return default
+        raw = payload[key]
+        if type(raw) is not int:
+            raise ValueError(f"{key} must be an integer")
+        return raw
+
+    @staticmethod
+    def _strict_str(payload: dict[str, object], key: str, *, required: bool = False, default: str = "") -> str:
+        if key not in payload or payload[key] is None:
+            if required:
+                raise ValueError(f"{key} is required and must be a string")
+            return default
+        raw = payload[key]
+        if not isinstance(raw, str):
+            raise ValueError(f"{key} must be a string")
+        return raw
+
     def _projects_get(self, path: str, query: str) -> None:
         context = self._authenticated_workspace(write=False)
         if context is None:
@@ -1553,7 +1586,10 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         params = parse_qs(query, keep_blank_values=False)
         try:
             if path == base:
-                include_archived = params.get("include_archived", ["false"])[0].lower() == "true"
+                raw_archived = params.get("include_archived", ["false"])[0].lower()
+                if raw_archived not in {"true", "false"}:
+                    raise ValueError("include_archived must be 'true' or 'false'")
+                include_archived = raw_archived == "true"
                 items = service.list_projects(actor, workspace, include_archived=include_archived)
                 self._json(200, {"projects": [p.to_dict() for p in items]})
                 return
@@ -1604,10 +1640,10 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if path == base:
                 project = service.create_project(
                     actor, workspace,
-                    str(value.get("name", "")),
-                    description=str(value.get("description", "")),
+                    self._strict_str(value, "name", required=True),
+                    description=self._strict_str(value, "description", default=""),
                     slug=value.get("slug"),
-                    complexity=str(value.get("complexity", "standard")),
+                    complexity=self._strict_str(value, "complexity", default="standard"),
                     repository_id=value.get("repository_id"),
                     goals=value.get("goals"),
                     non_goals=value.get("non_goals"),
@@ -1615,16 +1651,20 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 self._json(201, {"project": project.to_dict()})
                 return
             if path == f"{base}/discuss":
-                use_model = bool(value.get("use_local_model", False))
+                use_model = self._strict_bool(value, "use_local_model", default=False)
+                persist = self._strict_bool(value, "persist", default=False)
+                raw_answers = value.get("answers")
+                if raw_answers is not None and not isinstance(raw_answers, dict):
+                    raise ValueError("answers must be a JSON object")
                 draft = service.discuss_project_idea(
                     actor, workspace,
-                    str(value.get("idea", "")),
-                    answers=value.get("answers") if isinstance(value.get("answers"), dict) else None,
+                    self._strict_str(value, "idea", required=True),
+                    answers=raw_answers,
                     complexity=value.get("complexity"),
                     provider=self.server.generator if use_model else None,
                     model=self.server.model if use_model else None,
                 )
-                if value.get("persist") is True:
+                if persist:
                     # Persisting requires WRITE permission
                     self.server.database.require_access(actor, workspace, Permission.WRITE)
                     overview = service.persist_discussion_draft(
@@ -1646,19 +1686,21 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if sub == "requirements":
                 if "action" in value and value["action"] == "set_status":
                     req = service.set_requirement_status(
-                        actor, project_id, str(value.get("req_key", "")),
-                        str(value.get("status", "")), workspace_id=workspace,
+                        actor, project_id,
+                        self._strict_str(value, "req_key", required=True),
+                        self._strict_str(value, "status", required=True),
+                        workspace_id=workspace,
                     )
                     self._json(200, {"requirement": req.to_dict()})
                     return
                 req = service.add_requirement(
                     actor, project_id,
-                    str(value.get("req_key", "")),
-                    str(value.get("kind", "functional")),
-                    str(value.get("title", "")),
-                    description=str(value.get("description", "")),
-                    priority=str(value.get("priority", "must")),
-                    status=str(value.get("status", "proposed")),
+                    self._strict_str(value, "req_key", required=True),
+                    self._strict_str(value, "kind", default="functional"),
+                    self._strict_str(value, "title", required=True),
+                    description=self._strict_str(value, "description", default=""),
+                    priority=self._strict_str(value, "priority", default="must"),
+                    status=self._strict_str(value, "status", default="proposed"),
                     source_ref=value.get("source_ref"),
                     workspace_id=workspace,
                 )
@@ -1667,19 +1709,21 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if sub == "decisions":
                 if "action" in value and value["action"] == "set_status":
                     dec = service.set_decision_status(
-                        actor, project_id, str(value.get("decision_key", "")),
-                        str(value.get("status", "")), workspace_id=workspace,
+                        actor, project_id,
+                        self._strict_str(value, "decision_key", required=True),
+                        self._strict_str(value, "status", required=True),
+                        workspace_id=workspace,
                     )
                     self._json(200, {"decision": dec.to_dict()})
                     return
                 dec = service.add_decision(
                     actor, project_id,
-                    str(value.get("decision_key", "")),
-                    str(value.get("category", "architecture")),
-                    str(value.get("title", "")),
-                    rationale=str(value.get("rationale", "")),
-                    consequences=str(value.get("consequences", "")),
-                    status=str(value.get("status", "proposed")),
+                    self._strict_str(value, "decision_key", required=True),
+                    self._strict_str(value, "category", default="architecture"),
+                    self._strict_str(value, "title", required=True),
+                    rationale=self._strict_str(value, "rationale", default=""),
+                    consequences=self._strict_str(value, "consequences", default=""),
+                    status=self._strict_str(value, "status", default="proposed"),
                     workspace_id=workspace,
                 )
                 self._json(201, {"decision": dec.to_dict()})
@@ -1687,13 +1731,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if sub == "milestones":
                 ms = service.add_milestone(
                     actor, project_id,
-                    str(value.get("milestone_key", "")),
-                    str(value.get("title", "")),
-                    description=str(value.get("description", "")),
+                    self._strict_str(value, "milestone_key", required=True),
+                    self._strict_str(value, "title", required=True),
+                    description=self._strict_str(value, "description", default=""),
                     depends_on=value.get("depends_on"),
                     acceptance_criteria=value.get("acceptance_criteria"),
                     mission_id=value.get("mission_id"),
-                    sort_order=int(value.get("sort_order", 0)),
+                    sort_order=self._strict_int(value, "sort_order", default=0),
                     workspace_id=workspace,
                 )
                 self._json(201, {"milestone": ms.to_dict()})
@@ -1702,10 +1746,16 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 action = value.get("action")
                 if action == "verify":
                     task = service.record_task_verification(
-                        actor, project_id, str(value.get("task_key", "")),
-                        kind=str(value.get("kind", "test")),
-                        summary=str(value.get("summary", "")),
-                        passed=bool(value.get("passed", False)),
+                        actor, project_id,
+                        self._strict_str(value, "task_key", required=True),
+                        kind=self._strict_str(value, "kind", default="test"),
+                        summary=self._strict_str(value, "summary", required=True),
+                        passed=self._strict_bool(value, "passed", required=True),
+                        provenance=self._strict_str(value, "provenance", default="human_attestation"),
+                        acceptance_criteria=value.get("acceptance_criteria"),
+                        commit_sha=value.get("commit_sha"),
+                        artifact_sha256=value.get("artifact_sha256"),
+                        expected_task_revision=value.get("expected_task_revision"),
                         reference=value.get("reference"),
                         workspace_id=workspace,
                     )
@@ -1713,21 +1763,25 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     return
                 if action == "update":
                     task = service.update_task(
-                        actor, project_id, str(value.get("task_key", "")),
+                        actor, project_id,
+                        self._strict_str(value, "task_key", required=True),
                         status=value.get("status"),
                         blocker_reason=value["blocker_reason"] if "blocker_reason" in value else ...,
                         commit_refs=value.get("commit_refs"),
                         pr_refs=value.get("pr_refs"),
                         source_refs=value.get("source_refs"),
+                        expected_artifact_sha256=value.get("expected_artifact_sha256"),
                         workspace_id=workspace,
                     )
                     self._json(200, {"task": task.to_dict()})
                     return
+                if action is not None:
+                    raise ValueError(f"unsupported task action: {action!r}")
                 task = service.add_task(
                     actor, project_id,
-                    str(value.get("task_key", "")),
-                    str(value.get("title", "")),
-                    description=str(value.get("description", "")),
+                    self._strict_str(value, "task_key", required=True),
+                    self._strict_str(value, "title", required=True),
+                    description=self._strict_str(value, "description", default=""),
                     milestone_key=value.get("milestone_key"),
                     depends_on=value.get("depends_on"),
                     acceptance_criteria=value.get("acceptance_criteria"),
@@ -1745,9 +1799,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if sub == "plan/approve":
                 result = service.approve_plan(
                     actor, project_id,
-                    expected_plan_revision=int(value.get("expected_plan_revision", -1)),
-                    expected_plan_sha256=str(value.get("expected_plan_sha256", "")),
-                    confirmed=value.get("confirmed") is True,
+                    expected_plan_revision=self._strict_int(value, "expected_plan_revision", required=True),
+                    expected_plan_sha256=self._strict_str(value, "expected_plan_sha256", required=True),
+                    confirmed=self._strict_bool(value, "confirmed", required=True),
                     workspace_id=workspace,
                 )
                 self._json(200, result)
@@ -1755,9 +1809,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if sub == "memories":
                 mem = service.add_memory(
                     actor, project_id,
-                    str(value.get("kind", "fact")),
-                    str(value.get("title", "")),
-                    str(value.get("content", "")),
+                    self._strict_str(value, "kind", default="fact"),
+                    self._strict_str(value, "title", required=True),
+                    self._strict_str(value, "content", required=True),
                     source_ref=value.get("source_ref"),
                     retention_days=value.get("retention_days"),
                     workspace_id=workspace,
@@ -1775,7 +1829,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 proposal_result = docs_service.propose_documentation(
                     actor, project_id,
                     paths=value.get("paths"),
-                    allow_conflicts=bool(value.get("allow_conflicts", False)),
+                    allow_conflicts=self._strict_bool(value, "allow_conflicts", default=False),
                     expected_base_commit=value.get("expected_base_commit"),
                     workspace_id=workspace,
                 )

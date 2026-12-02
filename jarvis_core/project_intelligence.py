@@ -32,6 +32,8 @@ MILESTONE_STATUSES = frozenset({"planned", "in_progress", "blocked", "completed"
 TASK_STATUSES = frozenset({"todo", "in_progress", "blocked", "in_review", "completed", "cancelled"})
 MEMORY_KINDS = frozenset({"fact", "context", "blocker", "summary", "lesson", "daily_summary", "weekly_summary"})
 MEMORY_STATUSES = frozenset({"active", "superseded", "deleted"})
+VERIFICATION_PROVENANCES = frozenset({"human_attestation", "verified_execution", "agent_report"})
+TRUSTED_VERIFICATION_PROVENANCES = frozenset({"human_attestation", "verified_execution"})
 
 MAX_PROJECTS_PER_SCOPE = 50
 MAX_ITEMS_PER_PROJECT = 200
@@ -39,6 +41,8 @@ MAX_CONTEXT_CHARS_DEFAULT = 8000
 MAX_CONTEXT_CHARS_LIMIT = 24000
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,119}$")
 _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+_COMMIT_REF_RE = re.compile(r"^[0-9a-f]{7,64}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ProjectIntelligenceError(ValueError):
@@ -285,10 +289,122 @@ class ProjectTask:
     created_at: str
     updated_at: str
 
-    def has_passed_verification(self) -> bool:
-        return any(bool(ev.get("passed")) for ev in self.verification_evidence)
+    def current_task_revision(self) -> str:
+        """Deterministic digest binding task definition and implementation references."""
+        payload = {
+            "task_key": self.task_key,
+            "title": self.title,
+            "description": self.description,
+            "acceptance_criteria": list(self.acceptance_criteria),
+            "commit_refs": list(self.commit_refs),
+            "source_refs": list(self.source_refs),
+            "pr_refs": list(self.pr_refs),
+        }
+        return _sha256_text(_canonical_json(payload))
+
+    def verification_status(
+        self, *, expected_artifact_sha256: str | None = None
+    ) -> dict[str, Any]:
+        """Deterministically evaluate current, trusted verification evidence.
+
+        Rules (fail-closed):
+        - Only trusted provenances ('human_attestation', 'verified_execution') count;
+          'agent_report' and legacy entries without provenance never authorize completion.
+        - Evidence must have an actual boolean 'passed' value and match current_task_revision().
+        - If evidence specifies 'commit_sha' and the task has commit_refs, commit_sha must be
+          in current commit_refs.
+        - If expected_artifact_sha256 is supplied, evidence must match that exact digest.
+        - Freshness: latest current trusted result per verification 'kind' must pass; an
+          earlier pass cannot override a subsequent relevant failure.
+        - Multi-criteria: when acceptance_criteria are defined, every criterion must have a
+          latest applicable current trusted passing result.
+        """
+        current_rev = self.current_task_revision()
+        current_trusted: list[dict[str, Any]] = []
+        stale_count = 0
+        untrusted_count = 0
+
+        for ev in self.verification_evidence:
+            if not isinstance(ev, dict):
+                stale_count += 1
+                continue
+            provenance = ev.get("provenance")
+            if provenance == "agent_report":
+                untrusted_count += 1
+                continue
+            if provenance not in TRUSTED_VERIFICATION_PROVENANCES:
+                # Legacy or unknown provenance fails closed
+                untrusted_count += 1
+                continue
+            if type(ev.get("passed")) is not bool:
+                stale_count += 1
+                continue
+            if ev.get("task_revision") != current_rev:
+                stale_count += 1
+                continue
+            ev_commit = ev.get("commit_sha")
+            if ev_commit is not None and self.commit_refs and ev_commit not in self.commit_refs:
+                stale_count += 1
+                continue
+            if expected_artifact_sha256 is not None and ev.get("artifact_sha256") != expected_artifact_sha256:
+                stale_count += 1
+                continue
+            current_trusted.append(ev)
+
+        latest_by_kind: dict[str, bool] = {}
+        for ev in current_trusted:
+            kind = str(ev.get("kind") or "")
+            if kind:
+                latest_by_kind[kind] = ev["passed"]
+        failing_kinds = sorted(k for k, ok in latest_by_kind.items() if not ok)
+
+        satisfied_criteria: list[str] = []
+        missing_criteria: list[str] = []
+        failing_criteria: list[str] = []
+
+        if self.acceptance_criteria:
+            for criterion in self.acceptance_criteria:
+                applicable = [
+                    ev for ev in current_trusted
+                    if not ev.get("acceptance_criteria")
+                    or (isinstance(ev.get("acceptance_criteria"), list) and criterion in ev["acceptance_criteria"])
+                ]
+                if not applicable:
+                    missing_criteria.append(criterion)
+                elif applicable[-1]["passed"] is True:
+                    satisfied_criteria.append(criterion)
+                else:
+                    failing_criteria.append(criterion)
+            verified = (
+                bool(current_trusted)
+                and not failing_kinds
+                and not missing_criteria
+                and not failing_criteria
+            )
+        else:
+            verified = bool(current_trusted) and not failing_kinds
+
+        return {
+            "verified": verified,
+            "task_revision": current_rev,
+            "trusted_current_count": len(current_trusted),
+            "stale_count": stale_count,
+            "untrusted_count": untrusted_count,
+            "failing_kinds": failing_kinds,
+            "missing_criteria": missing_criteria,
+            "failing_criteria": failing_criteria,
+            "satisfied_criteria": satisfied_criteria,
+        }
+
+    def has_passed_verification(
+        self, *, expected_artifact_sha256: str | None = None
+    ) -> bool:
+        return bool(
+            self.verification_status(expected_artifact_sha256=expected_artifact_sha256)["verified"]
+        )
 
     def to_dict(self) -> dict[str, Any]:
+        vstatus = self.verification_status()
         return {
             "id": self.id,
             "project_id": self.project_id,
@@ -308,7 +424,9 @@ class ProjectTask:
             "commit_refs": list(self.commit_refs),
             "pr_refs": list(self.pr_refs),
             "verification_evidence": list(self.verification_evidence),
-            "verified": self.has_passed_verification(),
+            "task_revision": vstatus["task_revision"],
+            "verification_status": vstatus,
+            "verified": vstatus["verified"],
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -1271,6 +1389,11 @@ class ProjectIntelligenceService:
         kind: str,
         summary: str,
         passed: bool,
+        provenance: str = "human_attestation",
+        acceptance_criteria: Sequence[str] | None = None,
+        commit_sha: str | None = None,
+        artifact_sha256: str | None = None,
+        expected_task_revision: str | None = None,
         reference: str | None = None,
         workspace_id: str | None = None,
     ) -> ProjectTask:
@@ -1280,18 +1403,33 @@ class ProjectIntelligenceService:
         _check_no_secrets(summary, "verification summary")
         if type(passed) is not bool:
             raise ProjectIntelligenceError("passed must be a boolean")
+        if not isinstance(provenance, str) or provenance not in VERIFICATION_PROVENANCES:
+            raise ProjectIntelligenceError(
+                f"unsupported verification provenance: {provenance!r}"
+            )
+        criteria_tuple: tuple[str, ...] | None = None
+        if acceptance_criteria is not None:
+            criteria_tuple = _validate_string_list(
+                acceptance_criteria, label="acceptance_criteria", max_items=30
+            )
+            if not criteria_tuple:
+                raise ProjectIntelligenceError("acceptance_criteria cannot be empty when specified")
+        clean_commit: str | None = None
+        if commit_sha is not None:
+            if not isinstance(commit_sha, str) or not _COMMIT_REF_RE.match(commit_sha.strip().lower()):
+                raise ProjectIntelligenceError("commit_sha must be a 7 to 64 character hex digest")
+            clean_commit = commit_sha.strip().lower()
+        clean_artifact: str | None = None
+        if artifact_sha256 is not None:
+            if not isinstance(artifact_sha256, str) or not _SHA256_RE.match(artifact_sha256.strip().lower()):
+                raise ProjectIntelligenceError("artifact_sha256 must be a 64 character hex SHA-256 digest")
+            clean_artifact = artifact_sha256.strip().lower()
+        if expected_task_revision is not None and (
+            not isinstance(expected_task_revision, str)
+            or not _SHA256_RE.match(expected_task_revision.strip().lower())
+        ):
+            raise ProjectIntelligenceError("expected_task_revision must be a 64 character hex SHA-256 digest")
         now = _now()
-        entry: dict[str, Any] = {
-            "kind": kind,
-            "summary": summary,
-            "passed": passed,
-            "recorded_at": now,
-            "recorded_by": actor_id,
-        }
-        if reference is not None:
-            ref_clean = reference.strip()[:240]
-            if ref_clean:
-                entry["reference"] = ref_clean
 
         with self.db._connection() as connection:
             self.db._begin(connection)
@@ -1305,19 +1443,76 @@ class ProjectIntelligenceService:
                 ).fetchone()
                 if row is None:
                     raise ProjectIntelligenceError(f"task {task_key!r} not found")
+                current = self._task_from_row(row)
+                current_rev = current.current_task_revision()
+                if expected_task_revision is not None and expected_task_revision.strip().lower() != current_rev:
+                    raise ProjectConflictError("stale_task_revision")
+                if criteria_tuple is not None and current.acceptance_criteria:
+                    unknown = [c for c in criteria_tuple if c not in current.acceptance_criteria]
+                    if unknown:
+                        raise ProjectIntelligenceError(
+                            f"unknown acceptance criteria for task {task_key!r}: {', '.join(unknown)}"
+                        )
+
+                entry: dict[str, Any] = {
+                    "kind": kind,
+                    "summary": summary,
+                    "passed": passed,
+                    "provenance": provenance,
+                    "task_revision": current_rev,
+                    "recorded_at": now,
+                    "recorded_by": actor_id,
+                }
+                if criteria_tuple is not None:
+                    entry["acceptance_criteria"] = list(criteria_tuple)
+                if clean_commit is not None:
+                    entry["commit_sha"] = clean_commit
+                if clean_artifact is not None:
+                    entry["artifact_sha256"] = clean_artifact
+                if reference is not None:
+                    if not isinstance(reference, str):
+                        raise ProjectIntelligenceError("reference must be a string")
+                    ref_clean = reference.strip()[:240]
+                    if ref_clean:
+                        _check_no_secrets(ref_clean, "verification reference")
+                        entry["reference"] = ref_clean
+
                 evidence = list(json.loads(row["verification_evidence_json"]))
                 evidence.append(entry)
                 if len(evidence) > 50:
                     evidence = evidence[-50:]
+
+                # A subsequent trusted failure invalidates a previously completed task.
+                new_status = current.status
+                if (
+                    current.status == "completed"
+                    and provenance in TRUSTED_VERIFICATION_PROVENANCES
+                    and passed is False
+                ):
+                    new_status = "in_review"
+
                 connection.execute(
-                    "UPDATE project_tasks SET verification_evidence_json=?, updated_at=? WHERE id=?",
-                    (_canonical_json(evidence), now, row["id"]),
+                    "UPDATE project_tasks SET status=?, verification_evidence_json=?, updated_at=? WHERE id=?",
+                    (new_status, _canonical_json(evidence), now, row["id"]),
                 )
                 connection.execute("UPDATE projects SET updated_at=? WHERE id=?", (now, project.id))
                 self.db._insert_audit(
                     connection, project.workspace_id, actor_id, "project.task_verification_recorded",
-                    "project_task", row["id"], {"task_key": task_key, "kind": kind, "passed": passed},
+                    "project_task", row["id"],
+                    {
+                        "task_key": task_key,
+                        "kind": kind,
+                        "passed": passed,
+                        "provenance": provenance,
+                        "task_revision": current_rev,
+                    },
                 )
+                if new_status != current.status:
+                    self.db._insert_audit(
+                        connection, project.workspace_id, actor_id, "project.task_verification_invalidated",
+                        "project_task", row["id"],
+                        {"task_key": task_key, "reason": "subsequent_verification_failure"},
+                    )
                 updated = connection.execute("SELECT * FROM project_tasks WHERE id=?", (row["id"],)).fetchone()
                 self.db._commit(connection)
             except Exception:
@@ -1336,9 +1531,18 @@ class ProjectIntelligenceService:
         commit_refs: Sequence[str] | None = None,
         pr_refs: Sequence[str] | None = None,
         source_refs: Sequence[dict[str, Any]] | None = None,
+        expected_artifact_sha256: str | None = None,
         workspace_id: str | None = None,
     ) -> ProjectTask:
         task_key = _validate_key(task_key, "task key")
+        if expected_artifact_sha256 is not None and (
+            not isinstance(expected_artifact_sha256, str)
+            or not _SHA256_RE.match(expected_artifact_sha256.strip().lower())
+        ):
+            raise ProjectIntelligenceError("expected_artifact_sha256 must be a 64 character hex SHA-256 digest")
+        clean_expected_artifact = (
+            expected_artifact_sha256.strip().lower() if expected_artifact_sha256 is not None else None
+        )
         now = _now()
         with self.db._connection() as connection:
             self.db._begin(connection)
@@ -1353,12 +1557,54 @@ class ProjectIntelligenceService:
                 if row is None:
                     raise ProjectIntelligenceError(f"task {task_key!r} not found")
                 current = self._task_from_row(row)
+                new_commits = current.commit_refs if commit_refs is None else _validate_string_list(commit_refs, label="commit_refs", max_items=30, max_chars=80)
+                new_prs = current.pr_refs if pr_refs is None else _validate_string_list(pr_refs, label="pr_refs", max_items=30, max_chars=240)
+                new_sources = current.source_refs if source_refs is None else self._normalize_source_refs(source_refs)
+                refs_changed = (
+                    new_commits != current.commit_refs
+                    or new_prs != current.pr_refs
+                    or new_sources != current.source_refs
+                )
+
                 new_status = current.status if status is None else status
                 if new_status not in TASK_STATUSES:
                     raise ProjectIntelligenceError(f"unsupported task status: {new_status}")
-                if new_status == "completed" and not current.has_passed_verification():
+
+                # Changing implementation references on a completed task invalidates completion
+                # unless the caller explicitly moves it to a non-completed status.
+                invalidated_completion = False
+                if refs_changed and current.status == "completed" and status is None:
+                    new_status = "in_review"
+                    invalidated_completion = True
+
+                # Evaluate verification against the post-update implementation references!
+                candidate_task = ProjectTask(
+                    id=current.id,
+                    project_id=current.project_id,
+                    workspace_id=current.workspace_id,
+                    principal_id=current.principal_id,
+                    milestone_id=current.milestone_id,
+                    task_key=current.task_key,
+                    title=current.title,
+                    description=current.description,
+                    status=new_status,
+                    blocker_reason=current.blocker_reason,
+                    depends_on=current.depends_on,
+                    acceptance_criteria=current.acceptance_criteria,
+                    orchestration_task_id=current.orchestration_task_id,
+                    coding_task_id=current.coding_task_id,
+                    source_refs=new_sources,
+                    commit_refs=new_commits,
+                    pr_refs=new_prs,
+                    verification_evidence=current.verification_evidence,
+                    created_at=current.created_at,
+                    updated_at=now,
+                )
+                if new_status == "completed" and not candidate_task.has_passed_verification(
+                    expected_artifact_sha256=clean_expected_artifact
+                ):
                     raise ProjectVerificationRequiredError(
-                        "task cannot be marked completed without passing verification evidence"
+                        "task cannot be marked completed without current trusted passing verification evidence"
                     )
                 if new_status == "completed" and current.depends_on:
                     dep_rows = connection.execute(
@@ -1378,9 +1624,6 @@ class ProjectIntelligenceService:
                         _check_no_secrets(new_blocker, "blocker reason")
                 if new_status == "blocked" and not new_blocker:
                     raise ProjectIntelligenceError("blocked tasks require a blocker_reason")
-                new_commits = current.commit_refs if commit_refs is None else _validate_string_list(commit_refs, label="commit_refs", max_items=30, max_chars=80)
-                new_prs = current.pr_refs if pr_refs is None else _validate_string_list(pr_refs, label="pr_refs", max_items=30, max_chars=240)
-                new_sources = current.source_refs if source_refs is None else self._normalize_source_refs(source_refs)
 
                 connection.execute(
                     """UPDATE project_tasks
@@ -1400,6 +1643,12 @@ class ProjectIntelligenceService:
                     connection, project.workspace_id, actor_id, "project.task_updated",
                     "project_task", current.id, {"task_key": task_key, "status": new_status},
                 )
+                if invalidated_completion:
+                    self.db._insert_audit(
+                        connection, project.workspace_id, actor_id, "project.task_verification_invalidated",
+                        "project_task", current.id,
+                        {"task_key": task_key, "reason": "implementation_references_changed"},
+                    )
                 updated = connection.execute("SELECT * FROM project_tasks WHERE id=?", (current.id,)).fetchone()
                 self.db._commit(connection)
             except Exception:
