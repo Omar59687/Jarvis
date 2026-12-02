@@ -84,6 +84,20 @@ from jarvis_core.project_intelligence import (
     ProjectVerificationRequiredError,
 )
 from jarvis_core.project_docs import ProjectDocumentationService
+from jarvis_core.external_agents import ExternalAgentProviderKind
+from jarvis_core.t3_code_adapter import (
+    ExternalProviderRegistry,
+    OpenCodeAdapterFoundation,
+    ProviderAvailabilityStatus,
+    ProviderDescriptor,
+    T3CodeCliAdapter,
+)
+from jarvis_core.external_delegation import (
+    ExternalDelegationConflictError,
+    ExternalDelegationDisabledError,
+    ExternalDelegationError,
+    ExternalDelegationService,
+)
 from jarvis_core.storage import (
     AccessDenied,
     ConversationMemoryChanged,
@@ -751,7 +765,9 @@ class LocalChatServer(ThreadingHTTPServer):
                  engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None,
                  model_lifecycle: ModelLifecycleCoordinator | None = None,
                  github_app_client_id: str | None = None, github_client: GitHubClient | None = None,
-                 github_credentials=None):
+                 github_credentials=None,
+                 live_external_agents_enabled: bool = False,
+                 external_provider_registry: ExternalProviderRegistry | None = None):
         if actor_id is None:
             if database is not None or database_path is not None:
                 raise ValueError("database configuration requires an explicit actor ID")
@@ -847,6 +863,60 @@ class LocalChatServer(ThreadingHTTPServer):
             )
             if configured_database else None
         )
+        if external_provider_registry is None:
+            reg = ExternalProviderRegistry()
+            t3_adapter = T3CodeCliAdapter()
+            t3_info = t3_adapter.detect_version()
+            reg.register(
+                ProviderDescriptor(
+                    provider_name="t3-code",
+                    provider_kind=ExternalAgentProviderKind.T3_CODE,
+                    status=ProviderAvailabilityStatus(t3_info["status"]),
+                    is_live=True,
+                    models=(),
+                    supports_read_only=bool(t3_info["supported"]),
+                    supports_mutating_isolated=False,
+                    billable=True,
+                    cost_tracking_available=False,
+                    privacy_boundary="external_authorized",
+                    detail=f"t3 CLI v{t3_info['version']}" if t3_info.get("version") else "t3 CLI unavailable",
+                ),
+                adapter=t3_adapter,
+            )
+            oc_foundation = OpenCodeAdapterFoundation()
+            oc_info = oc_foundation.detect_status()
+            reg.register(
+                ProviderDescriptor(
+                    provider_name="opencode",
+                    provider_kind=ExternalAgentProviderKind.OPENCODE,
+                    status=ProviderAvailabilityStatus(oc_info["status"]),
+                    is_live=False,
+                    models=(),
+                    supports_read_only=False,
+                    supports_mutating_isolated=False,
+                    billable=True,
+                    cost_tracking_available=False,
+                    privacy_boundary="external_authorized",
+                    detail=oc_info.get("deferred_reason", ""),
+                )
+            )
+            external_provider_registry = reg
+        self.external_delegation = (
+            ExternalDelegationService(
+                configured_database,
+                projects=self.projects,
+                repositories=self.developer,
+                registry=external_provider_registry,
+                live_external_agents_enabled=live_external_agents_enabled,
+                live_mutating_enabled=False,
+            )
+            if configured_database else None
+        )
+        if self.external_delegation is not None:
+            recovered_ext = self.external_delegation.recover_after_restart()
+            if recovered_ext:
+                LOGGER.warning("Startup reconciled/quarantined %d external agent session(s); none resumed",
+                               len(recovered_ext))
         self.orchestration = (
             TaskOrchestrationService(configured_database, repositories=self.developer)
             if configured_database else None
@@ -1161,6 +1231,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                           or path.startswith(f"{API_PREFIX}/github")
                           or path == f"{API_PREFIX}/projects"
                           or path.startswith(f"{API_PREFIX}/projects/")
+                          or path.startswith(f"{API_PREFIX}/external-agents")
                           or self._is_task_route(path) or self._is_coding_change_route(path)):
             self._json(404, {"error": "not_found"})
             return
@@ -1265,6 +1336,11 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 return
             self._projects_get(path, query)
             return
+        if path.startswith(f"{API_PREFIX}/external-agents"):
+            if self._reject_foreign_origin_if_present():
+                return
+            self._external_agents_get(path, query)
+            return
         if path == f"{API_PREFIX}/memory-candidates":
             self._list_memory_candidates()
             return
@@ -1321,6 +1397,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "not_found"})
                 return
             self._projects_post(path)
+            return
+        if path.startswith(f"{API_PREFIX}/external-agents"):
+            if query:
+                self._discard_bounded_request_body(ENGINEERING_REQUEST_MAX_BYTES)
+                self._json(404, {"error": "not_found"})
+                return
+            self._external_agents_post(path)
             return
         if query:
             self._discard_bounded_request_body(post_body_limit)
@@ -1862,6 +1945,142 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "access_denied"})
             return
         self._json(404, {"error": "not_found"})
+
+    def _external_agents_get(self, path: str, query: str) -> None:
+        context = self._authenticated_workspace(write=False)
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.external_delegation
+        if service is None:
+            self._json(503, {"error": "external_delegation_unavailable"})
+            return
+        base = f"{API_PREFIX}/external-agents"
+        params = parse_qs(query, keep_blank_values=False)
+        try:
+            if path == f"{base}/providers":
+                self._json(200, {"providers": service.list_providers(actor, workspace)})
+                return
+            if path == f"{base}/sessions":
+                project_id = params.get("project_id", [None])[0]
+                if project_id is not None and not re.fullmatch(r"[0-9a-f]{32}", project_id):
+                    raise ValueError("invalid project_id")
+                sessions = service.list_sessions(actor, workspace, project_id=project_id)
+                self._json(200, {"sessions": [s.to_dict() for s in sessions]})
+                return
+            if path.startswith(f"{base}/sessions/"):
+                session_id = path[len(f"{base}/sessions/"):]
+                if not re.fullmatch(r"[0-9a-f]{32}", session_id):
+                    self._json(404, {"error": "not_found"})
+                    return
+                session = service.get_session(actor, session_id, workspace_id=workspace)
+                self._json(200, {"session": session.to_dict()})
+                return
+            self._json(404, {"error": "not_found"})
+        except AccessDenied:
+            self._json(403, {"error": "access_denied"})
+        except (ExternalDelegationError, ValueError) as exc:
+            self._json(400, {"error": str(exc)})
+
+    def _external_agents_post(self, path: str) -> None:
+        base = f"{API_PREFIX}/external-agents"
+        is_read_proposal = (path == f"{base}/propose-next")
+        context = self._authenticated_workspace(write=not is_read_proposal)
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.external_delegation
+        if service is None:
+            self._json(503, {"error": "external_delegation_unavailable"})
+            return
+        value = self._read_json(ENGINEERING_REQUEST_MAX_BYTES)
+        if value is None:
+            return
+        try:
+            if path == f"{base}/providers":
+                result = service.configure_provider(
+                    actor, workspace,
+                    self._strict_str(value, "provider_name", required=True),
+                    enabled=self._strict_bool(value, "enabled", required=True),
+                    allow_billable=self._strict_bool(value, "allow_billable", default=False),
+                    preferred_model=value.get("preferred_model"),
+                    max_timeout_seconds=self._strict_int(value, "max_timeout_seconds", default=300),
+                    max_submissions_per_task=self._strict_int(value, "max_submissions_per_task", default=3),
+                )
+                self._json(200, {"provider": result})
+                return
+            if path == f"{base}/propose-next":
+                proposal = service.propose_next_delegation(
+                    actor, workspace,
+                    self._strict_str(value, "project_id", required=True),
+                    preferred_provider=value.get("preferred_provider"),
+                    local_only=self._strict_bool(value, "local_only", default=False),
+                )
+                self._json(200, proposal)
+                return
+            if path == f"{base}/sessions":
+                session = service.prepare_delegation(
+                    actor, workspace,
+                    self._strict_str(value, "project_id", required=True),
+                    self._strict_str(value, "task_key", required=True),
+                    self._strict_str(value, "provider_name", required=True),
+                    idempotency_key=self._strict_str(value, "idempotency_key", required=True),
+                    model=value.get("model"),
+                    execution_mode=self._strict_str(value, "execution_mode", default="read_only_analysis"),
+                    allowed_paths=value.get("allowed_paths"),
+                    timeout_seconds=self._strict_int(value, "timeout_seconds", default=300),
+                    max_context_chars=self._strict_int(value, "max_context_chars", default=6000),
+                    t3_mode=self._strict_str(value, "t3_mode", default="thread"),
+                    workflow_name=value.get("workflow_name"),
+                )
+                self._json(201, {"session": session.to_dict()})
+                return
+            if path.startswith(f"{base}/sessions/"):
+                rest = path[len(f"{base}/sessions/"):]
+                sid, _, action = rest.partition("/")
+                if not re.fullmatch(r"[0-9a-f]{32}", sid):
+                    self._json(404, {"error": "not_found"})
+                    return
+                if action == "authorize":
+                    session = service.authorize_delegation(
+                        actor, sid,
+                        expected_contract_sha256=self._strict_str(value, "expected_contract_sha256", required=True),
+                        confirmed=self._strict_bool(value, "confirmed", required=True),
+                        allow_billable_confirmed=self._strict_bool(value, "allow_billable_confirmed", default=False),
+                        ttl_seconds=self._strict_int(value, "ttl_seconds", default=900),
+                        workspace_id=workspace,
+                    )
+                    self._json(200, {"session": session.to_dict()})
+                    return
+                if action == "start":
+                    session = service.start_session(actor, sid, workspace_id=workspace)
+                    self._json(200, {"session": session.to_dict()})
+                    return
+                if action == "cancel":
+                    session = service.cancel_session(
+                        actor, sid,
+                        reason=self._strict_str(value, "reason", default="owner_cancelled"),
+                        workspace_id=workspace,
+                    )
+                    self._json(200, {"session": session.to_dict()})
+                    return
+                if action == "revoke":
+                    session = service.revoke_authorization(
+                        actor, sid,
+                        reason=self._strict_str(value, "reason", default="owner_revoked"),
+                        workspace_id=workspace,
+                    )
+                    self._json(200, {"session": session.to_dict()})
+                    return
+            self._json(404, {"error": "not_found"})
+        except ExternalDelegationDisabledError as exc:
+            self._json(423, {"error": str(exc)})
+        except (AccessDenied, CodingAuthorizationDenied):
+            self._json(403, {"error": "access_denied"})
+        except (ExternalDelegationConflictError, ProjectConflictError) as exc:
+            self._json(409, {"error": str(exc)})
+        except (ExternalDelegationError, ProjectIntelligenceError, KeyError, ValueError, TypeError) as exc:
+            self._json(400, {"error": str(exc)})
 
     def _coding_changes_post(self, path: str) -> None:
         context = self._authenticated_workspace(write=True)

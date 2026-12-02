@@ -181,8 +181,8 @@ implementation packages, not separate micro-milestones.
 
 ### M12 — Autonomous Intelligence & Engineering
 
-- **M12-A:** Project intelligence, persistent project state, documentation management, and improved memory. *(Implemented on `feature/m12-a-project-intelligence`; see [M12-A Project Intelligence](M12A_PROJECT_INTELLIGENCE.md).)*
-- **M12-B:** T3 Code and external coding-agent integration.
+- **M12-A:** Project intelligence, persistent project state, documentation management, and improved memory. *(Merged to `main` via PR #33 at `a378fdbfa18c331e04e4a6ef9f3af44ebce621fa`; see [M12-A Project Intelligence](M12A_PROJECT_INTELLIGENCE.md).)*
+- **M12-B:** T3 Code and external coding-agent integration. *(Implemented on `feature/m12-b-external-agent-integration`; opt-in default-off, live mutating execution disabled without verified OS sandbox; see [M12-B External Agent Integration](M12B_EXTERNAL_AGENT_INTEGRATION.md).)*
 - **M12-C:** Autonomous engineering orchestration, controlled GitHub writes, implementation, testing, review, repair, commits, and pull requests.
 - **M12-D:** Advanced repository and website reverse engineering, reusable engineering skills, and visual verification.
 - **M12-E:** Personal assistant, Windows automation, browser workflows, reminders, and voice-controlled actions.

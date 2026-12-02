@@ -204,12 +204,23 @@ class M12AProjectsHttpTests(unittest.TestCase):
         )
         self.assertEqual(st, 409)
 
-        # Valid trusted verification over HTTP permits completion
+        # Forging verified_execution over HTTP is rejected with 403 (requires trusted internal verifier)
+        st, _, _ = self._req(
+            "POST", f"/api/v1/projects/{pid}/tasks",
+            {
+                "action": "verify", "task_key": "T-001", "kind": "unit_test",
+                "summary": "forged verified exec", "passed": True, "provenance": "verified_execution",
+            },
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(st, 403)
+
+        # Valid authenticated human_attestation over HTTP permits completion
         st, resp, _ = self._req(
             "POST", f"/api/v1/projects/{pid}/tasks",
             {
                 "action": "verify", "task_key": "T-001", "kind": "unit_test",
-                "summary": "all green", "passed": True, "provenance": "verified_execution",
+                "summary": "owner verified", "passed": True, "provenance": "human_attestation",
             },
             cookie=self.cookie, csrf=self.csrf,
         )

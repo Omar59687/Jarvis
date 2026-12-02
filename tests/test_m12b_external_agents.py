@@ -1,0 +1,407 @@
+"""Automated acceptance tests for M12-B: T3 Code adapter, provider registry, durable delegation,
+artifact validation, cancellation, recovery, and trusted verification boundary."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from jarvis_core.coding_agents import CodingCapability
+from jarvis_core.developer import DeveloperRepositoryService
+from jarvis_core.external_agents import (
+    ExternalAgentBudget,
+    ExternalAgentProviderKind,
+    ExternalAgentSessionState,
+    ExternalAgentTaskContract,
+)
+from jarvis_core.external_delegation import (
+    ExternalDelegationConflictError,
+    ExternalDelegationDisabledError,
+    ExternalDelegationError,
+    ExternalDelegationService,
+)
+from jarvis_core.project_intelligence import (
+    ProjectIntelligenceService,
+    ProjectVerificationRequiredError,
+    TrustedExecutionVerifier,
+)
+from jarvis_core.storage import AccessDenied, Database, Permission, SCHEMA_VERSION, WorkspaceKind
+from jarvis_core.t3_code_adapter import (
+    CancellationState,
+    CommandOutcome,
+    ExternalAdapterError,
+    ExternalProviderRegistry,
+    OpenCodeAdapterFoundation,
+    ProviderAvailabilityStatus,
+    ProviderDescriptor,
+    T3CodeCliAdapter,
+)
+
+
+def _init_git_repo(repo_dir: Path) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True)
+    (repo_dir / "README.md").write_text("# Synthetic Repo\n", encoding="utf-8")
+    (repo_dir / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo_dir, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+
+
+class T3CodeAdapterContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fake_exe = Path(self._tmp.name) / "t3.cmd"
+        self.fake_exe.write_text("@echo off\n", encoding="utf-8")
+
+    def test_cli_construction_option_injection_and_unsupported_version(self) -> None:
+        # Reject non-allowlisted executable basename
+        bad_exe = Path(self._tmp.name) / "evil.exe"
+        bad_exe.write_text("", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            T3CodeCliAdapter(executable_path=bad_exe)
+
+        # Unsupported version fails closed
+        old_adapter = T3CodeCliAdapter(
+            executable_path=self.fake_exe,
+            runner=lambda argv, stdin, timeout: CommandOutcome(0, "t3 v0.0.9\n", ""),
+        )
+        info = old_adapter.detect_version()
+        self.assertTrue(info["installed"])
+        self.assertFalse(info["supported"])
+        with self.assertRaises(ExternalAdapterError) as ctx:
+            old_adapter.check_version_supported()
+        self.assertEqual(ctx.exception.code, "unsupported_version")
+
+        # Valid version + strict argument validation & option injection rejection
+        adapter = T3CodeCliAdapter(
+            executable_path=self.fake_exe,
+            allowed_providers=["codex"],
+            allowed_models=["gpt-5"],
+            runner=lambda argv, stdin, timeout: CommandOutcome(0, "t3 v0.1.12\n", ""),
+        )
+        self.assertEqual(adapter.check_version_supported(), (0, 1, 12))
+        argv = adapter.build_thread_start_argv(
+            project_ref="C:/Synthetic/Repo",
+            title="Analyze app.py",
+            provider_instance="codex",
+            model="gpt-5",
+            worktree_ref="a" * 40,
+            branch="feature/test-branch",
+        )
+        # Prompt is delivered via stdin ('-'), never in argv
+        self.assertEqual(argv[-1], "-")
+        self.assertIn("--json", argv)
+
+        # Option injection rejected
+        with self.assertRaises(ValueError):
+            adapter.build_thread_start_argv(project_ref="--evil-flag")
+        with self.assertRaises(ValueError):
+            adapter.build_thread_start_argv(project_ref=".", provider_instance="--inject")
+        with self.assertRaises(ValueError):
+            adapter.build_thread_start_argv(project_ref=".", branch="-bad-branch")
+        # Non-allowlisted provider/model rejected
+        with self.assertRaises(ExternalAdapterError):
+            adapter.build_thread_start_argv(project_ref=".", provider_instance="unapproved")
+        with self.assertRaises(ExternalAdapterError):
+            adapter.build_thread_start_argv(project_ref=".", model="fictional-model")
+
+    def test_submission_polling_cancellation_and_failure_classification(self) -> None:
+        calls: list[tuple[list[str], str | None]] = []
+
+        def runner(argv: list[str], stdin: str | None, timeout: int) -> CommandOutcome:
+            calls.append((argv, stdin))
+            if "--version" in argv:
+                return CommandOutcome(0, "t3 v0.1.12\n", "")
+            if "thread" in argv and "start" in argv:
+                return CommandOutcome(0, json.dumps({"threadId": "thr-abc123"}), "")
+            if "thread" in argv and "show" in argv:
+                return CommandOutcome(0, json.dumps({"status": "completed", "summary": "Analysis done"}), "")
+            if "workflow" in argv and "start" in argv:
+                return CommandOutcome(0, json.dumps({"runId": "wf-run-001"}), "")
+            if "workflow" in argv and "cancel" in argv:
+                return CommandOutcome(0, json.dumps({"ok": True}), "")
+            if "workflow" in argv and "show" in argv:
+                return CommandOutcome(0, json.dumps({"status": "cancelled"}), "")
+            return CommandOutcome(1, "", "unexpected command")
+
+        adapter = T3CodeCliAdapter(executable_path=self.fake_exe, runner=runner)
+        contract = ExternalAgentTaskContract(
+            task_id="t1", project_id="p1", workspace_id="w1", repository_id="r1",
+            base_commit="a" * 40, objective="Analyze parser",
+            project_context={"untrusted_data": True},
+            allowed_operations=(CodingCapability.READ_REPOSITORY_METADATA,),
+            expected_deliverables=("report.json",),
+            acceptance_criteria=("Report generated",),
+            budget=ExternalAgentBudget(timeout_seconds=60),
+            metadata={"t3_mode": "thread", "t3_project_ref": "."},
+        )
+        s = adapter.create_session(contract)
+        submitted = adapter.submit_task(s.session_id, contract)
+        self.assertEqual(submitted.state, ExternalAgentSessionState.RUNNING)
+        self.assertEqual(submitted.external_session_id, "thr-abc123")
+        # Verify prompt was passed via stdin, not CLI argv
+        start_call = next(c for c in calls if "start" in c[0])
+        self.assertIsNotNone(start_call[1])
+        self.assertIn("Analyze parser", start_call[1] or "")
+
+        # Poll progress transitions to completed
+        events = adapter.poll_progress(s.session_id)
+        self.assertEqual(events[-1].phase, "completed")
+        self.assertEqual(adapter.get_result(s.session_id).summary, "Analysis done")
+
+        # Thread cancellation is honestly UNCONFIRMED (t3 v0.1.12 lacks thread cancel CLI)
+        c_state, _ = adapter.cancel_remote("thr-abc123", mode="thread", reason="stop")
+        self.assertEqual(c_state, CancellationState.UNCONFIRMED)
+
+        # Workflow cancellation IS independently confirmed via `t3 workflow show --json`
+        wf_state, _ = adapter.cancel_remote("wf-run-001", mode="workflow", reason="stop")
+        self.assertEqual(wf_state, CancellationState.CONFIRMED)
+
+        # Malformed JSON, timeout, quota exhaustion, and auth failure handling
+        for label, outcome, expected_code in (
+            ("invalid_json", CommandOutcome(0, "not-json{", ""), "invalid_json"),
+            ("missing_id", CommandOutcome(0, json.dumps({"ok": True}), ""), "missing_session_id"),
+            ("timeout", CommandOutcome(-1, "", "", timed_out=True), "timeout"),
+            ("quota", CommandOutcome(1, "", "429 rate limit exceeded"), "quota_exhausted"),
+            ("auth", CommandOutcome(1, "", "401 Unauthorized login required"), "auth_failure"),
+        ):
+            def make_runner(out: CommandOutcome):
+                def _r(argv, stdin, timeout):
+                    if "--version" in argv:
+                        return CommandOutcome(0, "t3 v0.1.12\n", "")
+                    return out
+                return _r
+
+            err_adapter = T3CodeCliAdapter(executable_path=self.fake_exe, runner=make_runner(outcome))
+            es = err_adapter.create_session(contract)
+            res_s = err_adapter.submit_task(es.session_id, contract)
+            self.assertIn(res_s.state, {ExternalAgentSessionState.FAILED, ExternalAgentSessionState.TIMED_OUT}, label)
+            self.assertEqual(err_adapter.get_result(es.session_id).failure.code, expected_code, label)
+
+    def test_opencode_foundation_is_honestly_non_live(self) -> None:
+        fake_oc = Path(self._tmp.name) / "opencode.cmd"
+        fake_oc.write_text("", encoding="utf-8")
+        oc = OpenCodeAdapterFoundation(
+            executable_path=fake_oc,
+            runner=lambda argv, stdin, timeout: CommandOutcome(0, "opencode v2.3.0\n", ""),
+        )
+        info = oc.detect_status()
+        self.assertFalse(info["is_live"])
+        self.assertEqual(info["version"], "2.3.0")
+        self.assertEqual(info["status"], ProviderAvailabilityStatus.INSTALLED.value)
+
+
+class ExternalDelegationServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.db_path = self.root / "jarvis.sqlite3"
+        self.db = Database(self.db_path)
+        self.db.initialize()
+        self.ws_a = self.db.create_workspace("Alpha", WorkspaceKind.PROJECT, "alice")
+        self.ws_b = self.db.create_workspace("Beta", WorkspaceKind.PROJECT, "bob")
+
+        approved_root = self.root / "repos"
+        self.repo_dir = approved_root / "synth"
+        self.head = _init_git_repo(self.repo_dir)
+        approved = self.db.register_approved_root("alice", self.ws_a.id, approved_root)
+        self.dev = DeveloperRepositoryService(self.db)
+        self.repo = self.dev.register("alice", self.ws_a.id, approved.id, self.repo_dir, confirmed=True)
+        self.dev.index_confirmed("alice", self.ws_a.id, self.repo.id, self.head)
+
+        self.projects = ProjectIntelligenceService(self.db)
+        self.proj = self.projects.create_project(
+            "alice", self.ws_a.id, "Synthetic Project",
+            repository_id=self.repo.id, goals=["Analyze code safely"],
+        )
+        self.task = self.projects.add_task(
+            "alice", self.proj.id, "T-001", "Analyze app.py",
+            acceptance_criteria=["Report produced"],
+        )
+
+        self.fake_exe = self.root / "t3.cmd"
+        self.fake_exe.write_text("", encoding="utf-8")
+
+        def ok_runner(argv, stdin, timeout):
+            if "--version" in argv:
+                return CommandOutcome(0, "t3 v0.1.12\n", "")
+            if "thread" in argv and "start" in argv:
+                return CommandOutcome(0, json.dumps({"threadId": "thr-live-001"}), "")
+            if "thread" in argv and "show" in argv:
+                return CommandOutcome(0, json.dumps({"status": "completed", "summary": "Found add(a, b)"}), "")
+            return CommandOutcome(0, json.dumps({"ok": True}), "")
+
+        self.adapter = T3CodeCliAdapter(executable_path=self.fake_exe, runner=ok_runner)
+        self.registry = ExternalProviderRegistry()
+        self.registry.register(
+            ProviderDescriptor(
+                provider_name="t3-code",
+                provider_kind=ExternalAgentProviderKind.T3_CODE,
+                status=ProviderAvailabilityStatus.AVAILABLE,
+                is_live=True,
+                models=("gpt-5",),
+                supports_read_only=True,
+                supports_mutating_isolated=False,
+                billable=True,
+                cost_tracking_available=False,
+                privacy_boundary="external_authorized",
+            ),
+            adapter=self.adapter,
+        )
+
+    def test_schema_v22_opt_in_authorization_idempotency_and_no_auto_completion(self) -> None:
+        self.assertEqual(self.db.current_version, SCHEMA_VERSION)
+        # Default-off service blocks live start (opt-in required)
+        disabled_svc = ExternalDelegationService(
+            self.db, projects=self.projects, repositories=self.dev, registry=self.registry,
+            live_external_agents_enabled=False,
+        )
+        disabled_svc.configure_provider("alice", self.ws_a.id, "t3-code", enabled=True, allow_billable=True, preferred_model="gpt-5")
+        s0 = disabled_svc.prepare_delegation(
+            "alice", self.ws_a.id, self.proj.id, "T-001", "t3-code",
+            idempotency_key="idem-disabled-1", model="gpt-5", allowed_paths=["app.py"],
+        )
+        # Unknown cost must be None, never 0.0
+        self.assertIsNone(s0.disclosure["estimated_cost_usd"])
+        # Forbidden holdout path disclosure rejected
+        with self.assertRaises(AccessDenied):
+            disabled_svc.prepare_delegation(
+                "alice", self.ws_a.id, self.proj.id, "T-001", "t3-code",
+                idempotency_key="idem-holdout", allowed_paths=["eval/holdouts/secret.json"],
+            )
+        # Mutating mode blocked without verified sandbox
+        with self.assertRaises(ExternalDelegationDisabledError):
+            disabled_svc.prepare_delegation(
+                "alice", self.ws_a.id, self.proj.id, "T-001", "t3-code",
+                idempotency_key="idem-mut", execution_mode="isolated_implementation",
+            )
+        # Billable approval required
+        with self.assertRaises(AccessDenied):
+            disabled_svc.authorize_delegation(
+                "alice", s0.id, expected_contract_sha256=s0.contract_sha256,
+                confirmed=True, allow_billable_confirmed=False,
+            )
+        # Wrong contract digest rejected
+        with self.assertRaises(ExternalDelegationConflictError):
+            disabled_svc.authorize_delegation(
+                "alice", s0.id, expected_contract_sha256="0" * 64,
+                confirmed=True, allow_billable_confirmed=True,
+            )
+        auth_s0 = disabled_svc.authorize_delegation(
+            "alice", s0.id, expected_contract_sha256=s0.contract_sha256,
+            confirmed=True, allow_billable_confirmed=True,
+        )
+        with self.assertRaises(ExternalDelegationDisabledError):
+            disabled_svc.start_session("alice", auth_s0.id)
+
+        # Enabled service runs authorized read-only session
+        svc = ExternalDelegationService(
+            self.db, projects=self.projects, repositories=self.dev, registry=self.registry,
+            live_external_agents_enabled=True,
+        )
+        # Idempotent replay returns same session; conflicting replay raises conflict
+        replay = svc.prepare_delegation(
+            "alice", self.ws_a.id, self.proj.id, "T-001", "t3-code",
+            idempotency_key="idem-disabled-1", model="gpt-5", allowed_paths=["app.py"],
+        )
+        self.assertEqual(replay.id, s0.id)
+        with self.assertRaises(ExternalDelegationConflictError):
+            svc.prepare_delegation(
+                "alice", self.ws_a.id, self.proj.id, "T-001", "t3-code",
+                idempotency_key="idem-disabled-1", model="gpt-5", allowed_paths=["README.md"],
+            )
+
+        started = svc.start_session("alice", auth_s0.id)
+        self.assertEqual(started.state, "awaiting_verification")
+        self.assertEqual(started.external_session_id, "thr-live-001")
+
+        # Project task MUST NOT be marked completed automatically from external agent report!
+        task_after = self.projects.list_tasks("alice", self.proj.id)[0]
+        self.assertEqual(task_after.status, "todo")
+        self.assertFalse(task_after.has_passed_verification())
+        with self.assertRaises(ProjectVerificationRequiredError):
+            self.projects.update_task("alice", self.proj.id, "T-001", status="completed")
+
+        # Cross-workspace & cross-principal access denied
+        with self.assertRaises(AccessDenied):
+            svc.get_session("bob", started.id)
+
+        # Forged TrustedExecutionVerifier rejected
+        fake_verifier = TrustedExecutionVerifier("forged", _token="wrong-secret")
+        with self.assertRaises(AccessDenied):
+            self.projects.record_trusted_execution_verification(
+                fake_verifier, "alice", self.proj.id, "T-001",
+                kind="ci", summary="forged", passed=True, task_revision=task_after.current_task_revision(),
+            )
+
+    def test_artifact_validation_cancellation_quarantine_and_restart_recovery(self) -> None:
+        svc = ExternalDelegationService(
+            self.db, projects=self.projects, repositories=self.dev, registry=self.registry,
+            live_external_agents_enabled=True,
+        )
+        svc.configure_provider("alice", self.ws_a.id, "t3-code", enabled=True, allow_billable=True, preferred_model="gpt-5")
+        s = svc.prepare_delegation(
+            "alice", self.ws_a.id, self.proj.id, "T-001", "t3-code",
+            idempotency_key="idem-art-1", model="gpt-5", allowed_paths=["app.py"],
+        )
+        s = svc.authorize_delegation(
+            "alice", s.id, expected_contract_sha256=s.contract_sha256,
+            confirmed=True, allow_billable_confirmed=True,
+        )
+        s = svc.start_session("alice", s.id)
+
+        # Valid artifact passes & records SHA-256
+        content = "def add(a, b):\n    return a + b\n"
+        sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        s = svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "app.py", "content": content, "content_sha256": sha}])
+        self.assertEqual(len(s.artifacts), 1)
+        self.assertEqual(s.artifacts[0]["content_sha256"], sha)
+
+        # Path traversal, out-of-scope file, mismatched digest, binary, and secret material all rejected
+        with self.assertRaises(ValueError):
+            svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "../outside.py", "content": "x"}])
+        with self.assertRaises(AccessDenied):
+            svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "README.md", "content": "x"}])
+        with self.assertRaises(ExternalDelegationConflictError):
+            svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "app.py", "content": content, "content_sha256": "0" * 64}])
+        with self.assertRaises(ExternalDelegationError):
+            svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "app.py", "content": "abc\x00def"}])
+        with self.assertRaises(AccessDenied):
+            svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "app.py", "content": "api_key = sk-1234567890abcdef1234567890"}])
+
+        # Unconfirmed cancellation in thread mode -> quarantined (and blocks further artifact ingestion)
+        cancelled = svc.cancel_session("alice", s.id, reason="stop_now")
+        self.assertEqual(cancelled.state, "quarantined")
+        self.assertEqual(cancelled.cancellation_state, "unconfirmed")
+        with self.assertRaises(ExternalDelegationConflictError):
+            svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "app.py", "content": content}])
+
+        # Restart recovery reconciles running/submitting/expired sessions without auto-resuming
+        s2 = svc.prepare_delegation(
+            "alice", self.ws_a.id, self.proj.id, "T-001", "t3-code",
+            idempotency_key="idem-restart-1", model="gpt-5", allowed_paths=["app.py"],
+        )
+        with self.db._connection() as conn:
+            conn.execute("UPDATE external_agent_sessions SET state='submitting' WHERE id=?", (s2.id,))
+            conn.commit()
+        recovered = svc.recover_after_restart()
+        self.assertIn(s2.id, recovered)
+        self.assertEqual(svc.get_session("alice", s2.id).state, "quarantined")
+
+        # Conversational delegation proposal recommends eligible task without granting authority
+        proposal = svc.propose_next_delegation("alice", self.ws_a.id, self.proj.id, preferred_provider="t3-code")
+        self.assertTrue(proposal["proposal_only"])
+        self.assertTrue(proposal["requires_explicit_authorization"])
+        self.assertEqual(proposal["eligible_task"]["task_key"], "T-001")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -352,6 +352,30 @@
         <p id="proactivity-status" class="proactivity-status" role="status" aria-live="polite" data-en="Off by default. Select a workspace and explicitly enable suggestions." data-ar="متوقفة افتراضيًا. اختر مساحة عمل وفعّل الاقتراحات صراحةً.">Off by default. Select a workspace and explicitly enable suggestions.</p>
         <div id="proactivity-suggestions" class="proactivity-suggestions" aria-live="polite"></div>
       </section>
+      <section id="external-delegation-panel" class="proactivity-panel" aria-labelledby="external-delegation-heading">
+        <div class="memory-heading">
+          <span class="eyebrow" id="external-delegation-heading" data-en="EXTERNAL AGENT DELEGATION (M12-B)" data-ar="تفويض الوكلاء الخارجيين (M12-B)">EXTERNAL AGENT DELEGATION (M12-B)</span>
+          <button id="ext-refresh" class="small-action" type="button" data-en="Refresh" data-ar="تحديث">Refresh</button>
+        </div>
+        <div class="proactivity-controls">
+          <label class="proactivity-field"><span class="eyebrow" data-en="PROJECT" data-ar="المشروع">PROJECT</span>
+            <select id="ext-project-select" class="workspace-select"></select>
+          </label>
+          <label class="proactivity-field"><span class="eyebrow" data-en="TASK" data-ar="المهمة">TASK</span>
+            <select id="ext-task-select" class="workspace-select"></select>
+          </label>
+          <label class="proactivity-field"><span class="eyebrow" data-en="PROVIDER" data-ar="المزوّد">PROVIDER</span>
+            <select id="ext-provider-select" class="workspace-select"></select>
+          </label>
+          <button id="ext-prepare" class="small-action" type="button" data-en="Prepare Delegation" data-ar="تحضير التفويض">Prepare Delegation</button>
+          <button id="ext-authorize" class="small-action" type="button" disabled data-en="Authorize" data-ar="اعتماد">Authorize</button>
+          <button id="ext-start" class="small-action" type="button" disabled data-en="Start Session" data-ar="بدء الجلسة">Start Session</button>
+          <button id="ext-cancel" class="small-action reject-action" type="button" disabled data-en="Cancel" data-ar="إلغاء">Cancel</button>
+        </div>
+        <p id="ext-status" class="proactivity-status" role="status" aria-live="polite" data-en="Live external delegation is opt-in and disabled by default. Review disclosure before authorizing." data-ar="التفويض الخارجي المباشر اختياري ومعطّل افتراضيًا. راجع الإفصاح قبل الاعتماد.">Live external delegation is opt-in and disabled by default. Review disclosure before authorizing.</p>
+        <pre id="ext-preview" class="code-preview" aria-live="polite"></pre>
+        <div id="ext-sessions" class="proactivity-suggestions" aria-live="polite"></div>
+      </section>
     </main>
 
     <aside id="details-panel" class="details-panel" aria-label="Selected node details">

@@ -20,7 +20,7 @@ from typing import Iterator, Protocol, Sequence
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 REQUIRED_BACKUP_COLUMNS = {
     "workspaces": {"id", "name", "kind", "created_at"},
     "workspace_permissions": {
@@ -1528,6 +1528,82 @@ DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
             FOREIGN KEY(project_id,workspace_id,principal_id)
                 REFERENCES projects(id,workspace_id,principal_id) ON DELETE CASCADE
         )""",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=22,
+    statements=(
+        """CREATE TABLE external_agent_providers (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            provider_name TEXT NOT NULL CHECK(length(trim(provider_name)) BETWEEN 1 AND 80),
+            provider_kind TEXT NOT NULL CHECK(provider_kind IN ('local_qwen','local_bonsai','t3_code','codex','gemini_compatible','opencode','other')),
+            preferred_model TEXT CHECK(preferred_model IS NULL OR length(trim(preferred_model)) BETWEEN 1 AND 120),
+            enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+            allow_billable INTEGER NOT NULL DEFAULT 0 CHECK(allow_billable IN (0,1)),
+            max_timeout_seconds INTEGER NOT NULL DEFAULT 300 CHECK(max_timeout_seconds BETWEEN 10 AND 3600),
+            max_submissions_per_task INTEGER NOT NULL DEFAULT 3 CHECK(max_submissions_per_task BETWEEN 1 AND 20),
+            config_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(config_json) AND json_type(config_json)='object'),
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(workspace_id,principal_id,provider_name)
+        )""",
+        """CREATE TABLE external_agent_sessions (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            project_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            task_key TEXT NOT NULL CHECK(length(trim(task_key)) BETWEEN 1 AND 40),
+            task_revision TEXT NOT NULL CHECK(length(task_revision)=64),
+            repository_id TEXT NOT NULL,
+            base_commit TEXT NOT NULL CHECK(length(base_commit) IN (40,64)),
+            provider_name TEXT NOT NULL CHECK(length(trim(provider_name)) BETWEEN 1 AND 80),
+            provider_kind TEXT NOT NULL CHECK(provider_kind IN ('local_qwen','local_bonsai','t3_code','codex','gemini_compatible','opencode','other')),
+            model TEXT CHECK(model IS NULL OR length(trim(model)) BETWEEN 1 AND 120),
+            execution_mode TEXT NOT NULL DEFAULT 'read_only_analysis' CHECK(execution_mode IN ('read_only_analysis','isolated_implementation')),
+            external_session_id TEXT,
+            external_workflow_id TEXT,
+            idempotency_key TEXT NOT NULL CHECK(length(trim(idempotency_key)) BETWEEN 1 AND 128),
+            contract_json TEXT NOT NULL CHECK(json_valid(contract_json) AND json_type(contract_json)='object'),
+            contract_sha256 TEXT NOT NULL CHECK(length(contract_sha256)=64),
+            disclosure_json TEXT NOT NULL CHECK(json_valid(disclosure_json) AND json_type(disclosure_json)='object'),
+            budget_json TEXT NOT NULL CHECK(json_valid(budget_json) AND json_type(budget_json)='object'),
+            authorization_sha256 TEXT CHECK(authorization_sha256 IS NULL OR length(authorization_sha256)=64),
+            authorized_by TEXT,
+            authorized_at TEXT,
+            authorization_expires_at TEXT,
+            state TEXT NOT NULL CHECK(state IN (
+                'pending_approval','authorized','submitting','running','waiting_for_provider',
+                'cancelling','cancelled','result_received','failed','timed_out',
+                'interrupted','quarantined','awaiting_verification'
+            )),
+            cancellation_state TEXT NOT NULL DEFAULT 'none' CHECK(cancellation_state IN ('none','requested','acknowledged','confirmed','unconfirmed')),
+            cancellation_reason TEXT CHECK(cancellation_reason IS NULL OR length(cancellation_reason)<=500),
+            progress_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(progress_json) AND json_type(progress_json)='array'),
+            result_json TEXT CHECK(result_json IS NULL OR (json_valid(result_json) AND json_type(result_json)='object')),
+            artifacts_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(artifacts_json) AND json_type(artifacts_json)='array'),
+            failure_json TEXT CHECK(failure_json IS NULL OR (json_valid(failure_json) AND json_type(failure_json)='object')),
+            verification_state TEXT NOT NULL DEFAULT 'unverified' CHECK(verification_state IN ('unverified','awaiting_verification','verified','rejected')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(workspace_id,principal_id,idempotency_key),
+            FOREIGN KEY(project_id,workspace_id,principal_id)
+                REFERENCES projects(id,workspace_id,principal_id) ON DELETE CASCADE,
+            FOREIGN KEY(repository_id,workspace_id)
+                REFERENCES developer_repositories(id,workspace_id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX external_agent_sessions_scope ON external_agent_sessions(workspace_id,principal_id,project_id,state,updated_at DESC)",
+        """CREATE TABLE external_agent_session_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL REFERENCES external_agent_sessions(id) ON DELETE CASCADE,
+            workspace_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            event_type TEXT NOT NULL CHECK(length(event_type) BETWEEN 1 AND 80),
+            metadata_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(metadata_json) AND json_type(metadata_json)='object' AND length(metadata_json)<=8192),
+            created_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX external_agent_session_events_scope ON external_agent_session_events(session_id,id)",
     ),
 ))
 

@@ -4157,3 +4157,160 @@ document.addEventListener("keydown", (event) => {
 applyLanguage("en");
 restoreSession();
 initGalaxy().catch(() => useFallback());
+
+// ---- M12-B External Agent Delegation Panel (opt-in, authenticated, CSRF-protected) ----
+(function initExternalDelegationPanel() {
+  const projectSelect = document.getElementById("ext-project-select");
+  const taskSelect = document.getElementById("ext-task-select");
+  const providerSelect = document.getElementById("ext-provider-select");
+  const refreshBtn = document.getElementById("ext-refresh");
+  const prepareBtn = document.getElementById("ext-prepare");
+  const authorizeBtn = document.getElementById("ext-authorize");
+  const startBtn = document.getElementById("ext-start");
+  const cancelBtn = document.getElementById("ext-cancel");
+  const statusEl = document.getElementById("ext-status");
+  const previewEl = document.getElementById("ext-preview");
+  const sessionsEl = document.getElementById("ext-sessions");
+  if (!projectSelect || !refreshBtn) return;
+
+  let currentSession = null;
+
+  function setExtStatus(msg) {
+    if (statusEl) statusEl.textContent = msg;
+  }
+
+  function renderSession(session) {
+    currentSession = session || null;
+    if (previewEl) {
+      previewEl.textContent = session
+        ? JSON.stringify({
+            id: session.id,
+            state: session.state,
+            provider: session.provider_name,
+            task_key: session.task_key,
+            disclosure: session.disclosure,
+            cancellation_state: session.cancellation_state,
+            verification_state: session.verification_state,
+            result: session.result,
+          }, null, 2)
+        : "";
+    }
+    if (authorizeBtn) authorizeBtn.disabled = !session || session.state !== "pending_approval";
+    if (startBtn) startBtn.disabled = !session || session.state !== "authorized";
+    if (cancelBtn) cancelBtn.disabled = !session || ["cancelled", "failed", "timed_out", "quarantined"].includes(session.state);
+  }
+
+  async function apiCall(method, url, body) {
+    const headers = {};
+    if (typeof csrfToken === "string" && csrfToken) headers["X-Jarvis-CSRF"] = csrfToken;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const resp = await fetch(url, {
+      method,
+      credentials: "same-origin",
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    return data;
+  }
+
+  async function loadProjectsAndProviders() {
+    try {
+      const [projData, provData, sessData] = await Promise.all([
+        apiCall("GET", "/api/v1/projects"),
+        apiCall("GET", "/api/v1/external-agents/providers"),
+        apiCall("GET", "/api/v1/external-agents/sessions"),
+      ]);
+      projectSelect.textContent = "";
+      for (const p of (projData.projects || [])) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = `${p.name} (${p.status})`;
+        projectSelect.appendChild(opt);
+      }
+      providerSelect.textContent = "";
+      for (const pr of (provData.providers || [])) {
+        const opt = document.createElement("option");
+        opt.value = pr.provider_name;
+        opt.textContent = `${pr.provider_name} [${pr.effective_status}]`;
+        providerSelect.appendChild(opt);
+      }
+      sessionsEl.textContent = "";
+      for (const s of (sessData.sessions || []).slice(0, 10)) {
+        const row = document.createElement("div");
+        row.textContent = `${s.task_key} · ${s.provider_name} · ${s.state} · verification=${s.verification_state}`;
+        sessionsEl.appendChild(row);
+      }
+      if (projectSelect.value) await loadProjectTasks(projectSelect.value);
+      setExtStatus("Loaded projects, providers, and sessions.");
+    } catch (err) {
+      setExtStatus(`Unable to load external delegation state: ${err.message}`);
+    }
+  }
+
+  async function loadProjectTasks(projectId) {
+    taskSelect.textContent = "";
+    if (!projectId) return;
+    const overview = await apiCall("GET", `/api/v1/projects/${encodeURIComponent(projectId)}`);
+    for (const t of (overview.tasks || [])) {
+      const opt = document.createElement("option");
+      opt.value = t.task_key;
+      opt.textContent = `${t.task_key}: ${t.title} [${t.status}]`;
+      taskSelect.appendChild(opt);
+    }
+  }
+
+  refreshBtn.addEventListener("click", () => { loadProjectsAndProviders(); });
+  projectSelect.addEventListener("change", () => { loadProjectTasks(projectSelect.value).catch((e) => setExtStatus(e.message)); });
+  prepareBtn.addEventListener("click", async () => {
+    try {
+      const data = await apiCall("POST", "/api/v1/external-agents/sessions", {
+        project_id: projectSelect.value,
+        task_key: taskSelect.value,
+        provider_name: providerSelect.value,
+        idempotency_key: `ui-${projectSelect.value.slice(0, 8)}-${taskSelect.value}-${Date.now()}`,
+      });
+      renderSession(data.session);
+      setExtStatus("Delegation prepared. Review disclosure and explicitly authorize.");
+    } catch (err) {
+      setExtStatus(`Prepare failed: ${err.message}`);
+    }
+  });
+  authorizeBtn.addEventListener("click", async () => {
+    if (!currentSession) return;
+    try {
+      const data = await apiCall("POST", `/api/v1/external-agents/sessions/${currentSession.id}/authorize`, {
+        expected_contract_sha256: currentSession.contract_sha256,
+        confirmed: true,
+        allow_billable_confirmed: Boolean(currentSession.disclosure && currentSession.disclosure.billable),
+      });
+      renderSession(data.session);
+      setExtStatus("Delegation authorized. Ready to start session.");
+    } catch (err) {
+      setExtStatus(`Authorize failed: ${err.message}`);
+    }
+  });
+  startBtn.addEventListener("click", async () => {
+    if (!currentSession) return;
+    try {
+      const data = await apiCall("POST", `/api/v1/external-agents/sessions/${currentSession.id}/start`, {});
+      renderSession(data.session);
+      setExtStatus(`Session state: ${data.session.state}`);
+    } catch (err) {
+      setExtStatus(`Start failed: ${err.message}`);
+    }
+  });
+  cancelBtn.addEventListener("click", async () => {
+    if (!currentSession) return;
+    try {
+      const data = await apiCall("POST", `/api/v1/external-agents/sessions/${currentSession.id}/cancel`, {
+        reason: "owner_cancelled_from_dashboard",
+      });
+      renderSession(data.session);
+      setExtStatus(`Cancellation state: ${data.session.cancellation_state} (session=${data.session.state})`);
+    } catch (err) {
+      setExtStatus(`Cancel failed: ${err.message}`);
+    }
+  });
+})();
