@@ -61,7 +61,15 @@ A minimal bilingual External Agent Delegation panel (`#external-delegation-panel
   - `OpenCodeAdapterFoundation().detect_status()` verified `opencode v2.3.0` (`is_live=False`).
   - Live failure probe (`t3 thread show --json nonexistent-m12b-probe-id`) cleanly classified as `cli_error`.
   - Controlled restart recovery verified via automated tests.
-- **Owner-gated live acceptance pending explicit usage approval:**
-  - **Live Test A (Real non-mutating delegation)** and **Live Test C (Live cancellation)** require explicit owner authorization to invoke a configured T3 Code provider/subscription on a synthetic project.
-  - **Live Test B (Controlled mutating implementation)** remains **NO-GO / disabled** until an independently verified OS sandbox wraps external-agent execution.
+- **Mandatory Safety Preflight (2026-12-02) — Live Tests A & C Blocked Fail-Closed (Zero Sessions Dispatched):**
+  - Owner authorized up to 2 bounded synthetic Codex sessions through T3 Code subject to a mandatory safety preflight requiring an enforced read-only execution boundary and verified Windows subprocess safety.
+  - **Blocker 1 (No enforced read-only execution boundary):** Inspected `t3 policy show`, `t3 policy settings`, `t3 thread start --help`, and `orchestrator_capabilities`. No managed policy is installed; the running T3 Code server uses `defaultRuntimeMode = "full-access"`; `t3 thread start` exposes no `--runtime-mode`, `--sandbox`, or `--read-only` flag; and T3 Code does not enforce an OS-level sandbox preventing a Codex thread from accessing unrelated host files, credentials, or repositories.
+  - **Blocker 2 (Windows `.cmd` batch-launcher subprocess hazard):** Inspected `C:\Users\omar2\.t3\bin\t3.cmd`. It is a `.cmd` batch wrapper that invokes `T3 Code (Beta).exe` with `ELECTRON_RUN_AS_NODE=1` and `resources\server.asar\apps\server\dist\bin.mjs`. On Windows, `subprocess.run(..., shell=False)` still delegates `.cmd`/`.bat` scripts to `cmd.exe /c` (batch metacharacter-interpretation risk).
+  - **Blocker 3 (Workflow cancellation unavailable in current server config):** `t3 policy settings` reports `workflowsEnabled = false`, and `t3 thread` has no CLI cancellation subcommand, so independent CLI cancellation confirmation is unavailable on the current server configuration.
+  - **Result:** Per fail-closed preflight rules, **0 live sessions were dispatched** and **0 subscription/API usage was consumed**. Default-off configuration (`live_external_agents_enabled=False`, `live_mutating_enabled=False`) remains intact.
+- **Live Test B (Controlled mutating implementation):** Remains **NO-GO / disabled** until an independently verified OS sandbox wraps external-agent execution.
+- **Minimum Safe Remediation before Live Acceptance:**
+  1. Harden `T3CodeCliAdapter` on Windows to reject `.cmd`/`.bat`/`.ps1` batch wrappers and invoke the verified native PE executable (`T3 Code (Beta).exe` with `ELECTRON_RUN_AS_NODE=1` and pinned `bin.mjs` entrypoint, or a native `t3.exe`) directly via `shell=False`.
+  2. Run the external coding agent inside an independently enforced OS isolation boundary (e.g., Windows Sandbox / Hyper-V VM / verified restricted container with read-only mount of only the synthetic target repo and zero host credential access) OR wait for an upstream T3 Code CLI release with an independently verified read-only OS sandbox flag and managed policy enforcement.
+  3. Enable `workflowsEnabled = true` with a registered bounded workflow (or upstream `t3 thread interrupt` CLI support) if confirmed CLI cancellation is required.
 - **Deferred to M12-C:** Full autonomous implementation/test/repair loop, controlled GitHub write operations (commits/PRs), independent trusted sandbox runner integration, and live OpenCode ACP client.
