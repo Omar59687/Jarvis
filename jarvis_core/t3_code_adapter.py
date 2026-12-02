@@ -40,8 +40,15 @@ _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}$")
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$")
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
-_ALLOWED_T3_BASENAMES = frozenset({"t3", "t3.cmd", "t3.exe", "t3.ps1"})
-_ALLOWED_OPENCODE_BASENAMES = frozenset({"opencode", "opencode.cmd", "opencode.exe", "opencode.ps1"})
+_ALLOWED_T3_BASENAMES = frozenset({"t3", "t3.exe", "t3 code (beta).exe", "t3 code.exe"})
+_ELECTRON_T3_BASENAMES = frozenset({"t3 code (beta).exe", "t3 code.exe"})
+_ALLOWED_OPENCODE_BASENAMES = frozenset({"opencode", "opencode.exe"})
+_FORBIDDEN_SCRIPT_SUFFIXES = frozenset({".cmd", ".bat", ".ps1", ".vbs", ".wsf", ".hta"})
+_SAFE_ENV_KEYS = frozenset({
+    "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE",
+    "LOCALAPPDATA", "APPDATA", "HOMEDRIVE", "HOMEPATH",
+    "HOME", "LANG", "LC_ALL",
+})
 
 
 def _utc_now() -> str:
@@ -96,11 +103,29 @@ class CommandOutcome:
 CommandRunner = Callable[[list[str], str | None, int], CommandOutcome]
 
 
-def _default_command_runner(argv: list[str], stdin_text: str | None, timeout_seconds: int) -> CommandOutcome:
+def _build_controlled_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a minimal subprocess environment without leaking unrelated host secrets."""
+    env = {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV_KEYS and isinstance(v, str)}
+    if extra:
+        for k, v in extra.items():
+            env[k] = v
+    return env
+
+
+def _default_command_runner(
+    argv: list[str],
+    stdin_text: str | None,
+    timeout_seconds: int,
+    *,
+    env: dict[str, str] | None = None,
+) -> CommandOutcome:
+    if not argv or Path(argv[0]).suffix.lower() in _FORBIDDEN_SCRIPT_SUFFIXES:
+        raise ExternalAdapterError("invalid_executable", "Batch/script wrappers (.cmd, .bat, .ps1) are rejected")
     try:
         completed = subprocess.run(
             argv,
             input=stdin_text,
+            env=env if env is not None else _build_controlled_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -141,16 +166,68 @@ def _validate_executable_path(executable: str | Path | None, allowed_names: froz
         if not found:
             return None
         path = Path(found).resolve()
+        if path.suffix.lower() in _FORBIDDEN_SCRIPT_SUFFIXES:
+            return None
     else:
         raw = str(executable).strip()
         if not raw or raw.startswith("-") or any(ord(ch) < 32 for ch in raw):
             raise ValueError("executable path is invalid")
         path = Path(raw).resolve()
+        if path.suffix.lower() in _FORBIDDEN_SCRIPT_SUFFIXES:
+            raise ValueError(f"batch/script wrapper {path.name!r} is rejected; native executable required")
     if path.name.lower() not in allowed_names:
         raise ValueError(f"executable basename {path.name!r} is not allowlisted")
     if not path.is_file():
         return None
     return path
+
+
+def _resolve_native_t3_launcher(
+    executable_path: str | Path | None,
+    entrypoint_path: str | Path | None = None,
+) -> tuple[Path | None, Path | None, bool]:
+    """Resolve a native T3 executable (never .cmd/.bat/.ps1).
+
+    Returns (executable, optional_entrypoint_mjs, needs_electron_run_as_node).
+    """
+    if executable_path is not None:
+        exe = _validate_executable_path(executable_path, _ALLOWED_T3_BASENAMES, "t3")
+        if exe is None:
+            return (None, None, False)
+        if exe.name.lower() in _ELECTRON_T3_BASENAMES:
+            install_root = exe.parent.resolve()
+            asar = install_root / "resources" / "server.asar"
+            if not asar.is_file():
+                raise ValueError("bundled resources/server.asar not found inside T3 installation directory")
+            default_entry = asar / "apps" / "server" / "dist" / "bin.mjs"
+            entry = Path(entrypoint_path) if entrypoint_path is not None else default_entry
+            if not entry.is_absolute():
+                raise ValueError("entrypoint_path must be absolute")
+            # Validate entrypoint stays inside <install_root>/resources/server.asar/
+            try:
+                entry.relative_to(asar)
+            except ValueError as exc:
+                raise ValueError("entrypoint_path escapes T3 server.asar installation boundary") from exc
+            if entry.name.lower() != "bin.mjs":
+                raise ValueError("entrypoint_path must target bin.mjs")
+            return (exe, entry, True)
+        return (exe, None, False)
+
+    # Auto-discovery: 1. Native t3.exe / t3 binary on PATH (never .cmd/.bat/.ps1)
+    direct = _validate_executable_path(None, frozenset({"t3", "t3.exe"}), "t3")
+    if direct is not None:
+        return (direct, None, False)
+
+    # 2. Official Windows desktop installation native PE binary + bundled server.asar entrypoint
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        for exe_name in ("T3 Code (Beta).exe", "T3 Code.exe"):
+            candidate = (Path(local_app) / "Programs" / "t3code" / exe_name).resolve()
+            asar = candidate.parent / "resources" / "server.asar"
+            if candidate.is_file() and asar.is_file():
+                return (candidate, asar / "apps" / "server" / "dist" / "bin.mjs", True)
+
+    return (None, None, False)
 
 
 def _parse_version(text: str) -> tuple[int, int, int] | None:
@@ -215,6 +292,7 @@ class T3CodeCliAdapter:
         *,
         provider_name: str = "t3-code",
         executable_path: str | Path | None = None,
+        entrypoint_path: str | Path | None = None,
         base_dir: str | Path | None = None,
         runner: CommandRunner | None = None,
         allowed_providers: Sequence[str] | None = None,
@@ -226,9 +304,11 @@ class T3CodeCliAdapter:
         if default_mode not in {"thread", "workflow"}:
             raise ValueError("default_mode must be 'thread' or 'workflow'")
         self.provider_name = _validate_no_injection(provider_name, "provider_name")
-        self._executable = _validate_executable_path(executable_path, _ALLOWED_T3_BASENAMES, "t3")
+        self._executable, self._entrypoint, self._electron_node_mode = _resolve_native_t3_launcher(
+            executable_path, entrypoint_path
+        )
         self._base_dir = Path(base_dir).resolve() if base_dir is not None else None
-        self._runner = runner or _default_command_runner
+        self._custom_runner = runner
         self._allowed_providers = frozenset(
             _validate_no_injection(p, "allowed_provider") for p in (allowed_providers or ())
         )
@@ -244,10 +324,35 @@ class T3CodeCliAdapter:
     def executable_path(self) -> Path | None:
         return self._executable
 
-    def _require_executable(self) -> str:
+    @property
+    def entrypoint_path(self) -> Path | None:
+        return self._entrypoint
+
+    def _subprocess_env(self) -> dict[str, str]:
+        extra: dict[str, str] = {}
+        if self._electron_node_mode:
+            extra["ELECTRON_RUN_AS_NODE"] = "1"
+            extra["T3CODE_DESKTOP_CLI_LAUNCHER"] = "1"
+        if self._base_dir is not None:
+            extra["T3CODE_HOME"] = str(self._base_dir)
+        elif os.environ.get("USERPROFILE"):
+            extra["T3CODE_HOME"] = str(Path(os.environ["USERPROFILE"]) / ".t3")
+        return _build_controlled_env(extra)
+
+    def _run_cli(self, argv: list[str], stdin_text: str | None, timeout_seconds: int) -> CommandOutcome:
+        if self._custom_runner is not None:
+            return self._custom_runner(argv, stdin_text, timeout_seconds)
+        return _default_command_runner(argv, stdin_text, timeout_seconds, env=self._subprocess_env())
+
+    def _command_prefix(self) -> list[str]:
         if self._executable is None:
-            raise ExternalAdapterError("provider_unavailable", "T3 Code CLI (`t3`) is not installed or not allowlisted")
-        return str(self._executable)
+            raise ExternalAdapterError(
+                "provider_unavailable",
+                "Native T3 Code executable is not installed or not allowlisted (.cmd/.bat/.ps1 wrappers are rejected)",
+            )
+        if self._entrypoint is not None:
+            return [str(self._executable), str(self._entrypoint)]
+        return [str(self._executable)]
 
     def _base_dir_args(self) -> list[str]:
         if self._base_dir is None:
@@ -261,15 +366,19 @@ class T3CodeCliAdapter:
                 "supported": False,
                 "version": None,
                 "executable": None,
+                "entrypoint": None,
+                "native_pe_launcher": False,
                 "status": ProviderAvailabilityStatus.UNAVAILABLE.value,
             }
-        outcome = self._runner([str(self._executable), "--version"], None, 10)
+        outcome = self._run_cli([*self._command_prefix(), "--version"], None, 10)
         if outcome.timed_out or outcome.returncode != 0:
             return {
                 "installed": True,
                 "supported": False,
                 "version": None,
                 "executable": str(self._executable),
+                "entrypoint": str(self._entrypoint) if self._entrypoint else None,
+                "native_pe_launcher": True,
                 "status": ProviderAvailabilityStatus.UNAVAILABLE.value,
             }
         parsed = _parse_version(outcome.stdout or outcome.stderr)
@@ -279,6 +388,8 @@ class T3CodeCliAdapter:
             "supported": supported,
             "version": ".".join(str(x) for x in parsed) if parsed else None,
             "executable": str(self._executable),
+            "entrypoint": str(self._entrypoint) if self._entrypoint else None,
+            "native_pe_launcher": True,
             "status": (
                 ProviderAvailabilityStatus.AVAILABLE.value
                 if supported
@@ -294,6 +405,28 @@ class T3CodeCliAdapter:
                 "os_sandbox_enforced_by_cli": False,
                 "worktree_isolation_only": True,
             },
+        }
+
+    def probe_status(self, *, timeout_seconds: int = 15) -> dict[str, Any]:
+        """Non-billable `t3 status` probe using the hardened native launcher."""
+        outcome = self._run_cli([*self._command_prefix(), "status"], None, timeout_seconds)
+        if outcome.timed_out:
+            raise ExternalAdapterError("timeout", "T3 Code status probe timed out", retryable=True)
+        return {
+            "ok": outcome.returncode == 0,
+            "returncode": outcome.returncode,
+            "output": (outcome.stdout or outcome.stderr).strip()[:1000],
+        }
+
+    def probe_help(self, *, timeout_seconds: int = 15) -> dict[str, Any]:
+        """Non-billable `t3 --help` probe using the hardened native launcher."""
+        outcome = self._run_cli([*self._command_prefix(), "--help"], None, timeout_seconds)
+        if outcome.timed_out:
+            raise ExternalAdapterError("timeout", "T3 Code help probe timed out", retryable=True)
+        return {
+            "ok": outcome.returncode == 0,
+            "returncode": outcome.returncode,
+            "output": (outcome.stdout or outcome.stderr).strip()[:1000],
         }
 
     def check_version_supported(self) -> tuple[int, int, int]:
@@ -320,11 +453,11 @@ class T3CodeCliAdapter:
         output_schema_path: Path | None = None,
         wait: bool = False,
     ) -> list[str]:
-        exe = self._require_executable()
+        prefix = self._command_prefix()
         proj_clean = str(project_ref).strip()
         if not proj_clean or proj_clean.startswith("-") or any(ord(ch) < 32 for ch in proj_clean):
             raise ValueError("project_ref is invalid or contains option injection")
-        argv = [exe, "thread", "start", *self._base_dir_args()]
+        argv = [*prefix, "thread", "start", *self._base_dir_args()]
         if title is not None:
             clean_title = title.strip().replace("\r", " ").replace("\n", " ")[:120]
             if not clean_title or clean_title.startswith("-"):
@@ -361,13 +494,13 @@ class T3CodeCliAdapter:
         idempotency_key: str,
         payload_json: str,
     ) -> list[str]:
-        exe = self._require_executable()
+        prefix = self._command_prefix()
         wf = _validate_no_injection(workflow_name, "workflow_name")
         key = _validate_no_injection(idempotency_key, "idempotency_key", _SAFE_KEY_RE)
         if len(payload_json.encode("utf-8")) > 32 * 1024:
             raise ValueError("workflow input payload exceeds 32 KiB bound")
         return [
-            exe, "workflow", "start",
+            *prefix, "workflow", "start",
             *self._base_dir_args(),
             "--key", key,
             "--input", payload_json,
@@ -456,7 +589,7 @@ class T3CodeCliAdapter:
                         "base_commit": contract.base_commit,
                     }, ensure_ascii=False, separators=(",", ":")),
                 )
-                outcome = self._runner(argv, None, timeout)
+                outcome = self._run_cli(argv, None, timeout)
             else:
                 project_ref = contract.metadata.get("t3_project_ref") or "."
                 output_schema = contract.metadata.get("output_schema_json")
@@ -475,7 +608,7 @@ class T3CodeCliAdapter:
                     output_schema_path=schema_tmp,
                     wait=False,
                 )
-                outcome = self._runner(argv, prompt_text, timeout)
+                outcome = self._run_cli(argv, prompt_text, timeout)
         finally:
             if schema_tmp is not None:
                 try:
@@ -577,13 +710,13 @@ class T3CodeCliAdapter:
         return updated
 
     def poll_remote_status(self, external_id: str, *, mode: str = "thread", timeout_seconds: int = DEFAULT_CLI_TIMEOUT_SECONDS) -> dict[str, Any]:
-        exe = self._require_executable()
+        prefix = self._command_prefix()
         clean_id = _validate_no_injection(external_id, "external_id")
         if mode == "workflow":
-            argv = [exe, "workflow", "show", *self._base_dir_args(), "--json", clean_id]
+            argv = [*prefix, "workflow", "show", *self._base_dir_args(), "--json", clean_id]
         else:
-            argv = [exe, "thread", "show", *self._base_dir_args(), "--messages", "10", "--json", clean_id]
-        outcome = self._runner(argv, None, timeout_seconds)
+            argv = [*prefix, "thread", "show", *self._base_dir_args(), "--messages", "10", "--json", clean_id]
+        outcome = self._run_cli(argv, None, timeout_seconds)
         if outcome.timed_out:
             raise ExternalAdapterError("timeout", "T3 Code status poll timed out", retryable=True)
         if outcome.returncode != 0:
@@ -682,10 +815,10 @@ class T3CodeCliAdapter:
                 CancellationState.UNCONFIRMED,
                 "t3 v0.1.12 CLI does not expose a thread cancellation subcommand; remote stop is unconfirmed.",
             )
-        exe = self._require_executable()
+        prefix = self._command_prefix()
         clean_id = _validate_no_injection(external_id, "external_id")
-        argv = [exe, "workflow", "cancel", *self._base_dir_args(), "--reason", clean_reason, "--json", clean_id]
-        outcome = self._runner(argv, None, DEFAULT_CLI_TIMEOUT_SECONDS)
+        argv = [*prefix, "workflow", "cancel", *self._base_dir_args(), "--reason", clean_reason, "--json", clean_id]
+        outcome = self._run_cli(argv, None, DEFAULT_CLI_TIMEOUT_SECONDS)
         if outcome.timed_out or outcome.returncode != 0:
             return (CancellationState.UNCONFIRMED, f"t3 workflow cancel failed (code={outcome.returncode})")
         # Independently verify via `t3 workflow show --json`

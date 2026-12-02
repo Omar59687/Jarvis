@@ -56,8 +56,8 @@ class M12BExternalAgentsHttpTests(unittest.TestCase):
         self.repo = dev.register("alice", self.ws.id, approved.id, repo_dir, confirmed=True)
         dev.index_confirmed("alice", self.ws.id, self.repo.id, head)
 
-        fake_exe = self.root / "t3.cmd"
-        fake_exe.write_text("", encoding="utf-8")
+        fake_exe = self.root / "t3.exe"
+        fake_exe.write_bytes(b"MZ")
         adapter = T3CodeCliAdapter(
             executable_path=fake_exe,
             runner=lambda argv, stdin, timeout: (

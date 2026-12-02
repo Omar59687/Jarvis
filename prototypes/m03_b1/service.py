@@ -2072,6 +2072,15 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     )
                     self._json(200, {"session": session.to_dict()})
                     return
+                if action == "reconcile":
+                    session = service.reconcile_quarantined_session(
+                        actor, sid,
+                        resolution_note=self._strict_str(value, "resolution_note", required=True),
+                        confirmed=self._strict_bool(value, "confirmed", required=True),
+                        workspace_id=workspace,
+                    )
+                    self._json(200, {"session": session.to_dict()})
+                    return
             self._json(404, {"error": "not_found"})
         except ExternalDelegationDisabledError as exc:
             self._json(423, {"error": str(exc)})

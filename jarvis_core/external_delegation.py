@@ -703,6 +703,26 @@ class ExternalDelegationService:
                 if session.execution_mode == "isolated_implementation" and not self.live_mutating_enabled:
                     raise ExternalDelegationDisabledError("live_mutating_execution_disabled_without_verified_sandbox")
 
+                # Recompute and verify exact authorization digest before submission
+                expected_auth_payload = {
+                    "actor_id": session.authorized_by,
+                    "workspace_id": session.workspace_id,
+                    "project_id": session.project_id,
+                    "task_id": session.task_id,
+                    "task_revision": session.task_revision,
+                    "repository_id": session.repository_id,
+                    "base_commit": session.base_commit,
+                    "provider_name": session.provider_name,
+                    "model": session.model,
+                    "execution_mode": session.execution_mode,
+                    "contract_sha256": session.contract_sha256,
+                    "disclosure": session.disclosure,
+                    "budget": session.budget,
+                    "expires_at": session.authorization_expires_at,
+                }
+                if _sha256_text(_canonical_json(expected_auth_payload)) != session.authorization_sha256:
+                    raise AccessDenied("authorization_digest_mismatch")
+
                 # Recheck provider policy & budgets
                 pref = connection.execute(
                     "SELECT * FROM external_agent_providers WHERE workspace_id=? AND principal_id=? AND provider_name=?",
@@ -711,13 +731,17 @@ class ExternalDelegationService:
                 if pref is None or not pref["enabled"]:
                     raise AccessDenied("provider_policy_revoked")
 
-                # Enforce concurrency cap
+                # Enforce atomic concurrency cap INCLUDING quarantined/unresolved sessions!
                 active_count = connection.execute(
-                    "SELECT COUNT(*) FROM external_agent_sessions WHERE workspace_id=? AND principal_id=? AND state IN ('submitting','running','waiting_for_provider','cancelling')",
+                    "SELECT COUNT(*) FROM external_agent_sessions "
+                    "WHERE workspace_id=? AND principal_id=? "
+                    "AND state IN ('submitting','running','waiting_for_provider','cancelling','quarantined')",
                     (session.workspace_id, session.principal_id),
                 ).fetchone()[0]
                 if active_count >= self.max_concurrent_sessions:
-                    raise ExternalDelegationConflictError("max_concurrent_external_sessions_reached")
+                    raise ExternalDelegationConflictError(
+                        "max_concurrent_external_sessions_reached_or_quarantined_unresolved"
+                    )
 
                 # Enforce max submissions per task
                 prior_submissions = connection.execute(
@@ -1036,6 +1060,52 @@ class ExternalDelegationService:
                 self._append_event(
                     connection, session.id, session.workspace_id, session.principal_id,
                     f"delegation.cancel_{c_state.value}", {"final_state": final_state, "detail": detail[:250]},
+                )
+                row = connection.execute("SELECT * FROM external_agent_sessions WHERE id=?", (session.id,)).fetchone()
+                self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+        return self._from_row(row)
+
+    def reconcile_quarantined_session(
+        self,
+        actor_id: str,
+        session_id: str,
+        *,
+        resolution_note: str,
+        confirmed: bool,
+        workspace_id: str | None = None,
+    ) -> DurableExternalSession:
+        """Explicitly reconcile a quarantined session to release the concurrency slot.
+
+        Artifacts remain blocked (verification_state='rejected'); the session
+        transitions to 'interrupted' only after explicit owner confirmation.
+        """
+        if confirmed is not True:
+            raise AccessDenied("explicit_owner_confirmation_required")
+        note = _nonempty(resolution_note, "resolution_note", max_length=500)
+        now = _now()
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                session = self._require_session(connection, actor_id, session_id, write=True, workspace_id=workspace_id)
+                if session.state != "quarantined":
+                    raise ExternalDelegationConflictError(f"session is not quarantined (state={session.state!r})")
+                connection.execute(
+                    """UPDATE external_agent_sessions
+                       SET state='interrupted', verification_state='rejected',
+                           cancellation_reason=?, updated_at=?
+                       WHERE id=?""",
+                    (f"reconciled: {note}"[:500], now, session.id),
+                )
+                self._append_event(
+                    connection, session.id, session.workspace_id, session.principal_id,
+                    "delegation.quarantine_reconciled", {"resolution_note": note[:200]},
+                )
+                self.db._insert_audit(
+                    connection, session.workspace_id, actor_id, "external_agent.quarantine_reconciled",
+                    "external_agent_session", session.id, {"resolution_note": note[:200]},
                 )
                 row = connection.execute("SELECT * FROM external_agent_sessions WHERE id=?", (session.id,)).fetchone()
                 self.db._commit(connection)

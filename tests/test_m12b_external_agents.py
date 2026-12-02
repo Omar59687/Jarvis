@@ -57,15 +57,46 @@ class T3CodeAdapterContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.fake_exe = Path(self._tmp.name) / "t3.cmd"
-        self.fake_exe.write_text("@echo off\n", encoding="utf-8")
+        self.fake_exe = Path(self._tmp.name) / "t3.exe"
+        self.fake_exe.write_bytes(b"MZ")
 
     def test_cli_construction_option_injection_and_unsupported_version(self) -> None:
-        # Reject non-allowlisted executable basename
-        bad_exe = Path(self._tmp.name) / "evil.exe"
-        bad_exe.write_text("", encoding="utf-8")
+        # Reject .cmd, .bat, .ps1 batch/script wrappers unconditionally
+        for bad_name in ("t3.cmd", "t3.bat", "t3.ps1", "evil.exe"):
+            bad_path = Path(self._tmp.name) / bad_name
+            bad_path.write_text("", encoding="utf-8")
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_name}"):
+                T3CodeCliAdapter(executable_path=bad_path)
+
+        # Native Electron PE launcher validates resources/server.asar installation boundary
+        install_dir = Path(self._tmp.name) / "t3code"
+        (install_dir / "resources").mkdir(parents=True)
+        electron_exe = install_dir / "T3 Code (Beta).exe"
+        electron_exe.write_bytes(b"MZ")
+        (install_dir / "resources" / "server.asar").write_bytes(b"ASAR")
+        pe_adapter = T3CodeCliAdapter(
+            executable_path=electron_exe,
+            runner=lambda argv, stdin, timeout: CommandOutcome(0, "t3 v0.1.12\n", ""),
+        )
+        self.assertEqual(pe_adapter.executable_path, electron_exe.resolve())
+        self.assertIsNotNone(pe_adapter.entrypoint_path)
+        self.assertEqual(pe_adapter.entrypoint_path.name, "bin.mjs")
+        # Controlled subprocess env strips unrelated host secrets
+        import os
+        old_tok = os.environ.get("GH_TOKEN")
+        os.environ["GH_TOKEN"] = "ghp_should_never_leak"
+        try:
+            sub_env = pe_adapter._subprocess_env()
+            self.assertNotIn("GH_TOKEN", sub_env)
+            self.assertEqual(sub_env.get("ELECTRON_RUN_AS_NODE"), "1")
+        finally:
+            if old_tok is None:
+                os.environ.pop("GH_TOKEN", None)
+            else:
+                os.environ["GH_TOKEN"] = old_tok
+        # Entrypoint escaping server.asar is rejected
         with self.assertRaises(ValueError):
-            T3CodeCliAdapter(executable_path=bad_exe)
+            T3CodeCliAdapter(executable_path=electron_exe, entrypoint_path=install_dir / "evil.mjs")
 
         # Unsupported version fails closed
         old_adapter = T3CodeCliAdapter(
@@ -186,8 +217,8 @@ class T3CodeAdapterContractTests(unittest.TestCase):
             self.assertEqual(err_adapter.get_result(es.session_id).failure.code, expected_code, label)
 
     def test_opencode_foundation_is_honestly_non_live(self) -> None:
-        fake_oc = Path(self._tmp.name) / "opencode.cmd"
-        fake_oc.write_text("", encoding="utf-8")
+        fake_oc = Path(self._tmp.name) / "opencode.exe"
+        fake_oc.write_bytes(b"MZ")
         oc = OpenCodeAdapterFoundation(
             executable_path=fake_oc,
             runner=lambda argv, stdin, timeout: CommandOutcome(0, "opencode v2.3.0\n", ""),
@@ -227,8 +258,8 @@ class ExternalDelegationServiceTests(unittest.TestCase):
             acceptance_criteria=["Report produced"],
         )
 
-        self.fake_exe = self.root / "t3.cmd"
-        self.fake_exe.write_text("", encoding="utf-8")
+        self.fake_exe = self.root / "t3.exe"
+        self.fake_exe.write_bytes(b"MZ")
 
         def ok_runner(argv, stdin, timeout):
             if "--version" in argv:
@@ -377,12 +408,34 @@ class ExternalDelegationServiceTests(unittest.TestCase):
         with self.assertRaises(AccessDenied):
             svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "app.py", "content": "api_key = sk-1234567890abcdef1234567890"}])
 
-        # Unconfirmed cancellation in thread mode -> quarantined (and blocks further artifact ingestion)
+        # Unconfirmed cancellation in thread mode -> quarantined (blocks artifacts AND new live submissions!)
         cancelled = svc.cancel_session("alice", s.id, reason="stop_now")
         self.assertEqual(cancelled.state, "quarantined")
         self.assertEqual(cancelled.cancellation_state, "unconfirmed")
         with self.assertRaises(ExternalDelegationConflictError):
             svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "app.py", "content": content}])
+
+        # While quarantined, a new authorized session CANNOT start (concurrency slot held!)
+        s_blocked = svc.prepare_delegation(
+            "alice", self.ws_a.id, self.proj.id, "T-001", "t3-code",
+            idempotency_key="idem-blocked-by-quarantine", model="gpt-5", allowed_paths=["app.py"],
+        )
+        s_blocked = svc.authorize_delegation(
+            "alice", s_blocked.id, expected_contract_sha256=s_blocked.contract_sha256,
+            confirmed=True, allow_billable_confirmed=True,
+        )
+        with self.assertRaises(ExternalDelegationConflictError):
+            svc.start_session("alice", s_blocked.id)
+
+        # Owner explicitly reconciles quarantined session -> releases concurrency slot, keeps artifacts rejected
+        reconciled = svc.reconcile_quarantined_session(
+            "alice", s.id, resolution_note="Confirmed remote process stopped", confirmed=True,
+        )
+        self.assertEqual(reconciled.state, "interrupted")
+        self.assertEqual(reconciled.verification_state, "rejected")
+        # Now s_blocked can start cleanly
+        started_after_reconcile = svc.start_session("alice", s_blocked.id)
+        self.assertEqual(started_after_reconcile.state, "awaiting_verification")
 
         # Restart recovery reconciles running/submitting/expired sessions without auto-resuming
         s2 = svc.prepare_delegation(
