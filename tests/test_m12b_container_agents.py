@@ -124,7 +124,8 @@ class ContainerIsolationSpecTests(unittest.TestCase):
             no_auth.create_session(contract)
         self.assertEqual(ctx.exception.code, "auth_failure")
 
-        # With auth present, session initializes, cancellation cleans up, and unprovisioned image fails closed
+        # Synthetic placeholder only: this does not establish Codex subscription
+        # auth compatibility or credential isolation. Dispatch remains fail-closed.
         with_auth = ContainerizedCodexAdapter(runner=runner, auth_secret_provider=lambda: "ephemeral-test-token")
         s = with_auth.create_session(contract)
         self.assertEqual(s.state, ExternalAgentSessionState.CREATED)

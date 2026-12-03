@@ -680,8 +680,9 @@ class ContainerizedCodexAdapter:
     - Runs exclusively inside the disposable internal-network + allowlist-proxy
       Docker isolation stack (`ContainerizedAgentRunner`).
     - Never extracts credentials from T3 Code or mounts host auth directories.
-    - Requires an explicit, minimally scoped ephemeral auth token supplied at
-      runtime via stdin/tmpfs (never CLI argv, logs, prompts, or artifacts).
+    - Live dispatch is fail-closed. No supported mechanism has been established
+      for keeping subscription-auth credentials inaccessible to model-controlled
+      commands executed by this same Codex CLI process/container.
     - Distinguishes `local_container_terminated` (verified via `docker inspect`)
       from `remote_cancellation_confirmed` (which cannot be proven for an
       in-flight stateless API turn, so mid-flight cancel quarantines honestly).
