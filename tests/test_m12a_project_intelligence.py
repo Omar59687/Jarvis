@@ -27,6 +27,7 @@ from jarvis_core.project_intelligence import (
     ProjectIntelligenceError,
     ProjectIntelligenceService,
     ProjectVerificationRequiredError,
+    TrustedExecutionVerifier,
 )
 from jarvis_core.storage import AccessDenied, Database, Permission, SCHEMA_VERSION, WorkspaceKind
 
@@ -125,11 +126,13 @@ class ProjectIntelligenceTests(unittest.TestCase):
             commit_refs=["abcdef1234567890"], pr_refs=["#42"],
         )
 
-        # Passing verification bound to current revision unlocks completion
-        self.projects.record_task_verification(
-            "alice", proj.id, "T-001",
+        # Passing verification bound to current revision via trusted internal verifier unlocks completion
+        verifier = TrustedExecutionVerifier.issue("unittest-runner")
+        t1_rev = self.projects.list_tasks("alice", proj.id)[0].current_task_revision()
+        self.projects.record_trusted_execution_verification(
+            verifier, "alice", proj.id, "T-001",
             kind="unit_test", summary="12/12 passed", passed=True,
-            provenance="verified_execution", commit_sha="abcdef1234567890",
+            task_revision=t1_rev, commit_sha="abcdef1234567890",
         )
         done_t1 = self.projects.update_task("alice", proj.id, "T-001", status="completed")
         self.assertEqual(done_t1.status, "completed")
@@ -460,10 +463,12 @@ class ProjectIntelligenceTests(unittest.TestCase):
             self.projects.update_task("alice", proj.id, "T-001", status="completed")
 
         # 2. Multi-criteria: satisfying only 1 of 2 criteria cannot authorize completion
-        self.projects.record_task_verification(
-            "alice", proj.id, "T-001",
+        verifier = TrustedExecutionVerifier.issue("ci-runner")
+        rev1 = self.projects.list_tasks("alice", proj.id)[0].current_task_revision()
+        self.projects.record_trusted_execution_verification(
+            verifier, "alice", proj.id, "T-001",
             kind="unit_test", summary="Unit tests ok",
-            passed=True, provenance="verified_execution",
+            passed=True, task_revision=rev1,
             acceptance_criteria=["Unit tests pass"],
             commit_sha=commit_v1, artifact_sha256=artifact_v1,
         )
@@ -493,10 +498,10 @@ class ProjectIntelligenceTests(unittest.TestCase):
         self.assertTrue(completed.has_passed_verification(expected_artifact_sha256=artifact_v1))
 
         # 4. Earlier pass followed by subsequent relevant failure invalidates completion
-        failed_after = self.projects.record_task_verification(
-            "alice", proj.id, "T-001",
+        failed_after = self.projects.record_trusted_execution_verification(
+            verifier, "alice", proj.id, "T-001",
             kind="unit_test", summary="Regression detected",
-            passed=False, provenance="verified_execution",
+            passed=False, task_revision=rev1,
             acceptance_criteria=["Unit tests pass"],
             commit_sha=commit_v1,
         )
@@ -506,10 +511,10 @@ class ProjectIntelligenceTests(unittest.TestCase):
             self.projects.update_task("alice", proj.id, "T-001", status="completed")
 
         # 5. Re-pass unit_test -> completes again; then changing commit_refs invalidates completion
-        self.projects.record_task_verification(
-            "alice", proj.id, "T-001",
+        self.projects.record_trusted_execution_verification(
+            verifier, "alice", proj.id, "T-001",
             kind="unit_test", summary="Regression fixed",
-            passed=True, provenance="verified_execution",
+            passed=True, task_revision=rev1,
             acceptance_criteria=["Unit tests pass"],
             commit_sha=commit_v1,
         )
@@ -522,20 +527,21 @@ class ProjectIntelligenceTests(unittest.TestCase):
         self.assertFalse(demoted.has_passed_verification())
 
         # Recording evidence for stale commit_v1 while task is at commit_v2 cannot authorize completion
-        self.projects.record_task_verification(
-            "alice", proj.id, "T-001",
+        rev2 = demoted.current_task_revision()
+        self.projects.record_trusted_execution_verification(
+            verifier, "alice", proj.id, "T-001",
             kind="unit_test", summary="Old commit pass",
-            passed=True, provenance="verified_execution",
+            passed=True, task_revision=rev2,
             commit_sha=commit_v1,
         )
         with self.assertRaises(ProjectVerificationRequiredError):
             self.projects.update_task("alice", proj.id, "T-001", status="completed")
 
         # Recording valid verification for commit_v2 succeeds
-        self.projects.record_task_verification(
-            "alice", proj.id, "T-001",
+        self.projects.record_trusted_execution_verification(
+            verifier, "alice", proj.id, "T-001",
             kind="unit_test", summary="Commit v2 verified",
-            passed=True, provenance="verified_execution",
+            passed=True, task_revision=rev2,
             commit_sha=commit_v2,
         )
         final_done = self.projects.update_task("alice", proj.id, "T-001", status="completed")

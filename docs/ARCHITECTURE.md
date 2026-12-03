@@ -174,3 +174,18 @@ for future local and external coding-agent integration in M12-B. Production
 engineering execution (`HTTP 423`), read-only GitHub, and M11-A workflow
 diagnosis (`HTTP 503`) restrictions remain unchanged. See
 [M12-A Project Intelligence](M12A_PROJECT_INTELLIGENCE.md).
+
+## 13. M12-B External-Agent Integration & Trusted Verification Boundary
+
+M12-B adds additive SQLite schema `v22` (`external_agent_providers`,
+`external_agent_sessions`, `external_agent_session_events`), `T3CodeCliAdapter`
+over the official `t3 v0.1.12` CLI (`shell=False`, stdin prompt delivery,
+allowlisted arguments), `ExternalProviderRegistry`, `OpenCodeAdapterFoundation`
+(`is_live=False`), and `ExternalDelegationService` wired behind authenticated
+`/api/v1/external-agents/*` endpoints and a minimal dashboard panel. Live
+external delegation is opt-in (`live_external_agents_enabled=False` by default,
+HTTP 423), live mutating execution remains disabled without an independently
+verified OS sandbox, unconfirmed cancellation quarantines sessions, and
+`verified_execution` evidence is restricted to the internal
+`TrustedExecutionVerifier` path. See
+[M12-B External Agent Integration](M12B_EXTERNAL_AGENT_INTEGRATION.md).
