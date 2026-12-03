@@ -1385,6 +1385,60 @@ class ProjectIntelligenceService:
                 raise
         return self._task_from_row(row)
 
+    def link_coding_task(
+        self,
+        actor_id: str,
+        project_id: str,
+        task_key: str,
+        coding_task_id: str,
+        *,
+        workspace_id: str | None = None,
+    ) -> ProjectTask:
+        """Link the canonical project task to its single M09 coding task."""
+        task_key = _validate_key(task_key, "task key")
+        if not isinstance(coding_task_id, str) or not re.fullmatch(r"[0-9a-f]{32}", coding_task_id):
+            raise ProjectIntelligenceError("coding_task_id_invalid")
+        now = _now()
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                project = self._require_project(
+                    connection, actor_id, project_id, write=True, workspace_id=workspace_id
+                )
+                row = connection.execute(
+                    "SELECT * FROM project_tasks WHERE project_id=? AND task_key=?",
+                    (project.id, task_key),
+                ).fetchone()
+                if row is None:
+                    raise ProjectIntelligenceError(f"task {task_key!r} not found")
+                coding = connection.execute(
+                    "SELECT repository_id,base_commit FROM coding_tasks "
+                    "WHERE id=? AND workspace_id=? AND principal_id=?",
+                    (coding_task_id, project.workspace_id, actor_id),
+                ).fetchone()
+                if (coding is None or coding["repository_id"] != project.repository_id):
+                    raise ProjectConflictError("coding_task_project_repository_mismatch")
+                if row["coding_task_id"] not in (None, coding_task_id):
+                    raise ProjectConflictError("project_task_already_linked_to_coding_task")
+                connection.execute(
+                    "UPDATE project_tasks SET coding_task_id=?,updated_at=? WHERE id=?",
+                    (coding_task_id, now, row["id"]),
+                )
+                self.db._insert_audit(
+                    connection, project.workspace_id, actor_id,
+                    "project.task_coding_execution_linked", "project_task", row["id"],
+                    {"task_key": task_key, "coding_task_id": coding_task_id,
+                     "base_commit": coding["base_commit"]},
+                )
+                updated = connection.execute(
+                    "SELECT * FROM project_tasks WHERE id=?", (row["id"],)
+                ).fetchone()
+                self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+        return self._task_from_row(updated)
+
     @staticmethod
     def _normalize_source_refs(refs: Sequence[dict[str, Any]] | None) -> tuple[dict[str, Any], ...]:
         if not refs:

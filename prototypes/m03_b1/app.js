@@ -127,6 +127,10 @@ const developerRepoSelect = $("#developer-repo");
 const developerState = $("#developer-state");
 const engineeringForm = $("#engineering-form");
 const engineeringObjective = $("#engineering-objective");
+const engineeringModel = $("#engineering-model");
+const engineeringProjectId = $("#engineering-project-id");
+const engineeringTaskKey = $("#engineering-task-key");
+const engineeringScope = $("#engineering-scope");
 const engineeringSubmit = $("#engineering-submit");
 const engineeringStatus = $("#engineering-status");
 const engineeringJobList = $("#engineering-job-list");
@@ -674,9 +678,30 @@ engineeringForm.addEventListener("submit", async (event) => {
   engineeringSubmit.disabled = true;
   setEngineeringStatus("Creating a commit-bound plan from indexed repository evidence…", "جارٍ إنشاء خطة مرتبطة بالالتزام من أدلة المستودع المفهرسة…");
   try {
-    const value = await engineeringRequest("/api/v1/engineering/jobs", {
-      method: "POST", body: { repository_id: activeDeveloperRepoId, objective: engineeringObjective.value.trim() },
-    });
+    const projectId = engineeringProjectId.value.trim();
+    const taskKey = engineeringTaskKey.value.trim();
+    if (Boolean(projectId) !== Boolean(taskKey)) {
+      throw new Error("Provide both a project ID and task key, or leave both empty.");
+    }
+    const boundToProjectTask = Boolean(projectId && taskKey);
+    const body = boundToProjectTask ? {
+      project_id: projectId,
+      task_key: taskKey,
+      allowed_paths: engineeringScope.value.split(/\r?\n/).map((path) => path.trim()).filter(Boolean),
+      model_id: engineeringModel.value,
+      execution_preference: "local_only",
+    } : {
+        repository_id: activeDeveloperRepoId,
+        objective: engineeringObjective.value.trim(),
+        model_id: engineeringModel.value,
+        execution_preference: "local_only",
+      };
+    const value = await engineeringRequest(
+      boundToProjectTask
+        ? "/api/v1/engineering/jobs/from-project-task"
+        : "/api/v1/engineering/jobs",
+      { method: "POST", body },
+    );
     renderEngineeringJob(value.job);
     setEngineeringStatus("Review the exact plan before approving it. Execution remains disabled.", "راجع الخطة نفسها قبل الموافقة. يظل التنفيذ معطلًا.");
     await loadEngineeringJobs();

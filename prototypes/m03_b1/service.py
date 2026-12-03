@@ -63,6 +63,10 @@ from jarvis_core.engineering_jobs import (
     EngineeringJobService,
     EngineeringJobWorkerManager,
 )
+from jarvis_core.autonomous_engineering import (
+    LocalEngineeringModelRouter,
+    ProjectTaskEngineeringCoordinator,
+)
 from jarvis_core.python_engineering import EngineeringModelError, LocalPythonEngineeringAdapter
 from jarvis_core.coding_agents import AgentTaskInput
 from jarvis_core.orchestration import (
@@ -854,6 +858,14 @@ class LocalChatServer(ThreadingHTTPServer):
             ProjectIntelligenceService(configured_database)
             if configured_database else None
         )
+        self.autonomous_engineering = (
+            ProjectTaskEngineeringCoordinator(
+                configured_database, self.projects, self.engineering_jobs
+            )
+            if configured_database and self.projects is not None
+            and self.engineering_jobs is not None else None
+        )
+        self.local_engineering_router = LocalEngineeringModelRouter()
         self.project_docs = (
             ProjectDocumentationService(
                 configured_database,
@@ -2268,8 +2280,48 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             return
         base = f"{API_PREFIX}/engineering/jobs"
         try:
+            if path == f"{base}/from-project-task":
+                if (self.server.autonomous_engineering is None
+                        or set(value) not in ({
+                            "project_id", "task_key", "allowed_paths", "execution_preference",
+                        }, {
+                            "project_id", "task_key", "allowed_paths", "execution_preference",
+                            "model_id",
+                        })):
+                    raise ValueError("invalid project engineering request")
+                if value.get("execution_preference") != "local_only":
+                    raise ValueError("external engineering routing is unavailable")
+                project_id = value.get("project_id")
+                task_key = value.get("task_key")
+                model_id = value.get("model_id")
+                allowed_paths = value.get("allowed_paths")
+                if (not isinstance(project_id, str) or not re.fullmatch(r"[0-9a-f]{32}", project_id)
+                        or not isinstance(task_key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}", task_key)
+                        or (model_id is not None and not isinstance(model_id, str))):
+                    raise ValueError("invalid project engineering request")
+                selection = self.server.autonomous_engineering.select_model_for_project_task(
+                    actor, workspace, project_id, task_key,
+                    selected_model=model_id or None,
+                )
+                planner = LocalPythonEngineeringAdapter(
+                    self.server.generator, model=selection.selected_model
+                )
+                job = self.server.autonomous_engineering.prepare(
+                    actor, workspace, project_id, task_key, allowed_paths, planner,
+                    selected_model=selection.selected_model, route_selection=selection,
+                )
+                self._json(201, {
+                    "job": job,
+                    "execution_preference": "local_only",
+                    "production_execution_enabled": False,
+                    "execution_gate": "independent_host_security_review_required",
+                })
+                return
             if path == base:
-                if set(value) != {"repository_id", "objective"}:
+                if set(value) not in (
+                    {"repository_id", "objective"},
+                    {"repository_id", "objective", "model_id", "execution_preference"},
+                ):
                     raise ValueError("invalid fields")
                 repository_id, objective = value.get("repository_id"), value.get("objective")
                 if (not isinstance(repository_id, str) or not repository_id.isalnum()
@@ -2280,6 +2332,14 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 if repository is None or repository.index_status != "ready" or not repository.head_commit:
                     self._json(409, {"error": "repository_snapshot_stale"})
                     return
+                execution_preference = value.get("execution_preference", "local_only")
+                if execution_preference != "local_only":
+                    raise ValueError("external engineering routing is unavailable")
+                selection = self.server.local_engineering_router.select(
+                    objective,
+                    selected_model=value.get("model_id"),
+                    local_only=True,
+                )
                 job = service.create(actor, workspace, repository_id, repository.head_commit, objective)
                 # Planning uses only commit-pinned indexed text. It has no
                 # process, file-write, or permission-grant authority.
@@ -2306,7 +2366,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     int(budgets["wall_time_seconds"]), int(budgets["max_files"]),
                     int(budgets["max_file_bytes"]), int(budgets["max_diff_bytes"]),
                 )
-                adapter = LocalPythonEngineeringAdapter(self.server.generator)
+                adapter = LocalPythonEngineeringAdapter(
+                    self.server.generator, model=selection.selected_model
+                )
                 plan = adapter.plan(envelope)
                 current = self.server.sessions.resolve(session_id)
                 if (current is None or current.actor_id != actor
@@ -2317,8 +2379,10 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 result = service.save_plan(actor, job["id"], {
                     "summary": plan.summary, "steps": list(plan.steps),
                     "risks": list(plan.risks), "test_targets": list(plan.test_targets),
+                    "model_selection": selection.to_dict(),
                 })
                 self._json(201, {"job": result,
+                                 "execution_preference": "local_only",
                                  "production_execution_enabled": False,
                                  "execution_gate": "independent_host_security_review_required"})
                 return
@@ -2329,7 +2393,12 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if pieces[1] == "authorize":
                 if set(value) != {"confirmed", "plan_sha256"} or value.get("confirmed") is not True:
                     raise ValueError("explicit human confirmation required")
-                result = service.approve(actor, workspace, pieces[0], value.get("plan_sha256", ""))
+                coordinator = self.server.autonomous_engineering
+                result = (
+                    coordinator.approve(actor, workspace, pieces[0], value.get("plan_sha256", ""))
+                    if coordinator is not None
+                    else service.approve(actor, workspace, pieces[0], value.get("plan_sha256", ""))
+                )
                 workers = self.server.engineering_workers
                 self._json(200, {
                     "job": result,
@@ -2376,6 +2445,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             return
         except EngineeringJobError as exc:
             self._json(409, {"error": str(exc)})
+            return
+        except AccessDenied:
+            self._json(403, {"error": "engineering_capability_denied"})
             return
         except CodingAuthorizationDenied:
             self._json(403, {"error": "repository_permission_denied"})

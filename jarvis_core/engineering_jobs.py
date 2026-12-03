@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
 import json
 import re
 import threading
@@ -19,11 +20,12 @@ from .coding_agents import (
     CodingTaskService,
 )
 from .engineering_runtime import (
-    ArtifactEntry, EngineeringRuntimeError, EngineeringSupervisor, PythonCommand,
+    ArtifactEntry, EngineeringRuntimeError, EngineeringSupervisor, ExecutionResult, PythonCommand,
     PythonCommandRequest, ResourceLimits, authorize_execution, validate_artifacts,
     validate_command,
 )
 from .python_engineering import LocalPythonEngineeringAdapter
+from .project_intelligence import ProjectIntelligenceService
 from .storage import AccessDenied, Database, Permission
 
 
@@ -52,6 +54,19 @@ def _approval_digest(*, job_id: str, principal_id: str, workspace_id: str,
         "commands": json.loads(commands_json), "limits": json.loads(limits_json),
         "expires_at": expires_at,
     }).encode("utf-8")).hexdigest()
+
+
+def _test_source_path(path: str) -> bool:
+    parts = path.replace("\\", "/").casefold().split("/")
+    name = parts[-1] if parts else ""
+    if any(part in {"eval", "holdouts", ".git", ".env", ".github"} for part in parts):
+        return False
+    return (
+        any(part in {"test", "tests"} for part in parts)
+        or (name.startswith("test_") and name.endswith(".py"))
+        or name.endswith("_test.py")
+        or name in {"conftest.py", "pytest.ini", "tox.ini"}
+    ) and not any(part in {"eval", ".github"} for part in parts)
 
 
 class EngineeringJobError(RuntimeError):
@@ -148,7 +163,12 @@ class EngineeringJobService:
             raise
 
     def save_plan(self, principal_id: str, job_id: str, plan: dict[str, object]) -> dict[str, object]:
-        if (type(plan) is not dict or set(plan) != {"summary", "steps", "risks", "test_targets"}
+        allowed_plan_keys = {
+            "summary", "steps", "risks", "test_targets",
+            "model_selection", "project_binding",
+        }
+        if (type(plan) is not dict or not {"summary", "steps", "risks", "test_targets"} <= set(plan)
+                or set(plan) - allowed_plan_keys
                 or not isinstance(plan["summary"], str) or len(plan["summary"]) > 1000
                 or type(plan["steps"]) is not list or not 1 <= len(plan["steps"]) <= 8
                 or any(not isinstance(step, str) or not step.strip() or len(step) > 500 for step in plan["steps"])
@@ -157,6 +177,46 @@ class EngineeringJobService:
                 or type(plan["test_targets"]) is not list or len(plan["test_targets"]) > 8
                 or any(not isinstance(item, str) or len(item) > 200 for item in plan["test_targets"])):
             raise ValueError("engineering_plan_invalid")
+        if "model_selection" in plan:
+            selection = plan["model_selection"]
+            if (type(selection) is not dict or selection.get("execution_preference") != "local_only"
+                    or selection.get("selected_model") not in {
+                        "qwen3.5-4b", "ternary-bonsai-2-9b-q2_0", "prism-ml/bonsai-27b"
+                    } or len(_json(selection)) > 4096):
+                raise ValueError("engineering_model_selection_invalid")
+        if "project_binding" in plan:
+            binding = plan["project_binding"]
+            if (type(binding) is not dict
+                    or set(binding) != {
+                        "project_id", "task_key", "task_revision", "acceptance_criteria",
+                        "allowed_paths", "repository_id", "base_commit",
+                    }
+                    or any(not isinstance(binding.get(key), str) or not binding[key]
+                           for key in ("project_id", "task_key", "task_revision",
+                                       "repository_id", "base_commit"))
+                    or not re.fullmatch(r"[0-9a-f]{32}", binding["project_id"])
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}", binding["task_key"])
+                    or not _HEX64.fullmatch(binding["task_revision"])
+                    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", binding["base_commit"])
+                    or type(binding["acceptance_criteria"]) is not list
+                    or len(binding["acceptance_criteria"]) > 30
+                    or any(not isinstance(item, str) or not item.strip() or len(item) > 500
+                           for item in binding["acceptance_criteria"])
+                    or type(binding["allowed_paths"]) is not list
+                    or not 1 <= len(binding["allowed_paths"]) <= 50
+                    or any(
+                        not isinstance(path, str) or not path or len(path) > 240
+                        or path.startswith(("/", "\\")) or "\\" in path or ":" in path
+                        or any(part in {"", ".", ".."} for part in path.split("/"))
+                        or any(part.casefold() in {".github", "eval", "tests", "test", "verification", "verifications"}
+                               for part in path.split("/"))
+                        or path.rsplit("/", 1)[-1].casefold().startswith("test_")
+                        or path.rsplit("/", 1)[-1].casefold().endswith("_test.py")
+                        for path in binding["allowed_paths"]
+                    )
+                    or len(set(binding["allowed_paths"])) != len(binding["allowed_paths"])
+                    or len(_json(binding)) > 16_384):
+                raise ValueError("engineering_project_binding_invalid")
         encoded = _json(plan)
         digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
         with self.db._connection() as connection:
@@ -182,6 +242,32 @@ class EngineeringJobService:
             except Exception:
                 self.db._rollback(connection)
                 raise
+
+    def _validate_project_binding(self, row, principal_id: str, workspace_id: str) -> None:
+        plan = json.loads(row["plan_json"]) if row["plan_json"] else {}
+        binding = plan.get("project_binding") if isinstance(plan, dict) else None
+        if binding is None:
+            return
+        if (not isinstance(binding, dict)
+                or binding.get("repository_id") != row["repository_id"]
+                or binding.get("base_commit") != row["base_commit"]):
+            raise EngineeringJobError("project_engineering_binding_mismatch")
+        with self.db._connection() as connection:
+            current = connection.execute(
+                """SELECT t.*, p.repository_id AS project_repository_id
+                   FROM project_tasks t JOIN projects p ON p.id=t.project_id
+                   WHERE t.project_id=? AND t.task_key=? AND t.workspace_id=?
+                     AND t.principal_id=? AND p.workspace_id=? AND p.principal_id=?""",
+                (binding.get("project_id"), binding.get("task_key"), workspace_id,
+                 principal_id, workspace_id, principal_id),
+            ).fetchone()
+            if current is None or current["project_repository_id"] != row["repository_id"]:
+                raise EngineeringJobError("project_task_unavailable")
+            task = ProjectIntelligenceService._task_from_row(current)
+            if task.current_task_revision() != binding.get("task_revision"):
+                raise EngineeringJobError("project_task_revision_stale")
+            if list(task.acceptance_criteria) != binding.get("acceptance_criteria"):
+                raise EngineeringJobError("project_task_acceptance_stale")
 
     def get(self, principal_id: str, workspace_id: str, job_id: str) -> dict[str, object]:
         with self.db._connection() as connection:
@@ -251,6 +337,7 @@ class EngineeringJobService:
                 if (row["state"] != "plan_ready" or row["plan_sha256"] != expected_plan_sha256
                         or row["principal_id"] != principal_id):
                     raise EngineeringJobError("engineering_approval_snapshot_mismatch")
+                self._validate_project_binding(row, principal_id, workspace_id)
                 repo = connection.execute(
                     "SELECT r.head_commit FROM developer_repositories r JOIN approved_roots a "
                     "ON a.id=r.approved_root_id AND a.workspace_id=r.workspace_id "
@@ -308,6 +395,7 @@ class EngineeringJobService:
                 Database._require_access(connection, principal_id, workspace_id, Permission.READ)
                 if row["state"] != "authorized" or row["authorization_consumed_at"] is not None:
                     raise EngineeringJobError("engineering_authorization_replayed")
+                self._validate_project_binding(row, principal_id, workspace_id)
                 if row["authorization_sha256"] != _approval_digest(
                         job_id=job_id, principal_id=principal_id, workspace_id=workspace_id,
                         repository_id=row["repository_id"], base_commit=row["base_commit"],
@@ -630,6 +718,10 @@ class EngineeringJobService:
                         or datetime.fromisoformat(row["authorization_expires_at"])
                         <= datetime.now(timezone.utc)):
                     return False
+                try:
+                    self._validate_project_binding(row, row["principal_id"], row["workspace_id"])
+                except EngineeringJobError:
+                    return False
                 if connection.execute(
                     "SELECT 1 FROM workspace_permissions WHERE workspace_id=? AND principal_id=? AND permission=?",
                     (row["workspace_id"], row["principal_id"], Permission.READ.value),
@@ -664,7 +756,13 @@ class EngineeringJobService:
                 ).fetchall()
             sources = []
             total = 0
+            allowed_scope = (job.get("plan") or {}).get("project_binding", {}).get("allowed_paths")
+            allowed_scope_set = set(allowed_scope) if allowed_scope is not None else None
             for hit in hits:
+                if (allowed_scope_set is not None
+                        and hit["relative_path"] not in allowed_scope_set
+                        and not _test_source_path(hit["relative_path"])):
+                    continue
                 source = self.tasks._indexed_source(
                     principal_id, coding_task, hit["relative_path"])
                 size = len(source.content.encode("utf-8"))
@@ -686,6 +784,7 @@ class EngineeringJobService:
                 job["objective"], manifest, tuple(sources),
                 int(budgets["wall_time_seconds"]), int(budgets["max_files"]),
                 int(budgets["max_file_bytes"]), int(budgets["max_diff_bytes"]),
+                tuple(allowed_scope) if allowed_scope is not None else None,
             )
             commands_data = job["commands"]
             commands = tuple(PythonCommandRequest(
@@ -698,6 +797,9 @@ class EngineeringJobService:
                 raise EngineeringJobError("engineering_approval_invalid")
             limits = ResourceLimits(**job["limits"])
             limits.validate()
+            selected_model = (job.get("plan") or {}).get("model_selection", {}).get("selected_model")
+            if selected_model is not None and getattr(model, "model", None) != selected_model:
+                raise EngineeringJobError("engineering_model_selection_mismatch")
             expires = datetime.fromisoformat(job["authorization_expires_at"])
             remaining = (expires - datetime.now(timezone.utc)).total_seconds()
             if not 0 < remaining <= 600:
@@ -715,9 +817,35 @@ class EngineeringJobService:
             self.update_progress(principal_id, workspace_id, job_id, generation,
                                  {"phase": "testing", "percent": 20})
             supervisor = EngineeringSupervisor(model, backend, max_repairs=2, limits=limits)
+            persisted_execution_results: list[dict[str, object]] = []
+            progress_percent = 20
+
+            def persist_supervisor_progress(progress: dict[str, object]) -> None:
+                nonlocal progress_percent
+                progress_percent = max(progress_percent, int(progress["percent"]))
+                execution_result = progress.get("result")
+                if isinstance(execution_result, ExecutionResult):
+                    persisted_execution_results.append({
+                        "exit_code": execution_result.exit_code,
+                        "cancelled": execution_result.cancelled,
+                        "simulated": execution_result.simulated,
+                        "stdout": execution_result.stdout[:1800],
+                        "stderr": execution_result.stderr[:1800],
+                    })
+                self.update_progress(
+                    principal_id, workspace_id, job_id, generation,
+                    {
+                        "phase": str(progress["phase"]),
+                        "percent": min(99, progress_percent),
+                        "detail": str(progress.get("detail") or "")[:500],
+                    },
+                    results=list(persisted_execution_results),
+                )
+
             execution_results = supervisor.run(
                 task, authorization, cancelled,
                 lambda _auth: self.authorization_current(job_id, generation),
+                progress_callback=persist_supervisor_progress,
             )
             results = [{
                 "exit_code": result.exit_code, "cancelled": result.cancelled,
@@ -749,7 +877,11 @@ class EngineeringJobService:
             results=results, cleanup_confirmed=cleanup_confirmed,
         )
         if final["state"] == "completed" and artifacts:
-            allowed_paths = {source.relative_path for source in sources}
+            allowed_paths = set(
+                ((job.get("plan") or {}).get("project_binding") or {}).get(
+                    "allowed_paths", [source.relative_path for source in sources]
+                )
+            )
             self.store_artifacts(principal_id, workspace_id, job_id, artifacts, allowed_paths)
             final = self.get(principal_id, workspace_id, job_id)
         return final
@@ -801,7 +933,7 @@ class EngineeringJobWorkerManager:
 
     def __init__(self, service: EngineeringJobService, *,
                  backend_factory: Callable[[], object] | None = None,
-                 model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None,
+                 model_factory: Callable[..., LocalPythonEngineeringAdapter] | None = None,
                  max_concurrent_jobs: int = 1) -> None:
         if type(max_concurrent_jobs) is not int or not 1 <= max_concurrent_jobs <= 4:
             raise ValueError("engineering_worker_concurrency_invalid")
@@ -859,7 +991,26 @@ class EngineeringJobWorkerManager:
         try:
             assert self._backend_factory is not None and self._model_factory is not None
             backend = self._backend_factory()
-            model = self._model_factory()
+            job = self.service.get(principal_id, workspace_id, job_id)
+            selected_model = (job.get("plan") or {}).get(
+                "model_selection", {}
+            ).get("selected_model")
+            factory_signature = inspect.signature(self._model_factory)
+            accepts_selection = any(
+                parameter.kind in {
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                }
+                for parameter in factory_signature.parameters.values()
+            )
+            model = (
+                self._model_factory(selected_model)
+                if selected_model and accepts_selection
+                else self._model_factory()
+            )
+            if selected_model and getattr(model, "model", None) != selected_model:
+                raise EngineeringJobError("engineering_model_selection_mismatch")
             self.service.execute_authorized(principal_id, workspace_id, job_id, backend, model)
         except Exception:
             # Failure/quarantine/cancellation state is persisted inside execute_authorized

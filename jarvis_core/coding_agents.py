@@ -358,6 +358,7 @@ class AgentTaskInput:
     max_files: int
     max_file_bytes: int
     max_diff_bytes: int
+    writable_paths: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)

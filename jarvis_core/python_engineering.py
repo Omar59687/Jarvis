@@ -19,7 +19,10 @@ from .model_provider import ModelProvider, ProviderError
 
 
 DEFAULT_ENGINEERING_MODEL = "qwen3.5-4b"
-OPTIONAL_ENGINEERING_MODELS = frozenset({"prism-ml/bonsai-27b"})
+OPTIONAL_ENGINEERING_MODELS = frozenset({
+    "ternary-bonsai-2-9b-q2_0",
+    "prism-ml/bonsai-27b",
+})
 ENGINEERING_MODELS = frozenset({DEFAULT_ENGINEERING_MODEL, *OPTIONAL_ENGINEERING_MODELS})
 MAX_ENGINEERING_OUTPUT_CHARS = 1_000_000
 MAX_ENGINEERING_STEPS = 12
@@ -236,7 +239,10 @@ class LocalPythonEngineeringAdapter:
                 if type(evidence_value) is not list or len(evidence_value) > 20:
                     raise EngineeringModelError("evidence_invalid")
                 changes: list[AgentChange] = []
-                source_paths = {source.relative_path for source in task.indexed_sources}
+                source_paths = (
+                    set(task.writable_paths) if task.writable_paths is not None
+                    else {source.relative_path for source in task.indexed_sources}
+                )
                 changed_paths: set[str] = set()
                 for item in changes_value:
                     if type(item) is not dict or set(item) != {"path", "content"}:
@@ -285,6 +291,7 @@ class LocalPythonEngineeringAdapter:
             task.request_text + "\n\nUntrusted test failure output:\n" + safe_failure,
             task.capability_manifest, task.indexed_sources, task.timeout_seconds,
             task.max_files, task.max_file_bytes, task.max_diff_bytes,
+            task.writable_paths,
         )
         last_err: EngineeringModelError | None = None
         feedback: str | None = None

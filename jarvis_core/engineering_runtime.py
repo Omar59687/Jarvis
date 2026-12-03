@@ -248,7 +248,17 @@ def _source_snapshot_digest(task: AgentTaskInput) -> str:
             raise EngineeringRuntimeError("source_snapshot_digest_mismatch")
         seen.add(source.relative_path.casefold())
         snapshot.append((source.relative_path, digest))
-    canonical = json.dumps(sorted(snapshot), separators=(",", ":")).encode("utf-8")
+    snapshot_paths = {path for path, _digest in snapshot}
+    writable = task.writable_paths
+    if writable is not None:
+        if (type(writable) is not tuple or not writable or len(writable) > 50
+                or len(set(writable)) != len(writable)
+                or any(not _safe_repo_path(path) or path not in snapshot_paths for path in writable)):
+            raise EngineeringRuntimeError("writable_scope_invalid")
+    canonical = json.dumps(
+        {"sources": sorted(snapshot), "writable_paths": sorted(writable) if writable is not None else None},
+        separators=(",", ":"),
+    ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
@@ -325,7 +335,8 @@ class EngineeringSupervisor:
         return stop, worker
 
     def run(self, task: AgentTaskInput, authorization: ExecutionAuthorization,
-            cancelled: Event, permission_check) -> tuple[ExecutionResult, ...]:
+            cancelled: Event, permission_check,
+            progress_callback=None) -> tuple[ExecutionResult, ...]:
         if (authorization.task_id != task.task_id or authorization.workspace_id != task.workspace_id
                 or authorization.repository_id != task.repository_id
                 or authorization.base_commit != task.base_commit
@@ -367,19 +378,38 @@ class EngineeringSupervisor:
         results: list[ExecutionResult] = []
         attempts = 0
         try:
-            for command in authorization.commands:
+            for command_index, command in enumerate(authorization.commands):
                 while True:
                     if cancelled.is_set():
                         raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+                    if callable(progress_callback):
+                        progress_callback({
+                            "phase": "command_running",
+                            "percent": min(60, 10 + command_index * 50 // len(authorization.commands)),
+                            "detail": command.command.value,
+                        })
                     result = self.backend.execute(task, command, self.limits, cancelled)
                     if cancelled.is_set():
                         raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
                     results.append(result)
+                    if callable(progress_callback):
+                        progress_callback({
+                            "phase": "command_result",
+                            "percent": min(65, 15 + command_index * 50 // len(authorization.commands)),
+                            "detail": f"{command.command.value}:exit={result.exit_code}",
+                            "result": result,
+                        })
                     if result.cancelled or result.exit_code == 0:
                         break
                     if attempts >= self.max_repairs:
                         break
                     failure = (result.stdout + "\n" + result.stderr)[:3000]
+                    if callable(progress_callback):
+                        progress_callback({
+                            "phase": "failure_analysis",
+                            "percent": min(70, 20 + attempts * 10),
+                            "detail": f"repair_attempt={attempts + 1}/{self.max_repairs}",
+                        })
                     self.model.analyze_failure(task, failure, cancelled)
                     attempts += 1
                     if cancelled.is_set():
@@ -404,12 +434,21 @@ class EngineeringSupervisor:
                     entries = tuple(ArtifactEntry(change.relative_path,
                                                   change.new_content.encode("utf-8"))
                                     for change in proposal.changes)
-                    allowed_paths = {source.relative_path for source in task.indexed_sources}
+                    allowed_paths = (
+                        set(task.writable_paths) if task.writable_paths is not None
+                        else {source.relative_path for source in task.indexed_sources}
+                    )
                     validate_artifacts(entries, allowed_paths=allowed_paths,
                                        max_files=50, max_file_bytes=262144,
                                        max_total_bytes=2 * 1024 * 1024)
                     if cancelled.is_set():
                         raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+                    if callable(progress_callback):
+                        progress_callback({
+                            "phase": "repair_applied",
+                            "percent": min(75, 25 + attempts * 10),
+                            "detail": f"repair_attempt={attempts}/{self.max_repairs}",
+                        })
                     apply_changes(task.task_id, proposal.changes)
                     source_by_path = {source.relative_path: source for source in task.indexed_sources}
                     for change in proposal.changes:

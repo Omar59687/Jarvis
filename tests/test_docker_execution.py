@@ -14,7 +14,8 @@ from unittest.mock import patch
 
 from jarvis_core.coding_agents import AgentChange, AgentTaskInput, IndexedSourceInput
 from jarvis_core.docker_execution import (
-    PINNED_PYTHON_IMAGE, RestrictedDockerBackend, parse_artifact_archive,
+    PINNED_PYTHON_IMAGE, RestrictedDockerBackend, _validate_snapshot,
+    parse_artifact_archive,
 )
 from jarvis_core.engineering_runtime import (
     ArtifactEntry, EngineeringRuntimeError, ExecutionResult, PythonCommand,
@@ -125,6 +126,26 @@ def _docker_acceptance_status() -> tuple[bool, str]:
             f"(set {REQUIRE_DOCKER_ACCEPTANCE_ENV}=1 to require)",
         )
     return True, "ready"
+
+
+class DockerSnapshotUnitTests(unittest.TestCase):
+    def test_scoped_snapshot_allows_read_only_tests_but_not_test_writes(self):
+        task = replace(_task(), writable_paths=("calc.py",))
+        archive = _validate_snapshot(task)
+        self.assertTrue(archive)
+        with self.assertRaisesRegex(EngineeringRuntimeError, "verification_asset_write_scope_rejected"):
+            _validate_snapshot(replace(task, writable_paths=("calc.py", "test_total.py")))
+
+    def test_scoped_snapshot_rejects_unclassified_read_only_source(self):
+        task = _task()
+        # A non-test path cannot be smuggled into the immutable fixture area.
+        task = replace(
+            task,
+            indexed_sources=task.indexed_sources + (_source("notes.txt", "fixture"),),
+            writable_paths=("calc.py",),
+        )
+        with self.assertRaisesRegex(EngineeringRuntimeError, "unclassified_read_only_snapshot_asset"):
+            _validate_snapshot(task)
 
 
 class DockerExecutionAcceptanceTests(unittest.TestCase):

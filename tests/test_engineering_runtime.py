@@ -134,6 +134,29 @@ class EngineeringRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(EngineeringRuntimeError, "authorization_replayed"):
                 restarted.run(task, auth, Event(), lambda _auth: True)
 
+    def test_supervisor_stops_after_bounded_repair_budget(self):
+        task = make_task()
+        digest = hashlib.sha256(json.dumps(
+            task.capability_manifest, sort_keys=True, separators=(",", ":")
+        ).encode()).hexdigest()
+        auth = authorize_execution(
+            confirmed=True, task_id="task", principal_id="user", task=task,
+            manifest_sha256=digest,
+            commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
+            expires_monotonic=time.monotonic() + 30,
+        )
+        backend = FakeExecutionBackend(
+            ExecutionResult(1, stderr="synthetic assertion failure"),
+            ExecutionResult(1, stderr="still failing"),
+            ExecutionResult(1, stderr="must not run"),
+        )
+        model = RepairingModel()
+        supervisor = EngineeringSupervisor(model, backend, max_repairs=1)
+        results = supervisor.run(task, auth, Event(), lambda _auth: True)
+        self.assertEqual([result.exit_code for result in results], [1, 1])
+        self.assertEqual(len(backend.calls), 2)
+        self.assertEqual(model.failure_analyses, 1)
+
     def test_permission_revocation_during_execution_cancels_before_success_publication(self):
         from threading import Event as ThreadEvent
 
@@ -194,6 +217,32 @@ class EngineeringRuntimeTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(EngineeringRuntimeError):
                 validate_artifacts(bad, allowed_paths={"src/a.py", "src/A.py"}, max_files=3,
                                    max_file_bytes=100, max_total_bytes=100)
+
+    def test_read_only_verification_assets_are_not_writable_model_paths(self):
+        from dataclasses import replace
+        from jarvis_core.python_engineering import EngineeringModelError
+
+        main = make_task().indexed_sources[0]
+        test_content = "def test_f():\n    assert True\n"
+        test_source = type(main)(
+            "tests/test_f.py", hashlib.sha256(test_content.encode()).hexdigest(), test_content
+        )
+        task = replace(
+            make_task(),
+            indexed_sources=(main, test_source),
+            writable_paths=("src/a.py",),
+        )
+
+        class TestTamperingProvider:
+            def generate(self, prompt, model, **kwargs):
+                return GenerationResult(model, json.dumps({
+                    "analysis": "try to weaken verification",
+                    "changes": [{"path": "tests/test_f.py", "content": "def test_f(): pass\n"}],
+                    "evidence_paths": ["tests/test_f.py"],
+                }), True)
+
+        with self.assertRaisesRegex(EngineeringModelError, "change_path_outside_evidence"):
+            LocalPythonEngineeringAdapter(TestTamperingProvider()).propose(task, Event())
 
 
 if __name__ == "__main__":
