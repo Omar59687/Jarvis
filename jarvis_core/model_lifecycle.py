@@ -541,6 +541,15 @@ class ModelLifecycleCoordinator:
         with self._lock:
             return self._active_model
 
+    def owns_active_model(self, model_id: str) -> bool:
+        """Report whether Jarvis itself loaded a resident instance of this model."""
+        with self._lock:
+            return bool(
+                self._active_model == model_id
+                and any(owned_model == model_id
+                        for owned_model in self._jarvis_owned_instances.values())
+            )
+
     def current_telemetry(self) -> ResourceSnapshot | None:
         """Return the latest recorded hardware telemetry snapshot without blocking."""
         with self._lock:

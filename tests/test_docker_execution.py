@@ -147,6 +147,22 @@ class DockerSnapshotUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(EngineeringRuntimeError, "unclassified_read_only_snapshot_asset"):
             _validate_snapshot(task)
 
+    def test_separate_protected_suite_is_pinned_but_never_writable(self):
+        source = _source("main.py", "def answer(): return 42\n")
+        test = _source("tests/test_answer.py", "def test_answer(): assert True\n")
+        task = AgentTaskInput(
+            "scoped-verify", "synthetic", "repository", "a" * 40,
+            "Implement answer.",
+            {"execution_enabled": True, "process_execution_enabled": True},
+            (source,), 60, 1, 4096, 8192, ("main.py",), (test,),
+        )
+        self.assertTrue(_validate_snapshot(task))
+        with self.assertRaisesRegex(EngineeringRuntimeError, "protected_verification_snapshot_invalid"):
+            _validate_snapshot(replace(
+                task,
+                verification_sources=(_source("eval/holdouts/test_hidden.py", "def test_x(): pass\n"),),
+            ))
+
 
 class DockerExecutionAcceptanceTests(unittest.TestCase):
     def setUp(self):

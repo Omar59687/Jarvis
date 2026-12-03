@@ -55,6 +55,9 @@
               <input id="engineering-task-key" maxlength="40" autocomplete="off">
               <label class="hint" for="engineering-scope" data-en="Writable source paths (one per line; tests and verification assets are excluded)" data-ar="مسارات المصدر القابلة للكتابة (مسار بكل سطر؛ الاختبارات وأصول التحقق مستثناة)">Writable source paths (one per line; tests and verification assets are excluded)</label>
               <textarea id="engineering-scope" maxlength="12000" rows="3"></textarea>
+              <label class="hint" for="engineering-verification-scope" data-en="Protected test paths (one per line; withheld from the model)" data-ar="مسارات الاختبارات المحمية (مسار بكل سطر؛ لا تُعرض على النموذج)">Protected test paths (one per line; withheld from the model)</label>
+              <textarea id="engineering-verification-scope" maxlength="12000" rows="3"></textarea>
+              <button id="engineering-create-acceptance-task" class="small-action" type="button" data-en="Create synthetic M12-C project/task" data-ar="أنشئ مشروع/مهمة M12-C اصطناعية">Create synthetic M12-C project/task</button>
             </details>
             <button id="engineering-submit" class="small-action" type="submit" data-en="Create plan" data-ar="أنشئ خطة">Create plan</button>
           </form>
@@ -68,9 +71,11 @@
               <button id="engineering-authorize" class="pair-button" type="button" data-en="I approve this exact task" data-ar="أوافق على هذه المهمة بعينها">I approve this exact task</button>
               <button id="engineering-cancel" class="small-action reject-action" type="button" data-en="Cancel job" data-ar="ألغ المهمة">Cancel job</button>
               <button id="engineering-execute" class="small-action" type="button" disabled data-en="Execution disabled" data-ar="التنفيذ معطل">Execution disabled</button>
+              <button id="engineering-verify" class="small-action" type="button" hidden data-en="Review independent execution evidence" data-ar="راجع أدلة التنفيذ المستقلة">Review independent execution evidence</button>
             </div>
             <h4 class="eyebrow" data-en="PROGRESS, RESULTS AND REPAIR HISTORY" data-ar="التقدم والنتائج وسجل الإصلاح">PROGRESS, RESULTS AND REPAIR HISTORY</h4>
             <pre id="engineering-results" class="file-change-diff" dir="auto"></pre>
+            <pre id="engineering-verification" class="file-change-diff" dir="auto" hidden></pre>
             <div id="engineering-artifact-review" class="developer-results"></div>
             <button id="engineering-export" class="small-action" type="button" hidden data-en="Export validated patch files" data-ar="صدّر ملفات التصحيح التي تم التحقق منها">Export validated patch files</button>
           </div>

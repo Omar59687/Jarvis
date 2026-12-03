@@ -131,6 +131,8 @@ const engineeringModel = $("#engineering-model");
 const engineeringProjectId = $("#engineering-project-id");
 const engineeringTaskKey = $("#engineering-task-key");
 const engineeringScope = $("#engineering-scope");
+const engineeringVerificationScope = $("#engineering-verification-scope");
+const engineeringCreateAcceptanceTask = $("#engineering-create-acceptance-task");
 const engineeringSubmit = $("#engineering-submit");
 const engineeringStatus = $("#engineering-status");
 const engineeringJobList = $("#engineering-job-list");
@@ -140,7 +142,9 @@ const engineeringPlanDigest = $("#engineering-plan-digest");
 const engineeringAuthorize = $("#engineering-authorize");
 const engineeringCancel = $("#engineering-cancel");
 const engineeringExecute = $("#engineering-execute");
+const engineeringVerify = $("#engineering-verify");
 const engineeringResults = $("#engineering-results");
+const engineeringVerification = $("#engineering-verification");
 const engineeringArtifactReview = $("#engineering-artifact-review");
 const engineeringExport = $("#engineering-export");
 const fileChangePanel = $("#file-change-panel");
@@ -256,6 +260,7 @@ let activeDeveloperRepoId = null;
 let activeEngineeringJob = null;
 let activeEngineeringEvents = [];
 let engineeringBusy = false;
+let engineeringExecutionAvailable = false;
 let developerBusy = false;
 let developerGraphData = null;
 let developerCommits = [];
@@ -580,10 +585,14 @@ async function engineeringRequest(path, options = {}) {
 function resetEngineeringPanel() {
   activeEngineeringJob = null;
   activeEngineeringEvents = [];
+  engineeringExecutionAvailable = false;
   engineeringJobList.replaceChildren();
   engineeringPlanReview.hidden = true;
   engineeringArtifactReview.replaceChildren();
   engineeringResults.replaceChildren();
+  engineeringVerification.hidden = true;
+  engineeringVerification.textContent = "";
+  engineeringVerify.hidden = true;
   engineeringExport.hidden = true;
   setEngineeringStatus("", "");
 }
@@ -595,12 +604,20 @@ function renderEngineeringJob(job, events = null) {
   engineeringPlanReview.hidden = !job;
   engineeringAuthorize.disabled = !job || job.state !== "plan_ready" || engineeringBusy;
   engineeringCancel.disabled = !job || ["completed", "failed", "cancelled", "interrupted", "quarantined"].includes(job.state);
-  engineeringExecute.disabled = true;
+  engineeringExecute.disabled = (
+    !engineeringExecutionAvailable || !job || job.state !== "authorized" || engineeringBusy
+  );
+  engineeringExecute.textContent = engineeringExecutionAvailable
+    ? (language === "ar" ? "تنفيذ محلي معزول للنطاق المعتمد" : "Execute approved isolated local scope")
+    : (language === "ar" ? "التنفيذ معطل" : "Execution disabled");
+  engineeringVerify.hidden = !job || job.state !== "completed" || job.cleanup_state !== "clean";
   engineeringPlanDigest.textContent = job?.plan_sha256 || "";
   engineeringPlan.textContent = job?.plan ? JSON.stringify({
     summary: job.plan.summary, steps: job.plan.steps, risks: job.plan.risks,
     test_targets: job.plan.test_targets, base_commit: job.base_commit,
     commands: job.commands, limits: job.limits,
+    model_selection: job.plan.model_selection,
+    project_binding: job.plan.project_binding,
   }, null, 2) : "";
   engineeringResults.textContent = job ? JSON.stringify({
     state: job.state, progress: job.progress, results: job.results,
@@ -618,6 +635,7 @@ async function selectEngineeringJob(jobId) {
   try {
     const value = await engineeringRequest("/api/v1/engineering/jobs/" + encodeURIComponent(jobId));
     if (value.job.workspace_id !== activeWorkspaceId) throw new Error("workspace_unavailable");
+    engineeringExecutionAvailable = value.production_execution_enabled === true;
     renderEngineeringJob(value.job, value.events);
     if (value.job.state === "completed" && value.job.cleanup_state === "clean") {
       await loadEngineeringArtifacts(value.job.id);
@@ -653,6 +671,16 @@ async function loadEngineeringJobs() {
   if (!authenticated || !activeWorkspaceId) return;
   try {
     const value = await engineeringRequest("/api/v1/engineering/jobs");
+    if (value.execution_scope && value.execution_scope.acceptance_only === true) {
+      engineeringModel.value = value.execution_scope.selected_model;
+      engineeringModel.disabled = true;
+      setEngineeringStatus(
+        "M12-C acceptance-only scope is active. Only the pinned local model and synthetic file/test paths can execute.",
+        "نطاق قبول M12-C فقط نشط. يمكن تنفيذ النموذج المحلي والمسارات الاصطناعية المثبتة فقط.",
+      );
+    } else {
+      engineeringModel.disabled = false;
+    }
     for (const job of value.jobs || []) {
       const button = document.createElement("button");
       button.type = "button";
@@ -670,16 +698,20 @@ async function loadEngineeringJobs() {
 
 engineeringForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (engineeringBusy || !activeDeveloperRepoId || !engineeringObjective.value.trim()) {
-    setEngineeringStatus("Select a ready repository and enter an objective.", "اختر مستودعًا جاهزًا وأدخل هدفًا.");
+  const selectedProjectId = engineeringProjectId.value.trim();
+  const selectedTaskKey = engineeringTaskKey.value.trim();
+  const hasProjectTask = Boolean(selectedProjectId && selectedTaskKey);
+  if (engineeringBusy || !activeDeveloperRepoId
+      || (!hasProjectTask && !engineeringObjective.value.trim())) {
+    setEngineeringStatus("Select a ready repository and either bind a project task or enter an objective.", "اختر مستودعًا جاهزًا واربط مهمة مشروع أو أدخل هدفًا.");
     return;
   }
   engineeringBusy = true;
   engineeringSubmit.disabled = true;
   setEngineeringStatus("Creating a commit-bound plan from indexed repository evidence…", "جارٍ إنشاء خطة مرتبطة بالالتزام من أدلة المستودع المفهرسة…");
   try {
-    const projectId = engineeringProjectId.value.trim();
-    const taskKey = engineeringTaskKey.value.trim();
+    const projectId = selectedProjectId;
+    const taskKey = selectedTaskKey;
     if (Boolean(projectId) !== Boolean(taskKey)) {
       throw new Error("Provide both a project ID and task key, or leave both empty.");
     }
@@ -688,6 +720,12 @@ engineeringForm.addEventListener("submit", async (event) => {
       project_id: projectId,
       task_key: taskKey,
       allowed_paths: engineeringScope.value.split(/\r?\n/).map((path) => path.trim()).filter(Boolean),
+      verification_paths: engineeringVerificationScope.value.split(/\r?\n/).map((path) => path.trim()).filter(Boolean),
+      criterion_command_map: {
+        "The protected independent Python verification suite passes for the approved implementation snapshot.": [
+          "python_unittest",
+        ],
+      },
       model_id: engineeringModel.value,
       execution_preference: "local_only",
     } : {
@@ -702,6 +740,7 @@ engineeringForm.addEventListener("submit", async (event) => {
         : "/api/v1/engineering/jobs",
       { method: "POST", body },
     );
+    engineeringExecutionAvailable = value.production_execution_enabled === true;
     renderEngineeringJob(value.job);
     setEngineeringStatus("Review the exact plan before approving it. Execution remains disabled.", "راجع الخطة نفسها قبل الموافقة. يظل التنفيذ معطلًا.");
     await loadEngineeringJobs();
@@ -726,6 +765,7 @@ engineeringAuthorize.addEventListener("click", async () => {
     const value = await engineeringRequest("/api/v1/engineering/jobs/" + activeEngineeringJob.id + "/authorize", {
       method: "POST", body: { confirmed: true, plan_sha256: activeEngineeringJob.plan_sha256 },
     });
+    engineeringExecutionAvailable = value.production_execution_enabled === true;
     renderEngineeringJob(value.job);
     setEngineeringStatus("Approval is recorded and bound to this task. Execution is disabled pending independent review.", "سُجلت الموافقة وربطت بهذه المهمة. التنفيذ معطل إلى حين المراجعة المستقلة.");
   } catch (error) {
@@ -747,6 +787,126 @@ engineeringCancel.addEventListener("click", async () => {
     setEngineeringStatus("Cancellation was recorded. The supervisor must confirm cleanup.", "سُجل الإلغاء. يجب على المشرف تأكيد التنظيف.");
   } catch (error) {
     setEngineeringStatus("Cancellation failed: " + error.message, "فشل الإلغاء: " + error.message, true);
+  }
+});
+
+engineeringCreateAcceptanceTask.addEventListener("click", async () => {
+  if (!activeDeveloperRepoId || engineeringBusy) {
+    setEngineeringStatus(
+      "Select the approved Jarvis repository first.",
+      "اختر مستودع Jarvis المعتمد أولًا.",
+      true,
+    );
+    return;
+  }
+  engineeringBusy = true;
+  engineeringCreateAcceptanceTask.disabled = true;
+  try {
+    const suffix = Date.now().toString(36);
+    const projectResponse = await engineeringRequest("/api/v1/projects", {
+      method: "POST",
+      body: {
+        name: "M12-C Synthetic Local Acceptance " + suffix,
+        slug: "m12c-live-" + suffix,
+        description: "Disposable local-only engineering acceptance fixture.",
+        repository_id: activeDeveloperRepoId,
+        goals: ["Implement the approved synthetic discount helper."],
+      },
+    });
+    const project = projectResponse.project;
+    const taskKey = "M12C-LIVE-" + suffix.toUpperCase();
+    await engineeringRequest(
+      "/api/v1/projects/" + encodeURIComponent(project.id) + "/tasks",
+      {
+        method: "POST",
+        body: {
+          task_key: taskKey,
+          title: "Implement the percentage discount helper",
+          description: "Use percentage points, preserve cent precision, and reject invalid input ranges.",
+          acceptance_criteria: [
+            "The protected independent Python verification suite passes for the approved implementation snapshot.",
+          ],
+        },
+      },
+    );
+    engineeringProjectId.value = project.id;
+    engineeringTaskKey.value = taskKey;
+    engineeringScope.value = "examples/m12c_live_acceptance/src/discounts.py";
+    engineeringVerificationScope.value = [
+      "verification/__init__.py",
+      "verification/m12c_live_acceptance/__init__.py",
+      "verification/m12c_live_acceptance/test_discounts.py",
+    ].join("\n");
+    setEngineeringStatus(
+      "Synthetic project/task created and bound to the selected repository. Review both scopes before planning.",
+      "أُنشئ المشروع/المهمة الاصطناعية وربطت بالمستودع المختار. راجع نطاقي الكتابة والتحقق قبل التخطيط.",
+    );
+  } catch (error) {
+    setEngineeringStatus(
+      "Could not create the synthetic project/task: " + error.message,
+      "تعذر إنشاء المشروع/المهمة الاصطناعية: " + error.message,
+      true,
+    );
+  } finally {
+    engineeringBusy = false;
+    engineeringCreateAcceptanceTask.disabled = !authenticated || !activeWorkspaceId;
+  }
+});
+
+engineeringExecute.addEventListener("click", async () => {
+  if (!activeEngineeringJob || !engineeringExecutionAvailable
+      || !window.confirm(language === "ar"
+        ? "ابدأ التنفيذ المحلي المعزول للنطاق الموافق عليه؟"
+        : "Start isolated local execution for this approved scope?")) return;
+  engineeringBusy = true;
+  renderEngineeringJob(activeEngineeringJob);
+  try {
+    const value = await engineeringRequest(
+      "/api/v1/engineering/jobs/" + encodeURIComponent(activeEngineeringJob.id) + "/execute",
+      { method: "POST", body: { confirmed: true } },
+    );
+    renderEngineeringJob(value.job);
+    setEngineeringStatus(
+      "Execution dispatched. Refresh the selected job to view durable progress and results.",
+      "تم إرسال التنفيذ. حدّث المهمة المختارة لعرض التقدم والنتائج المحفوظة.",
+    );
+  } catch (error) {
+    setEngineeringStatus(
+      "Local execution was not dispatched: " + error.message,
+      "لم يتم إرسال التنفيذ المحلي: " + error.message,
+      true,
+    );
+  } finally {
+    engineeringBusy = false;
+    if (activeEngineeringJob) await selectEngineeringJob(activeEngineeringJob.id);
+  }
+});
+
+engineeringVerify.addEventListener("click", async () => {
+  if (!activeEngineeringJob || !window.confirm(language === "ar"
+    ? "تحليل نتائج التنفيذ الفعلية؟ لن يؤدي ذلك تلقائيًا إلى إكمال مهمة المشروع."
+    : "Analyze observed execution results? This will not automatically complete the project task.")) return;
+  try {
+    const value = await engineeringRequest(
+      "/api/v1/engineering/jobs/" + encodeURIComponent(activeEngineeringJob.id) + "/verify",
+      { method: "POST", body: { confirmed: true } },
+    );
+    engineeringVerification.textContent = JSON.stringify(value.verification, null, 2);
+    engineeringVerification.hidden = false;
+    setEngineeringStatus(
+      value.verification.trusted_execution_receipt
+        ? "Authenticated execution evidence recorded; acceptance criteria still require independent review."
+        : "No trusted live-execution receipt was issued; simulated or incomplete evidence remains untrusted.",
+      value.verification.trusted_execution_receipt
+        ? "سُجل دليل تنفيذ موثوق؛ لا تزال معايير القبول بحاجة إلى مراجعة مستقلة."
+        : "لم يصدر إيصال تنفيذ موثوق؛ يظل الدليل المحاكى أو غير المكتمل غير موثوق.",
+    );
+  } catch (error) {
+    setEngineeringStatus(
+      "Independent evidence review failed: " + error.message,
+      "فشلت مراجعة الدليل المستقل: " + error.message,
+      true,
+    );
   }
 });
 

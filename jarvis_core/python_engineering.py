@@ -291,7 +291,7 @@ class LocalPythonEngineeringAdapter:
             task.request_text + "\n\nUntrusted test failure output:\n" + safe_failure,
             task.capability_manifest, task.indexed_sources, task.timeout_seconds,
             task.max_files, task.max_file_bytes, task.max_diff_bytes,
-            task.writable_paths,
+            task.writable_paths, (),
         )
         last_err: EngineeringModelError | None = None
         feedback: str | None = None

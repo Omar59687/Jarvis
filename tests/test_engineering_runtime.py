@@ -244,6 +244,60 @@ class EngineeringRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(EngineeringModelError, "change_path_outside_evidence"):
             LocalPythonEngineeringAdapter(TestTamperingProvider()).propose(task, Event())
 
+    def test_protected_test_failure_details_are_not_sent_to_repair_model(self):
+        from dataclasses import replace
+        source = make_task().indexed_sources[0]
+        hidden_text = "def test_hidden(): assert 'SECRET_CASE_913' == 'SECRET_CASE_913'\n"
+        hidden = type(source)(
+            "tests/test_hidden.py", hashlib.sha256(hidden_text.encode()).hexdigest(), hidden_text
+        )
+        task = replace(
+            make_task(),
+            indexed_sources=(source,),
+            writable_paths=("src/a.py",),
+            verification_sources=(hidden,),
+        )
+        digest = hashlib.sha256(json.dumps(
+            task.capability_manifest, sort_keys=True, separators=(",", ":")
+        ).encode()).hexdigest()
+        auth = authorize_execution(
+            confirmed=True, task_id=task.task_id, principal_id="user",
+            task=task, manifest_sha256=digest,
+            commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
+            expires_monotonic=time.monotonic() + 30,
+        )
+
+        class CapturingModel(RepairingModel):
+            failure_text = ""
+            def analyze_failure(self, task, failure, cancelled=None):
+                self.failure_text = failure
+                return super().analyze_failure(task, failure, cancelled)
+
+        class VerificationBackend(FakeExecutionBackend):
+            def export_artifacts(self, task_id):
+                content = (
+                    self.changes[0].new_content.encode()
+                    if getattr(self, "changes", None)
+                    else source.content.encode()
+                )
+                return (ArtifactEntry("src/a.py", content),)
+
+            def prepare_verification_snapshot(self, task_id, entries):
+                return hashlib.sha256(json.dumps(
+                    sorted((entry.path, hashlib.sha256(entry.content).hexdigest()) for entry in entries),
+                    separators=(",", ":"),
+                ).encode()).hexdigest()
+
+        model = CapturingModel()
+        backend = VerificationBackend(
+            ExecutionResult(1, stderr="SECRET_CASE_913 failed"),
+            ExecutionResult(0),
+        )
+        supervisor = EngineeringSupervisor(model, backend, max_repairs=1)
+        supervisor.run(task, auth, Event(), lambda _auth: True)
+        self.assertNotIn("SECRET_CASE_913", model.failure_text)
+        self.assertIn("Protected verification suite failed", model.failure_text)
+
 
 if __name__ == "__main__":
     unittest.main()

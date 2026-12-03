@@ -359,6 +359,7 @@ class AgentTaskInput:
     max_file_bytes: int
     max_diff_bytes: int
     writable_paths: tuple[str, ...] | None = None
+    verification_sources: tuple[IndexedSourceInput, ...] = ()
 
 
 @dataclass(frozen=True)

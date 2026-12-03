@@ -24,6 +24,7 @@ from .engineering_runtime import (
     PythonCommandRequest, ResourceLimits, authorize_execution, validate_artifacts,
     validate_command,
 )
+from .docker_execution import RestrictedDockerBackend
 from .python_engineering import LocalPythonEngineeringAdapter
 from .project_intelligence import ProjectIntelligenceService
 from .storage import AccessDenied, Database, Permission
@@ -69,6 +70,58 @@ def _test_source_path(path: str) -> bool:
     ) and not any(part in {"eval", ".github"} for part in parts)
 
 
+def _source_set_digest(sources) -> str:
+    return hashlib.sha256(json.dumps(
+        sorted((source.relative_path, source.content_sha256) for source in sources),
+        separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+
+
+def _artifact_set_digest(entries: tuple[ArtifactEntry, ...]) -> str:
+    return hashlib.sha256(json.dumps(
+        sorted(
+            (entry.path, hashlib.sha256(entry.content).hexdigest())
+            for entry in entries
+        ),
+        separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+
+
+def _unittest_outcome(result: ExecutionResult) -> dict[str, object]:
+    text = result.stdout + "\n" + result.stderr
+    markers = re.findall(r"^JARVIS_TEST_RESULT:(\{[^\r\n]+\})\s*$", text, re.M)
+    observation: dict[str, object] = {}
+    if len(markers) == 1:
+        try:
+            decoded = json.loads(markers[0])
+            if (type(decoded) is dict and set(decoded) == {
+                    "tests_run", "failures", "errors", "passed"
+                } and type(decoded["tests_run"]) is int
+                    and type(decoded["failures"]) is int
+                    and type(decoded["errors"]) is int
+                    and type(decoded["passed"]) is bool):
+                observation = decoded
+        except ValueError:
+            observation = {}
+    tests_run = int(observation.get("tests_run", 0))
+    failures = int(observation.get("failures", 0))
+    errors = int(observation.get("errors", 0))
+    passed = bool(
+        result.exit_code == 0 and not result.simulated
+        and tests_run > 0 and failures == 0 and errors == 0
+        and observation.get("passed") is True
+    )
+    return {
+        "tests_run": tests_run,
+        "failures": failures,
+        "errors": errors,
+        "exit_code": result.exit_code,
+        "simulated": result.simulated,
+        "passed": passed,
+        "tested_artifact_sha256": result.tested_artifact_sha256,
+    }
+
+
 class EngineeringJobError(RuntimeError):
     """Stable, non-sensitive engineering job error."""
 
@@ -78,15 +131,31 @@ class EngineeringJobService:
 
     def __init__(self, database: Database, tasks: CodingTaskService | None = None,
                  policy: CodingCapabilityPolicy | None = None, *,
-                 execution_enabled: bool = False) -> None:
+                 execution_enabled: bool = False,
+                 execution_scope: dict[str, object] | None = None) -> None:
         if type(execution_enabled) is not bool:
             raise ValueError("engineering_execution_gate_invalid")
+        if execution_scope is not None and not execution_enabled:
+            raise ValueError("execution_scope_requires_explicit_execution_gate")
+        if execution_scope is not None and (
+            type(execution_scope) is not dict
+            or not {
+                 "selected_model", "task_title", "acceptance_criteria",
+                "task_description", "criterion_command_map",
+                "allowed_paths", "protected_test_paths",
+                "implementation_base_sha256", "protected_test_sha256",
+                "max_wall_seconds", "max_memory_bytes", "max_process_count",
+                "max_cpu_seconds", "max_writable_bytes", "max_output_bytes",
+            } <= set(execution_scope)
+        ):
+            raise ValueError("engineering_execution_scope_invalid")
         self.db = database
         self.tasks = tasks or CodingTaskService(database)
         self.policy = policy or CodingCapabilityPolicy(database)
         self._active: dict[str, tuple[int, threading.Event, object | None, threading.Event]] = {}
         self._lock = threading.RLock()
         self.execution_enabled = execution_enabled
+        self.execution_scope = dict(execution_scope) if execution_scope is not None else None
 
     @staticmethod
     def _payload(row) -> dict[str, object]:
@@ -189,19 +258,43 @@ class EngineeringJobService:
             if (type(binding) is not dict
                     or set(binding) != {
                         "project_id", "task_key", "task_revision", "acceptance_criteria",
+                        "task_title", "task_description",
                         "allowed_paths", "repository_id", "base_commit",
+                        "protected_test_sha256", "protected_test_count",
+                        "protected_test_paths", "implementation_base_sha256",
+                        "criterion_command_map",
                     }
                     or any(not isinstance(binding.get(key), str) or not binding[key]
-                           for key in ("project_id", "task_key", "task_revision",
+                           for key in ("project_id", "task_key", "task_revision", "task_title",
+                                       "task_description",
                                        "repository_id", "base_commit"))
                     or not re.fullmatch(r"[0-9a-f]{32}", binding["project_id"])
                     or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}", binding["task_key"])
                     or not _HEX64.fullmatch(binding["task_revision"])
+                    or not _HEX64.fullmatch(binding["protected_test_sha256"])
+                    or not _HEX64.fullmatch(binding["implementation_base_sha256"])
+                    or type(binding["protected_test_count"]) is not int
+                    or not 1 <= binding["protected_test_count"] <= 50
+                    or type(binding["protected_test_paths"]) is not list
+                    or len(binding["protected_test_paths"]) != binding["protected_test_count"]
+                    or any(
+                        not isinstance(path, str) or not _test_source_path(path)
+                        or path.startswith(("/", "\\")) or "\\" in path or ":" in path
+                        or any(part in {"", ".", ".."} for part in path.split("/"))
+                           for path in binding["protected_test_paths"])
+                    or len(set(binding["protected_test_paths"])) != len(binding["protected_test_paths"])
                     or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", binding["base_commit"])
                     or type(binding["acceptance_criteria"]) is not list
                     or len(binding["acceptance_criteria"]) > 30
                     or any(not isinstance(item, str) or not item.strip() or len(item) > 500
                            for item in binding["acceptance_criteria"])
+                    or type(binding["criterion_command_map"]) is not dict
+                    or any(
+                        criterion not in binding["acceptance_criteria"]
+                        or type(commands) is not list or not commands
+                        or any(command != PythonCommand.UNITTEST.value for command in commands)
+                        for criterion, commands in binding["criterion_command_map"].items()
+                    )
                     or type(binding["allowed_paths"]) is not list
                     or not 1 <= len(binding["allowed_paths"]) <= 50
                     or any(
@@ -269,6 +362,56 @@ class EngineeringJobService:
             if list(task.acceptance_criteria) != binding.get("acceptance_criteria"):
                 raise EngineeringJobError("project_task_acceptance_stale")
 
+    def _enforce_execution_scope(self, row) -> None:
+        scope = self.execution_scope
+        if scope is None:
+            return
+        plan = json.loads(row["plan_json"]) if row["plan_json"] else {}
+        binding = plan.get("project_binding") if isinstance(plan, dict) else None
+        selection = plan.get("model_selection") if isinstance(plan, dict) else None
+        if not isinstance(binding, dict) or not isinstance(selection, dict):
+            raise EngineeringJobError("acceptance_execution_scope_mismatch")
+        limits = json.loads(row["limits_json"])
+        commands = json.loads(row["commands_json"])
+        if (
+            selection.get("selected_model") != scope["selected_model"]
+            or selection.get("execution_preference") != "local_only"
+            or binding.get("task_title") != scope["task_title"]
+            or binding.get("task_description") != scope["task_description"]
+            or binding.get("acceptance_criteria") != scope["acceptance_criteria"]
+            or binding.get("criterion_command_map") != scope["criterion_command_map"]
+            or binding.get("allowed_paths") != scope["allowed_paths"]
+            or binding.get("protected_test_paths") != scope["protected_test_paths"]
+            or binding.get("implementation_base_sha256") != scope["implementation_base_sha256"]
+            or binding.get("protected_test_sha256") != scope["protected_test_sha256"]
+            or commands != [{"command": PythonCommand.UNITTEST.value, "arguments": []}]
+            or limits.get("wall_seconds", 0) > scope["max_wall_seconds"]
+            or limits.get("memory_bytes", 0) > scope["max_memory_bytes"]
+            or limits.get("process_count", 0) > scope["max_process_count"]
+            or limits.get("cpu_seconds", 0) > scope["max_cpu_seconds"]
+            or limits.get("writable_bytes", 0) > scope["max_writable_bytes"]
+            or limits.get("output_bytes", 0) > scope["max_output_bytes"]
+        ):
+            raise EngineeringJobError("acceptance_execution_scope_mismatch")
+
+    def execution_scope_allows_job(
+        self, principal_id: str, workspace_id: str, job_id: str
+    ) -> bool:
+        if not self.execution_enabled:
+            return False
+        try:
+            with self.db._connection() as connection:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                    (job_id, principal_id, workspace_id),
+                ).fetchone()
+                if row is None:
+                    return False
+                self._enforce_execution_scope(row)
+            return True
+        except Exception:
+            return False
+
     def get(self, principal_id: str, workspace_id: str, job_id: str) -> dict[str, object]:
         with self.db._connection() as connection:
             Database._require_access(connection, principal_id, workspace_id, Permission.READ)
@@ -297,6 +440,42 @@ class EngineeringJobService:
                                    (_json({"phase": "planning_failed", "error": reason}), _now(), job_id))
                 fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
                 self._event(connection, fresh, "planning_failed", {"reason": reason})
+                self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+
+    def fail_authorized_preflight(
+        self, principal_id: str, workspace_id: str, job_id: str, reason: str
+    ) -> None:
+        """Durably fence an approved job whose backend/model preflight failed."""
+        safe_reason = (
+            reason if re.fullmatch(r"[a-zA-Z0-9_]{1,80}", reason)
+            else "worker_start_failed"
+        )
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                    (job_id, principal_id, workspace_id),
+                ).fetchone()
+                if row is None or row["state"] != "authorized":
+                    raise EngineeringJobError("engineering_job_state_conflict")
+                connection.execute(
+                    """UPDATE engineering_jobs SET state='failed',cancel_requested=1,
+                       revocation_reason=?,progress_json=?,worker_generation=worker_generation+1,
+                       updated_at=? WHERE id=? AND state='authorized'""",
+                    (safe_reason, _json({
+                        "phase": "worker_start_failed",
+                        "percent": 0,
+                        "detail": safe_reason,
+                    }), _now(), job_id),
+                )
+                fresh = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                self._event(connection, fresh, "worker_preflight_failed", {"reason": safe_reason})
                 self.db._commit(connection)
             except Exception:
                 self.db._rollback(connection)
@@ -337,6 +516,7 @@ class EngineeringJobService:
                 if (row["state"] != "plan_ready" or row["plan_sha256"] != expected_plan_sha256
                         or row["principal_id"] != principal_id):
                     raise EngineeringJobError("engineering_approval_snapshot_mismatch")
+                self._enforce_execution_scope(row)
                 self._validate_project_binding(row, principal_id, workspace_id)
                 repo = connection.execute(
                     "SELECT r.head_commit FROM developer_repositories r JOIN approved_roots a "
@@ -395,6 +575,7 @@ class EngineeringJobService:
                 Database._require_access(connection, principal_id, workspace_id, Permission.READ)
                 if row["state"] != "authorized" or row["authorization_consumed_at"] is not None:
                     raise EngineeringJobError("engineering_authorization_replayed")
+                self._enforce_execution_scope(row)
                 self._validate_project_binding(row, principal_id, workspace_id)
                 if row["authorization_sha256"] != _approval_digest(
                         job_id=job_id, principal_id=principal_id, workspace_id=workspace_id,
@@ -537,9 +718,11 @@ class EngineeringJobService:
                     revoked = True
                 else:
                     values = _json(results) if results is not None else row["results_json"]
+                    durable_progress = json.loads(row["progress_json"] or "{}")
+                    durable_progress.update(progress)
                     cursor = connection.execute(
                         "UPDATE engineering_jobs SET progress_json=?,results_json=?,updated_at=? WHERE id=? AND state='running' AND worker_generation=? AND cancel_requested=0",
-                        (_json(progress), values, _now(), job_id, generation),
+                        (_json(durable_progress), values, _now(), job_id, generation),
                     )
                     if cursor.rowcount != 1:
                         raise EngineeringJobError("stale_engineering_worker")
@@ -560,6 +743,49 @@ class EngineeringJobService:
                     if callable(cancel_backend):
                         cancel_backend(job_id)
             raise EngineeringJobError("repository_permission_revoked")
+
+    def record_resource_admission(
+        self,
+        principal_id: str,
+        workspace_id: str,
+        job_id: str,
+        observation: dict[str, object],
+    ) -> None:
+        required = {
+            "active_model", "free_ram_bytes", "free_vram_bytes",
+            "required_free_ram_bytes", "required_free_vram_bytes",
+        }
+        if (type(observation) is not dict or set(observation) != required
+                or observation.get("active_model") != "qwen3.5-4b"
+                or any(type(observation.get(key)) is not int or observation[key] < 0
+                       for key in required - {"active_model"})):
+            raise EngineeringJobError("resource_admission_observation_invalid")
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND principal_id=? AND workspace_id=?",
+                    (job_id, principal_id, workspace_id),
+                ).fetchone()
+                if row is None or row["state"] != "authorized":
+                    raise EngineeringJobError("engineering_job_state_conflict")
+                self._enforce_execution_scope(row)
+                durable_progress = json.loads(row["progress_json"] or "{}")
+                durable_progress["resource_admission"] = observation
+                connection.execute(
+                    "UPDATE engineering_jobs SET progress_json=?,updated_at=? "
+                    "WHERE id=? AND state='authorized'",
+                    (_json(durable_progress), _now(), job_id),
+                )
+                self._event(connection, row, "resource_admission_observed", {
+                    "active_model": str(observation["active_model"]),
+                    "free_ram_bytes": str(observation["free_ram_bytes"]),
+                    "free_vram_bytes": str(observation["free_vram_bytes"]),
+                })
+                self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
 
     def finish(self, principal_id: str, workspace_id: str, job_id: str,
                generation: int, *, state: str, results: list[dict[str, object]],
@@ -585,10 +811,12 @@ class EngineeringJobService:
                     if not cleanup_confirmed:
                         state = "quarantined"
                         results = []
+                    durable_progress = json.loads(row["progress_json"] or "{}")
+                    durable_progress.update({"phase": "complete", "percent": 100})
                     connection.execute(
                         "UPDATE engineering_jobs SET state=?,cleanup_state=?,results_json=?,progress_json=?,updated_at=? WHERE id=? AND worker_generation=?",
                         (state, "clean" if cleanup_confirmed else "quarantined", _json(results),
-                         _json({"phase": "complete", "percent": 100}), _now(), job_id, generation),
+                         _json(durable_progress), _now(), job_id, generation),
                     )
                     fresh = connection.execute("SELECT * FROM engineering_jobs WHERE id=?", (job_id,)).fetchone()
                     self._event(connection, fresh, "job_" + state, {"cleanup_confirmed": str(cleanup_confirmed).lower()})
@@ -750,29 +978,64 @@ class EngineeringJobService:
         try:
             coding_task = self.tasks.get_task(principal_id, job["coding_task_id"])
             with self.db._connection() as connection:
-                hits = connection.execute(
-                    "SELECT relative_path FROM developer_files WHERE workspace_id=? AND repository_id=? AND commit_sha=? ORDER BY relative_path LIMIT 100",
-                    (workspace_id, job["repository_id"], job["base_commit"]),
-                ).fetchall()
+                binding = (job.get("plan") or {}).get("project_binding") or {}
+                if binding:
+                    snapshot_paths = list(dict.fromkeys(
+                        list(binding["allowed_paths"])
+                        + list(binding["protected_test_paths"])
+                    ))
+                    if not 1 <= len(snapshot_paths) <= 100:
+                        raise EngineeringJobError("project_snapshot_scope_invalid")
+                    placeholders = ",".join("?" for _ in snapshot_paths)
+                    hits = connection.execute(
+                        "SELECT relative_path FROM developer_files WHERE workspace_id=? "
+                        "AND repository_id=? AND commit_sha=? "
+                        f"AND relative_path IN ({placeholders}) ORDER BY relative_path",
+                        (workspace_id, job["repository_id"], job["base_commit"], *snapshot_paths),
+                    ).fetchall()
+                else:
+                    hits = connection.execute(
+                        "SELECT relative_path FROM developer_files WHERE workspace_id=? AND repository_id=? AND commit_sha=? ORDER BY relative_path LIMIT 100",
+                        (workspace_id, job["repository_id"], job["base_commit"]),
+                    ).fetchall()
             sources = []
+            verification_sources = []
             total = 0
-            allowed_scope = (job.get("plan") or {}).get("project_binding", {}).get("allowed_paths")
+            binding = (job.get("plan") or {}).get("project_binding") or {}
+            allowed_scope = binding.get("allowed_paths")
             allowed_scope_set = set(allowed_scope) if allowed_scope is not None else None
+            protected_scope = binding.get("protected_test_paths")
+            protected_scope_set = set(protected_scope) if protected_scope is not None else None
             for hit in hits:
-                if (allowed_scope_set is not None
-                        and hit["relative_path"] not in allowed_scope_set
-                        and not _test_source_path(hit["relative_path"])):
+                relative_path = hit["relative_path"]
+                if allowed_scope_set is None:
+                    target_sources = sources
+                elif relative_path in allowed_scope_set:
+                    target_sources = sources
+                elif (
+                    relative_path in protected_scope_set
+                    if protected_scope_set is not None
+                    else _test_source_path(relative_path)
+                ):
+                    target_sources = verification_sources
+                else:
                     continue
                 source = self.tasks._indexed_source(
-                    principal_id, coding_task, hit["relative_path"])
+                    principal_id, coding_task, relative_path)
                 size = len(source.content.encode("utf-8"))
                 if size <= 262144 and total + size <= 2 * 1024 * 1024:
-                    sources.append(source)
+                    target_sources.append(source)
                     total += size
-                if len(sources) >= 50:
+                if len(sources) + len(verification_sources) >= 50:
                     break
             if not sources:
                 raise EngineeringJobError("indexed_source_unavailable")
+            if binding:
+                if (len(verification_sources) != binding["protected_test_count"]
+                        or _source_set_digest(verification_sources) != binding["protected_test_sha256"]):
+                    raise EngineeringJobError("protected_test_snapshot_stale")
+                if _source_set_digest(sources) != binding["implementation_base_sha256"]:
+                    raise EngineeringJobError("implementation_base_snapshot_stale")
             manifest = dict(coding_task.manifest)
             # This execution grant is derived only from the persisted human
             # approval and remains separate from repository capability grants.
@@ -785,6 +1048,7 @@ class EngineeringJobService:
                 int(budgets["wall_time_seconds"]), int(budgets["max_files"]),
                 int(budgets["max_file_bytes"]), int(budgets["max_diff_bytes"]),
                 tuple(allowed_scope) if allowed_scope is not None else None,
+                tuple(verification_sources),
             )
             commands_data = job["commands"]
             commands = tuple(PythonCommandRequest(
@@ -831,6 +1095,7 @@ class EngineeringJobService:
                         "simulated": execution_result.simulated,
                         "stdout": execution_result.stdout[:1800],
                         "stderr": execution_result.stderr[:1800],
+                        "resource_usage": execution_result.resource_usage,
                     })
                 self.update_progress(
                     principal_id, workspace_id, job_id, generation,
@@ -851,11 +1116,29 @@ class EngineeringJobService:
                 "exit_code": result.exit_code, "cancelled": result.cancelled,
                 "simulated": result.simulated,
                 "stdout": result.stdout[:12000], "stderr": result.stderr[:12000],
-            } for result in execution_results]
+                "resource_usage": result.resource_usage,
+                "command_id": commands[min(index, len(commands) - 1)].command.value,
+                "authorization_sha256": authorization.authorization_sha256,
+                "source_snapshot_sha256": authorization.source_snapshot_sha256,
+                **(
+                    {"test_outcome": _unittest_outcome(result)}
+                    if commands[min(index, len(commands) - 1)].command is PythonCommand.UNITTEST
+                    else {}
+                ),
+            } for index, result in enumerate(execution_results)]
             if cancelled.is_set() or not self.authorization_current(job_id, generation):
                 raise EngineeringJobError("engineering_authorization_revoked")
             artifacts = backend.export_artifacts(task.task_id)
             state = "completed" if execution_results and execution_results[-1].exit_code == 0 else "failed"
+            if task.verification_sources and state == "completed":
+                expected_tested_digest = execution_results[-1].tested_artifact_sha256
+                if (not expected_tested_digest
+                        or _artifact_set_digest(artifacts) != expected_tested_digest):
+                    state = "failed"
+                    results.append({
+                        "phase": "independent_verification_failed",
+                        "error_code": "final_artifact_differs_from_tested_snapshot",
+                    })
         except Exception as exc:
             state = "cancelled" if cancelled.is_set() else "failed"
             detail = str(exc)
@@ -870,6 +1153,14 @@ class EngineeringJobService:
                     cleanup_confirmed = True
             except Exception:
                 cleanup_confirmed = False
+        backend_attestation = None
+        if type(backend) is RestrictedDockerBackend and cleanup_confirmed:
+            backend_attestation = backend.execution_attestation
+            if backend_attestation is not None:
+                backend_attestation = {**backend_attestation, "cleanup_verified": True}
+        for item in results:
+            if backend_attestation is not None:
+                item["backend_attestation"] = backend_attestation
         if not started and getattr(backend, "_container_id", None) is None:
             cleanup_confirmed = True
         final = self.finish(
@@ -965,6 +1256,10 @@ class EngineeringJobWorkerManager:
         job = self.service.get(principal_id, workspace_id, job_id)
         if job["state"] != "authorized":
             raise EngineeringJobError("engineering_authorization_required")
+        if self.service.execution_scope is not None and not self.service.execution_scope_allows_job(
+            principal_id, workspace_id, job_id
+        ):
+            raise EngineeringJobError("acceptance_execution_scope_mismatch")
         with self._lock:
             if self._closing:
                 raise EngineeringJobError("real_execution_disabled")
@@ -1012,10 +1307,15 @@ class EngineeringJobWorkerManager:
             if selected_model and getattr(model, "model", None) != selected_model:
                 raise EngineeringJobError("engineering_model_selection_mismatch")
             self.service.execute_authorized(principal_id, workspace_id, job_id, backend, model)
-        except Exception:
+        except Exception as exc:
             # Failure/quarantine/cancellation state is persisted inside execute_authorized
             # or remains fenced if claim failed before execution started.
-            pass
+            try:
+                self.service.fail_authorized_preflight(
+                    principal_id, workspace_id, job_id, str(exc)
+                )
+            except Exception:
+                pass
         finally:
             with self._lock:
                 self._workers.pop(job_id, None)

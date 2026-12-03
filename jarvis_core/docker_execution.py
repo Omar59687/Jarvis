@@ -57,15 +57,18 @@ _SAFE_TAR_IMPORT = (
     " with open(path,'wb') as target: target.write(source.read(member.size+1))\\n"
     " os.chmod(path,0o600)\")"
 )
-_SAFE_TAR_IMPORT_READONLY = (
-    _SAFE_TAR_IMPORT
-    .replace("root='/workspace'", "root='/verification'")
-    .replace("os.chmod(path,0o600)", "os.chmod(path,0o444)")
-    + "; "
-    + "[(os.chmod(os.path.join(dirpath,dirname),0o555)) "
-      "for dirpath,dirnames,_files in os.walk('/verification',topdown=False) "
-      "for dirname in dirnames]; os.chmod('/verification',0o555)"
-)
+def _readonly_import_script(root: str) -> str:
+    if root not in {"/verification", "/verification-code"}:
+        raise EngineeringRuntimeError("readonly_import_root_invalid")
+    return (
+        _SAFE_TAR_IMPORT
+        .replace("root='/workspace'", f"root='{root}'")
+        .replace("os.chmod(path,0o600)", "os.chmod(path,0o444)")
+        + "; "
+        + f"[(os.chmod(os.path.join(dirpath,dirname),0o555)) "
+          f"for dirpath,dirnames,_files in os.walk('{root}',topdown=False) "
+          f"for dirname in dirnames]; os.chmod('{root}',0o555)"
+    )
 
 
 def _is_verification_asset(path: str) -> bool:
@@ -73,9 +76,16 @@ def _is_verification_asset(path: str) -> bool:
     name = parts[-1] if parts else ""
     return (
         any(part in {"tests", "test", "verification", "verifications"} for part in parts)
-        or name.startswith("test_")
+        or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
         or name in {"conftest.py", "pytest.ini", "tox.ini"}
+    )
+
+
+def _forbidden_snapshot_path(path: str) -> bool:
+    return any(
+        part in {"eval", "holdouts", ".git", ".env", ".github"}
+        for part in path.casefold().split("/")
     )
 
 
@@ -96,9 +106,12 @@ class DockerContainmentReport:
 
 
 def _validate_snapshot(task: AgentTaskInput) -> bytes:
-    if not isinstance(task, AgentTaskInput) or not task.indexed_sources:
+    if not isinstance(task, AgentTaskInput) or not (
+        task.indexed_sources or task.verification_sources
+    ):
         raise EngineeringRuntimeError("source_snapshot_missing")
-    if len(task.indexed_sources) > MAX_SOURCE_FILES:
+    all_sources = (*task.indexed_sources, *task.verification_sources)
+    if len(all_sources) > MAX_SOURCE_FILES:
         raise EngineeringRuntimeError("source_snapshot_file_limit")
     if task.writable_paths is not None:
         source_paths = {source.relative_path for source in task.indexed_sources}
@@ -116,11 +129,17 @@ def _validate_snapshot(task: AgentTaskInput) -> bytes:
             for source in task.indexed_sources
         ):
             raise EngineeringRuntimeError("unclassified_read_only_snapshot_asset")
+    if any(
+        not _is_verification_asset(source.relative_path)
+        or _forbidden_snapshot_path(source.relative_path)
+        for source in task.verification_sources
+    ):
+        raise EngineeringRuntimeError("protected_verification_snapshot_invalid")
     seen: set[str] = set()
     total = 0
     stream = BytesIO()
     with tarfile.open(fileobj=stream, mode="w", format=tarfile.PAX_FORMAT) as archive:
-        for source in task.indexed_sources:
+        for source in all_sources:
             if (not _safe_repo_path(source.relative_path)
                     or source.relative_path.casefold() in seen
                     or not re.fullmatch(r"[0-9a-f]{64}", source.content_sha256)
@@ -208,6 +227,7 @@ class RestrictedDockerBackend:
         self._allowed_paths: set[str] = set()
         self._limits: ResourceLimits | None = None
         self._last_report: DockerContainmentReport | None = None
+        self._execution_attestation: dict[str, object] | None = None
         self._task_label_digest: str | None = None
         self._quarantined_task_ids: set[str] = set()
 
@@ -225,6 +245,10 @@ class RestrictedDockerBackend:
     @property
     def last_report(self) -> DockerContainmentReport | None:
         return self._last_report
+
+    @property
+    def execution_attestation(self) -> dict[str, object] | None:
+        return dict(self._execution_attestation) if self._execution_attestation else None
 
     def _cli(self, args: list[str], *, timeout: float = 20,
              input_bytes: bytes | None = None, output_limit: int = 256 * 1024) -> bytes:
@@ -253,6 +277,19 @@ class RestrictedDockerBackend:
             raise EngineeringRuntimeError("container_image_unavailable") from None
         if not isinstance(values, list) or self.image not in values:
             raise EngineeringRuntimeError("container_image_digest_mismatch")
+
+    def preflight(self) -> None:
+        """Check an already-running Linux Docker engine and cached digest only.
+
+        This does not start Docker Desktop, pull images, or create containers.
+        """
+        server_os = self._cli(
+            ["version", "--format", "{{.Server.Os}}"], timeout=5,
+            output_limit=4096,
+        ).decode("utf-8", "replace").strip().lower()
+        if server_os != "linux":
+            raise EngineeringRuntimeError("linux_docker_engine_unavailable")
+        self._check_image()
 
     def _inspect_and_validate(self, container_id: str, limits: ResourceLimits,
                               task_id: str) -> DockerContainmentReport:
@@ -284,7 +321,9 @@ class RestrictedDockerBackend:
             cpu_quota = host.get("CpuQuota", 0) or host.get("NanoCpus", 0)
             if cpu_quota <= 0:
                 raise EngineeringRuntimeError("container_cpu_config_invalid")
-            if not all(k in tmpfs for k in ("/workspace", "/tmp", "/verification")):
+            if not all(k in tmpfs for k in (
+                "/workspace", "/tmp", "/verification", "/verification-code"
+            )):
                 raise EngineeringRuntimeError("container_storage_config_invalid")
             workspace_size = re.search(r"(?:^|,)size=(\d+)(?:,|$)", tmpfs["/workspace"])
             temp_size = re.search(r"(?:^|,)size=(\d+)(?:,|$)", tmpfs["/tmp"])
@@ -302,6 +341,16 @@ class RestrictedDockerBackend:
                     or verification_options.get("gid") != "0"
                     or verification_options.get("mode") != "755"):
                 raise EngineeringRuntimeError("verification_storage_owner_invalid")
+            code_size = re.search(r"(?:^|,)size=(\d+)(?:,|$)", tmpfs["/verification-code"])
+            code_options = {
+                item.split("=", 1)[0]: item.split("=", 1)[1]
+                for item in tmpfs["/verification-code"].split(",") if "=" in item
+            }
+            if (code_size is None or int(code_size.group(1)) > 16 * 1024 * 1024
+                    or code_options.get("uid") != "0"
+                    or code_options.get("gid") != "0"
+                    or code_options.get("mode") != "755"):
+                raise EngineeringRuntimeError("verification_code_storage_invalid")
             return DockerContainmentReport(
                 container_id, self.image.rsplit("@", 1)[1], 65532,
                 host["NetworkMode"], bool(host["ReadonlyRootfs"]),
@@ -319,6 +368,8 @@ class RestrictedDockerBackend:
         if limits.memory_bytes > 1024 * 1024 * 1024 or limits.process_count > 128:
             raise EngineeringRuntimeError("container_resource_limit_too_high")
         with self._lock:
+            self._execution_attestation = None
+            self._last_report = None
             if not self.enabled:
                 raise EngineeringRuntimeError("real_execution_disabled")
             if self._container_id is not None:
@@ -335,15 +386,18 @@ class RestrictedDockerBackend:
                 if source.relative_path in writable_paths
             )
             verification_sources = tuple(
-                source for source in task.indexed_sources
-                if source.relative_path not in writable_paths
+                task.verification_sources
+                + tuple(source for source in task.indexed_sources
+                        if source.relative_path not in writable_paths)
             )
             workspace_archive = _validate_snapshot(replace(
-                task, indexed_sources=writable_sources, writable_paths=None
+                task, indexed_sources=writable_sources, verification_sources=(),
+                writable_paths=None
             ))
             verification_archive = (
                 _validate_snapshot(replace(
-                    task, indexed_sources=verification_sources, writable_paths=None
+                    task, indexed_sources=(), verification_sources=verification_sources,
+                    writable_paths=None
                 ))
                 if verification_sources else None
             )
@@ -363,6 +417,7 @@ class RestrictedDockerBackend:
                 "--tmpfs", f"/workspace:rw,nosuid,nodev,noexec,size={limits.writable_bytes},uid=65532,gid=65532,mode=700",
                 "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16777216,uid=65532,gid=65532,mode=700",
                 "--tmpfs", "/verification:rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
+                "--tmpfs", "/verification-code:rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
                 "--env", "PYTHONDONTWRITEBYTECODE=1",
                 "--log-driver", "local", "--log-opt", "max-size=1m", "--log-opt", "max-file=2",
                 "--entrypoint", "python", self.image,
@@ -390,8 +445,34 @@ class RestrictedDockerBackend:
                         "import os; os.chmod('/verification',0o555)",
                     ], timeout=15, output_limit=4096)
                 self._verify_read_only_verification_assets(
-                    container_id, tuple(source.relative_path for source in verification_sources)
+                    container_id, tuple(source.relative_path for source in verification_sources),
+                    code_snapshot=False,
                 )
+                report = self._last_report
+                if report is None:
+                    raise EngineeringRuntimeError("container_containment_report_missing")
+                self._execution_attestation = {
+                    "backend": "m09_restricted_docker",
+                    "image_digest": report.image_digest,
+                    "uid": report.uid,
+                    "network_mode": report.network_mode,
+                    "readonly_root": report.read_only_root,
+                    "cap_drop": list(report.cap_drop),
+                    "no_new_privileges": report.no_new_privileges,
+                    "bind_mounts": list(report.bind_mounts),
+                    "verification_assets_sha256": hashlib.sha256(json.dumps(
+                        sorted(
+                            (source.relative_path, source.content_sha256)
+                            for source in (*task.indexed_sources, *task.verification_sources)
+                            if source.relative_path not in writable_paths
+                        ),
+                        separators=(",", ":"),
+                    ).encode("utf-8")).hexdigest(),
+                    "verification_assets_immutable_observed": True,
+                    "memory_limit_bytes": report.memory_limit,
+                    "cpu_quota": report.cpu_quota,
+                    "process_limit": report.pids_limit,
+                }
                 return self._last_report
             except Exception:
                 self.close(task.task_id, quarantine=True)
@@ -415,27 +496,98 @@ class RestrictedDockerBackend:
             self._import_archive(container_id, archive)
 
     def _import_archive(
-        self, container_id: str, archive: bytes, *, read_only: bool = False
+        self,
+        container_id: str,
+        archive: bytes,
+        *,
+        readonly_root: str | None = None,
     ) -> None:
         args = ["exec", "-i"]
-        if read_only:
+        if readonly_root is not None:
             args.extend(["--user", "0:0"])
         args.extend([
-            "--workdir", "/verification" if read_only else "/workspace",
+            "--workdir", readonly_root or "/workspace",
             container_id, "python", "-I", "-c",
-            _SAFE_TAR_IMPORT_READONLY if read_only else _SAFE_TAR_IMPORT,
+            _readonly_import_script(readonly_root) if readonly_root else _SAFE_TAR_IMPORT,
         ])
         self._cli(args,
                   timeout=30, input_bytes=archive, output_limit=4096)
 
+    def prepare_verification_snapshot(
+        self, task_id: str, entries: tuple[ArtifactEntry, ...]
+    ) -> str:
+        """Freeze the exact implementation artifact set used by protected tests."""
+        with self._lock:
+            container_id = self._require_container(task_id)
+            if not self._allowed_paths or not entries:
+                raise EngineeringRuntimeError("verification_writable_scope_missing")
+            validate_artifacts(
+                entries, allowed_paths=self._allowed_paths,
+                max_files=MAX_SOURCE_FILES, max_file_bytes=262144,
+                max_total_bytes=MAX_ARTIFACT_BYTES,
+            )
+            copied = tuple(
+                ArtifactEntry(f"workspace/{entry.path}", entry.content)
+                for entry in entries
+            )
+            clear_snapshot = (
+                "import os,shutil; root='/verification-code'; "
+                "target=os.path.join(root,'workspace'); "
+                "assert not os.path.islink(root); "
+                "os.chmod(root,0o755); "
+                "exec(\"if os.path.exists(target):\\n"
+                " if os.path.islink(target): raise ValueError('symlink')\\n"
+                " for dirpath,dirnames,filenames in os.walk(target,topdown=False):\\n"
+                "  for filename in filenames: os.chmod(os.path.join(dirpath,filename),0o600)\\n"
+                "  for dirname in dirnames: os.chmod(os.path.join(dirpath,dirname),0o700)\\n"
+                "  os.chmod(dirpath,0o700)\\n"
+                " shutil.rmtree(target)\")"
+            )
+            self._cli(
+                ["exec", "--user", "0:0", container_id, "python", "-I", "-c", clear_snapshot],
+                timeout=15, output_limit=4096,
+            )
+            self._import_archive(
+                container_id, _build_archive(copied),
+                readonly_root="/verification-code",
+            )
+            self._verify_read_only_verification_assets(
+                container_id, (), code_snapshot=True
+            )
+            artifact_digest = hashlib.sha256(json.dumps(
+                sorted(
+                    (entry.path, hashlib.sha256(entry.content).hexdigest())
+                    for entry in entries
+                ),
+                separators=(",", ":"),
+            ).encode("utf-8")).hexdigest()
+            if self._execution_attestation is None:
+                raise EngineeringRuntimeError("execution_attestation_unavailable")
+            self._execution_attestation = {
+                **self._execution_attestation,
+                "tested_artifact_sha256": artifact_digest,
+                "tested_code_snapshot_immutable_observed": True,
+            }
+            return artifact_digest
+
     def _verify_read_only_verification_assets(
-        self, container_id: str, relative_paths: tuple[str, ...]
+        self, container_id: str, relative_paths: tuple[str, ...], *,
+        code_snapshot: bool,
     ) -> None:
         probe = (
-            "import json,os,stat,sys; root='/verification'; "
-            "paths=json.loads(sys.argv[1]); "
+            "import json,os,stat,sys; root='/verification'; code='/verification-code'; "
+            "paths=json.loads(sys.argv[1]); check_code=(sys.argv[2]=='1'); "
             "mode=lambda p: stat.S_IMODE(os.stat(p,follow_symlinks=False).st_mode); "
             "assert os.stat(root,follow_symlinks=False).st_uid==0 and mode(root)&0o222==0; "
+            "assert os.stat(code,follow_symlinks=False).st_uid==0 and mode(code)&0o022==0; "
+            "exec(\"if check_code:\\n"
+            " code_root=os.path.join(code,'workspace')\\n"
+            " if not os.path.isdir(code_root): raise ValueError('verification_code_missing')\\n"
+            " for dirpath,dirnames,filenames in os.walk(code_root):\\n"
+            "  if os.stat(dirpath,follow_symlinks=False).st_uid!=0 or mode(dirpath)&0o222: raise ValueError('mutable_code_directory')\\n"
+            "  for filename in filenames:\\n"
+            "   candidate=os.path.join(dirpath,filename)\\n"
+            "   if os.stat(candidate,follow_symlinks=False).st_uid!=0 or mode(candidate)&0o222: raise ValueError('mutable_code_file')\") ; "
             "exec(\"for rel in paths:\\n"
             " if not isinstance(rel,str) or not rel or rel.startswith('/') or any(p in ('','.','..') for p in rel.split('/')): raise ValueError('path')\\n"
             " path=os.path.join(root,rel)\\n"
@@ -451,7 +603,8 @@ class RestrictedDockerBackend:
         )
         encoded_paths = json.dumps(list(relative_paths), separators=(",", ":"))
         self._cli(
-            ["exec", container_id, "python", "-I", "-c", probe, encoded_paths],
+            ["exec", container_id, "python", "-I", "-c", probe, encoded_paths,
+             "1" if code_snapshot else "0"],
             timeout=15, output_limit=4096,
         )
 
@@ -476,11 +629,18 @@ class RestrictedDockerBackend:
             argv = ["python", "-I", "-B", "-c", compile_script, source_path]
         elif request.command is PythonCommand.UNITTEST:
             test_script = (
-                "import os,sys,unittest; sys.path.insert(0,'/workspace'); "
+                "import json,os,sys,unittest; "
                 "root='/verification' if os.listdir('/verification') else '/workspace'; "
+                "code='/verification-code/workspace' if root=='/verification' else '/workspace'; "
+                "sys.path.insert(0,code); "
+                "sys.exit(2) if not os.path.isdir(code) else None; "
                 "suite=unittest.defaultTestLoader.discover(root,pattern='test*.py',top_level_dir=root); "
                 "result=unittest.TextTestRunner(verbosity=2).run(suite); "
-                "sys.exit(0 if result.wasSuccessful() and result.testsRun>0 else 1)"
+                "passed=result.wasSuccessful() and result.testsRun>0; "
+                "print('JARVIS_TEST_RESULT:'+json.dumps({'tests_run':result.testsRun,"
+                "'failures':len(result.failures),'errors':len(result.errors),"
+                "'passed':passed},sort_keys=True,separators=(',',':'))); "
+                "sys.exit(0 if passed else 1)"
             )
             if request.arguments:
                 # Restrict to the fixed discovery suite. A caller-provided
@@ -542,9 +702,45 @@ class RestrictedDockerBackend:
                                    stdout.decode("utf-8", "replace"),
                                    stderr.decode("utf-8", "replace"),
                                    simulated=False, cancelled=reason == "cancelled")
+        try:
+            resource_usage = self.resource_usage(task.task_id)
+        except EngineeringRuntimeError:
+            resource_usage = None
         return ExecutionResult(process.returncode or 0,
                                stdout.decode("utf-8", "replace"),
-                               stderr.decode("utf-8", "replace"), simulated=False)
+                               stderr.decode("utf-8", "replace"), simulated=False,
+                               resource_usage=resource_usage)
+
+    def resource_usage(self, task_id: str) -> dict[str, int]:
+        """Read bounded cgroup-v2 usage counters from the isolated container."""
+        with self._lock:
+            container_id = self._require_container(task_id)
+        script = (
+            "import json; root='/sys/fs/cgroup/'; "
+            "memory=int(open(root+'memory.current').read().strip()); "
+            "peak=int(open(root+'memory.peak').read().strip()); "
+            "pids=int(open(root+'pids.current').read().strip()); "
+            "cpu={line.split()[0]:int(line.split()[1]) for line in open(root+'cpu.stat') "
+            "if len(line.split())==2 and line.split()[1].isdigit()}; "
+            "print(json.dumps({'memory_current_bytes':memory,'memory_peak_bytes':peak,"
+            "'pids_current':pids,'cpu_usage_usec':cpu['usage_usec']}))"
+        )
+        output = self._cli(
+            ["exec", container_id, "python", "-I", "-c", script],
+            timeout=5, output_limit=4096,
+        )
+        try:
+            value = json.loads(output.decode("utf-8"))
+            expected = {
+                "memory_current_bytes", "memory_peak_bytes",
+                "pids_current", "cpu_usage_usec",
+            }
+            if (type(value) is not dict or set(value) != expected
+                    or any(type(value[key]) is not int or value[key] < 0 for key in expected)):
+                raise ValueError("resource_usage_invalid")
+            return value
+        except (ValueError, UnicodeDecodeError):
+            raise EngineeringRuntimeError("resource_usage_unavailable") from None
 
     def export_artifacts(self, task_id: str, *, max_file_bytes: int = 262144,
                          max_total_bytes: int = MAX_ARTIFACT_BYTES) -> tuple[ArtifactEntry, ...]:

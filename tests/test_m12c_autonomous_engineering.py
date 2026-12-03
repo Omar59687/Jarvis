@@ -1,22 +1,30 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 
 from jarvis_core.autonomous_engineering import (
     LocalEngineeringModelRouter,
     ProjectTaskEngineeringCoordinator,
+    TrustedEngineeringExecutionReceipt,
+    m12c_live_acceptance_scope,
 )
 from jarvis_core.coding_agents import CodingCapability, CodingCapabilityPolicy
 from jarvis_core.developer import DeveloperRepositoryService
 from jarvis_core.engineering_jobs import EngineeringJobService
+from jarvis_core.engineering_jobs import _unittest_outcome
 from jarvis_core.engineering_runtime import ArtifactEntry, ExecutionResult
 from jarvis_core.model_provider import GenerationResult
-from jarvis_core.project_intelligence import ProjectIntelligenceService
+from jarvis_core.project_intelligence import (
+    ProjectIntelligenceService,
+    TrustedExecutionVerifier,
+)
 from jarvis_core.python_engineering import LocalPythonEngineeringAdapter
 from jarvis_core.storage import AccessDenied, Database, WorkspaceKind
 
@@ -24,7 +32,11 @@ from jarvis_core.storage import AccessDenied, Database, WorkspaceKind
 class SyntheticLocalProvider:
     timeout = 1
 
+    def __init__(self):
+        self.prompts = []
+
     def generate(self, prompt, model, **kwargs):
+        self.prompts.append(prompt)
         payload = json.loads(prompt)
         if payload["operation"] == "plan":
             result = {
@@ -51,11 +63,33 @@ class SyntheticSnapshotBackend:
     def export_artifacts(self, task_id):
         return (ArtifactEntry("main.py", b"def answer():\n    return 42\n"),)
 
+    def prepare_verification_snapshot(self, task_id, entries):
+        return hashlib.sha256(json.dumps(
+            sorted((item.path, hashlib.sha256(item.content).hexdigest()) for item in entries),
+            separators=(",", ":"),
+        ).encode()).hexdigest()
+
     def close(self, task_id, *, quarantine=False):
         self._container_id = None
 
 
 class M12CAutonomousEngineeringTests(unittest.TestCase):
+    def test_live_acceptance_scope_is_pinned_to_committed_fixture_contents(self):
+        root = Path(__file__).resolve().parents[1]
+        scope = m12c_live_acceptance_scope()
+        for paths_key, digest_key in (
+            ("allowed_paths", "implementation_base_sha256"),
+            ("protected_test_paths", "protected_test_sha256"),
+        ):
+            items = [
+                (path, hashlib.sha256((root / path).read_bytes()).hexdigest())
+                for path in scope[paths_key]
+            ]
+            expected_set_digest = hashlib.sha256(json.dumps(
+                sorted(items), separators=(",", ":")
+            ).encode()).hexdigest()
+            self.assertEqual(scope[digest_key], expected_set_digest)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -72,7 +106,12 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
         subprocess.run(["git", "config", "user.name", "Synthetic"], cwd=repo_dir, check=True)
         subprocess.run(["git", "config", "user.email", "synthetic@example.invalid"], cwd=repo_dir, check=True)
         (repo_dir / "main.py").write_text("def answer():\n    return 0\n", encoding="utf-8")
-        (repo_dir / "test_main.py").write_text("def test_answer():\n    assert True\n", encoding="utf-8")
+        (repo_dir / "test_main.py").write_text(
+            "def test_answer():\n"
+            "    # SECRET_ACCEPTANCE_CASE_TOKEN_729 must never enter model context\n"
+            "    assert 42 == 42\n",
+            encoding="utf-8",
+        )
         subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
         subprocess.run(["git", "commit", "-qm", "synthetic baseline"], cwd=repo_dir, check=True)
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
@@ -109,6 +148,13 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
         planner = LocalPythonEngineeringAdapter(self.provider)
         job = self.coordinator.prepare(
             "owner", "ws", self.project.id, "T-001", ["main.py"], planner,
+            criterion_command_map={
+                "The approved Python test suite passes.": ["python_unittest"],
+            },
+        )
+        self.assertNotIn(
+            "SECRET_ACCEPTANCE_CASE_TOKEN_729",
+            "\n".join(self.provider.prompts),
         )
         self.assertEqual(job["state"], "plan_ready")
         self.assertEqual(job["plan"]["model_selection"]["selected_model"], "qwen3.5-4b")
@@ -128,6 +174,11 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
         self.assertFalse(verification["execution_evidence_complete"])
         self.assertEqual(verification["provenance"], "execution_record_pending_independent_verifier")
         self.assertFalse(verification["trusted_completion"])
+        self.assertIsNone(verification["trusted_execution_receipt"])
+        self.assertEqual(
+            verification["protected_test_sha256"],
+            job["plan"]["project_binding"]["protected_test_sha256"],
+        )
         self.assertTrue(verification["acceptance_criteria"])
         self.assertFalse(verification["acceptance_criteria"][0]["verified"])
         durable_job = self.jobs.get("owner", "ws", job["id"])
@@ -140,6 +191,90 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
         )
         self.assertEqual(current_task.status, "todo")
         self.assertEqual(current_task.coding_task_id, job["coding_task_id"])
+
+    def test_trusted_receipt_authenticates_all_bound_evidence(self):
+        receipt = TrustedEngineeringExecutionReceipt.issue(
+            task_revision="a" * 64,
+            repository_id="repository",
+            base_commit="b" * 40,
+            approved_plan_sha256="c" * 64,
+            authorization_sha256="d" * 64,
+            source_snapshot_sha256="e" * 64,
+            artifact_set_sha256="f" * 64,
+            protected_test_sha256="1" * 64,
+            resource_admission_sha256="5" * 64,
+            command_identity_sha256="2" * 64,
+            test_results_sha256="3" * 64,
+            execution_attestation_sha256="4" * 64,
+            criterion_results=({"criterion": "All", "verified": True},),
+            test_outcomes=({"tests_run": 2, "failures": 0, "errors": 0, "passed": True},),
+        )
+        self.assertTrue(receipt.is_authentic())
+        altered = replace(receipt, protected_test_sha256="5" * 64)
+        self.assertFalse(altered.is_authentic())
+
+    def test_trusted_execution_evidence_is_bound_without_auto_completing_task(self):
+        task = next(
+            item for item in self.projects.list_tasks("owner", self.project.id)
+            if item.task_key == "T-001"
+        )
+        artifact_sha = "a" * 64
+        evidence = {
+            "repository_id": self.repository.id,
+            "base_commit": self.repository.head_commit,
+            "approved_plan_sha256": "b" * 64,
+            "authorization_sha256": "c" * 64,
+            "source_snapshot_sha256": "d" * 64,
+            "artifact_set_sha256": artifact_sha,
+            "protected_test_sha256": "e" * 64,
+            "resource_admission": {
+                "active_model": "qwen3.5-4b",
+                "free_ram_bytes": 5 * 1024**3,
+                "free_vram_bytes": 5 * 1024**3,
+                "required_free_ram_bytes": 4 * 1024**3 + 512 * 1024**2,
+                "required_free_vram_bytes": 4 * 1024**3,
+            },
+            "command_identity_sha256": "1" * 64,
+            "test_results_sha256": "2" * 64,
+            "execution_attestation_sha256": "3" * 64,
+            "test_outcomes": [{
+                "tests_run": 1, "failures": 0, "errors": 0,
+                "exit_code": 0, "simulated": False, "passed": True,
+                "tested_artifact_sha256": artifact_sha,
+            }],
+        }
+        updated = self.projects.record_trusted_execution_verification(
+            TrustedExecutionVerifier.issue("synthetic-verifier-unit-test"),
+            "owner", self.project.id, "T-001",
+            kind="m12c_fixture_test",
+            summary="Synthetic verifier persistence unit test.",
+            passed=True,
+            task_revision=task.current_task_revision(),
+            acceptance_criteria=list(task.acceptance_criteria),
+            commit_sha=self.repository.head_commit,
+            artifact_sha256=artifact_sha,
+            reference="engineering_job:" + "f" * 32,
+            workspace_id="ws",
+            execution_evidence=evidence,
+        )
+        self.assertEqual(updated.status, "todo")
+        self.assertTrue(updated.has_passed_verification(expected_artifact_sha256=artifact_sha))
+        self.assertEqual(updated.verification_evidence[-1]["execution_evidence"], evidence)
+
+    def test_observed_unittest_outcome_requires_real_nonempty_suite(self):
+        actual = _unittest_outcome(ExecutionResult(
+            0, stdout='JARVIS_TEST_RESULT:{"errors":0,"failures":0,"passed":true,"tests_run":3}\n',
+            simulated=False,
+            tested_artifact_sha256="a" * 64,
+        ))
+        self.assertTrue(actual["passed"])
+        self.assertEqual(actual["tests_run"], 3)
+        self.assertFalse(_unittest_outcome(
+            ExecutionResult(0, stdout="mock success", simulated=True)
+        )["passed"])
+        self.assertFalse(_unittest_outcome(
+            ExecutionResult(0, stdout="Ran 0 tests in 0.000s\n\nOK\n", simulated=False)
+        )["passed"])
 
     def test_local_router_models_and_external_route_rejection(self):
         router = LocalEngineeringModelRouter()
