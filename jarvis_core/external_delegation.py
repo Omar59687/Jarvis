@@ -69,15 +69,16 @@ _ALLOWED_RECONCILIATION_SOURCES = frozenset({
 
 @dataclass(frozen=True)
 class TrustedReconciliationReceipt:
-    """Process-local signed receipt proving observed local + remote termination.
+    """Process-local signed receipt recording applicable observed termination evidence.
 
     Cannot be forged from HTTP JSON or external-agent payloads.
     """
 
     session_id: str
     external_session_id: str | None
-    local_container_terminated: bool
-    container_cleanup_verified: bool
+    local_execution_kind: str
+    local_container_terminated: bool | None
+    container_cleanup_verified: bool | None
     remote_execution_stopped: bool
     evidence_source: str
     observed_at: str
@@ -89,19 +90,28 @@ class TrustedReconciliationReceipt:
         *,
         session_id: str,
         external_session_id: str | None,
-        local_container_terminated: bool,
-        container_cleanup_verified: bool,
+        local_execution_kind: str,
+        local_container_terminated: bool | None,
+        container_cleanup_verified: bool | None,
         remote_execution_stopped: bool,
         evidence_source: str,
     ) -> "TrustedReconciliationReceipt":
         if evidence_source not in _ALLOWED_RECONCILIATION_SOURCES:
             raise ValueError(f"unsupported reconciliation evidence_source: {evidence_source!r}")
+        if local_execution_kind not in {"container", "provider_managed"}:
+            raise ValueError("unsupported local_execution_kind")
+        if local_execution_kind == "container":
+            if local_container_terminated is not True or container_cleanup_verified is not True:
+                raise ValueError("container reconciliation requires observed termination and cleanup")
+        elif local_container_terminated is not None or container_cleanup_verified is not None:
+            raise ValueError("provider-managed execution must represent container evidence as not applicable")
         observed_at = _now()
         payload = _canonical_json({
             "session_id": session_id,
             "external_session_id": external_session_id,
-            "local_container_terminated": bool(local_container_terminated),
-            "container_cleanup_verified": bool(container_cleanup_verified),
+            "local_execution_kind": local_execution_kind,
+            "local_container_terminated": local_container_terminated,
+            "container_cleanup_verified": container_cleanup_verified,
             "remote_execution_stopped": bool(remote_execution_stopped),
             "evidence_source": evidence_source,
             "observed_at": observed_at,
@@ -110,8 +120,9 @@ class TrustedReconciliationReceipt:
         return cls(
             session_id=session_id,
             external_session_id=external_session_id,
-            local_container_terminated=bool(local_container_terminated),
-            container_cleanup_verified=bool(container_cleanup_verified),
+            local_execution_kind=local_execution_kind,
+            local_container_terminated=local_container_terminated,
+            container_cleanup_verified=container_cleanup_verified,
             remote_execution_stopped=bool(remote_execution_stopped),
             evidence_source=evidence_source,
             observed_at=observed_at,
@@ -122,6 +133,7 @@ class TrustedReconciliationReceipt:
         payload = _canonical_json({
             "session_id": self.session_id,
             "external_session_id": self.external_session_id,
+            "local_execution_kind": self.local_execution_kind,
             "local_container_terminated": self.local_container_terminated,
             "container_cleanup_verified": self.container_cleanup_verified,
             "remote_execution_stopped": self.remote_execution_stopped,
@@ -903,23 +915,35 @@ class ExternalDelegationService:
         with self.db._connection() as connection:
             self.db._begin(connection)
             try:
+                current = connection.execute(
+                    "SELECT state FROM external_agent_sessions WHERE id=?", (session.id,)
+                ).fetchone()
+                if current is None:
+                    raise ExternalDelegationConflictError("session_disappeared_during_submission")
+                # A concurrent cancellation/recovery takes precedence over a
+                # late adapter response; retain its quarantine and only attach
+                # the newly learned provider identifier for reconciliation.
+                persisted_state = (
+                    "quarantined" if current["state"] in {"cancelling", "quarantined"} else new_state
+                )
                 connection.execute(
                     """UPDATE external_agent_sessions
                        SET state=?, external_session_id=?, progress_json=?, result_json=?,
                            failure_json=?, verification_state=?, updated_at=?
                        WHERE id=?""",
                     (
-                        new_state, submitted.external_session_id or None,
+                        persisted_state, submitted.external_session_id or None,
                         _canonical_json(events),
                         _canonical_json(result_dict) if result_dict is not None else None,
                         _canonical_json(failure_dict) if failure_dict is not None else None,
-                        verification_state, now2, session.id,
+                        ("rejected" if persisted_state == "quarantined" else verification_state),
+                        now2, session.id,
                     ),
                 )
                 self._append_event(
                     connection, session.id, session.workspace_id, session.principal_id,
-                    f"delegation.{new_state}",
-                    {"external_session_id": submitted.external_session_id},
+                    f"delegation.{persisted_state}",
+                    {"external_session_id": submitted.external_session_id, "submission_result_state": new_state},
                 )
                 row = connection.execute("SELECT * FROM external_agent_sessions WHERE id=?", (session.id,)).fetchone()
                 self.db._commit(connection)
@@ -929,7 +953,7 @@ class ExternalDelegationService:
 
         updated_session = self._from_row(row)
         # If completed, record external report strictly as UNTRUSTED agent_report on the project task
-        if new_state == "awaiting_verification" and result_dict is not None:
+        if persisted_state == "awaiting_verification" and result_dict is not None:
             self._record_untrusted_agent_report(actor_id, updated_session, result_dict)
         return updated_session
 
@@ -941,13 +965,18 @@ class ExternalDelegationService:
             self.db._begin(connection)
             try:
                 row = connection.execute("SELECT * FROM external_agent_sessions WHERE id=?", (session_id,)).fetchone()
+                if row is None:
+                    raise ExternalDelegationConflictError("session_disappeared_during_submission")
+                persisted_state = (
+                    "quarantined" if row["state"] in {"cancelling", "quarantined"} else state
+                )
                 connection.execute(
                     "UPDATE external_agent_sessions SET state=?, failure_json=?, updated_at=? WHERE id=?",
-                    (state, _canonical_json(failure), now, session_id),
+                    (persisted_state, _canonical_json(failure), now, session_id),
                 )
                 self._append_event(
                     connection, session_id, row["workspace_id"], row["principal_id"],
-                    f"delegation.{state}", {"code": failure.get("code", "error")},
+                    f"delegation.{persisted_state}", {"code": failure.get("code", "error")},
                 )
                 updated = connection.execute("SELECT * FROM external_agent_sessions WHERE id=?", (session_id,)).fetchone()
                 self.db._commit(connection)
@@ -1074,6 +1103,7 @@ class ExternalDelegationService:
     ) -> DurableExternalSession:
         """Cancel an external session with honest confirmation vs quarantine semantics."""
         now = _now()
+        should_try_remote_cancel = False
         with self.db._connection() as connection:
             self.db._begin(connection)
             try:
@@ -1092,8 +1122,19 @@ class ExternalDelegationService:
                     row = connection.execute("SELECT * FROM external_agent_sessions WHERE id=?", (session.id,)).fetchone()
                     self.db._commit(connection)
                     return self._from_row(row)
+                # A quarantine or in-flight cancellation must never be downgraded
+                # by another cancellation request. Other terminal states are stable.
+                if session.state in {"quarantined", "cancelling"} or session.state in {
+                    "cancelled", "failed", "timed_out", "interrupted", "awaiting_verification"
+                }:
+                    self.db._commit(connection)
+                    return session
+                should_try_remote_cancel = bool(session.external_session_id)
                 connection.execute(
-                    "UPDATE external_agent_sessions SET state='cancelling', cancellation_state='requested', cancellation_reason=?, updated_at=? WHERE id=?",
+                    """UPDATE external_agent_sessions
+                       SET state='cancelling', cancellation_state='requested',
+                           cancellation_reason=?, updated_at=?
+                       WHERE id=? AND state IN ('submitting','running','waiting_for_provider')""",
                     (reason[:500], now, session.id),
                 )
                 self.db._commit(connection)
@@ -1101,11 +1142,12 @@ class ExternalDelegationService:
                 self.db._rollback(connection)
                 raise
 
-        # Attempt remote cancellation via adapter
+        # Without an external identifier, the request may have crossed the
+        # provider boundary but its response may have been lost. Keep quarantine.
         c_state = CancellationState.UNCONFIRMED
         detail = "Remote cancellation could not be confirmed; session quarantined."
         try:
-            adapter = self.registry.get_adapter(session.provider_name)
+            adapter = self.registry.get_adapter(session.provider_name) if should_try_remote_cancel else None
             if isinstance(adapter, T3CodeCliAdapter) and session.external_session_id:
                 mode = (session.contract.get("metadata") or {}).get("t3_mode", "thread")
                 c_state, detail = adapter.cancel_remote(session.external_session_id, mode=mode, reason=reason)
@@ -1113,27 +1155,29 @@ class ExternalDelegationService:
                 c_state = CancellationState.UNCONFIRMED
                 detail = "Adapter does not provide independent remote cancellation confirmation; session quarantined."
             else:
-                c_state = CancellationState.CONFIRMED
-                detail = "No remote session identifier recorded; cancelled locally."
+                detail = "Submission may have started but no remote session identifier is recorded; session quarantined."
         except Exception as exc:
             c_state = CancellationState.UNCONFIRMED
             detail = f"Cancellation error: {exc}"
 
-        final_state = "cancelled" if c_state == CancellationState.CONFIRMED else "quarantined"
+        final_state = "cancelled" if should_try_remote_cancel and c_state == CancellationState.CONFIRMED else "quarantined"
         now2 = _now()
         with self.db._connection() as connection:
             self.db._begin(connection)
             try:
-                connection.execute(
+                # Compare-and-set prevents a late cancellation response from
+                # overwriting any safer state written by submission/recovery.
+                updated = connection.execute(
                     """UPDATE external_agent_sessions
                        SET state=?, cancellation_state=?, cancellation_reason=?, updated_at=?
-                       WHERE id=?""",
+                       WHERE id=? AND state='cancelling'""",
                     (final_state, c_state.value, f"{reason[:200]} ({detail[:250]})", now2, session.id),
-                )
-                self._append_event(
-                    connection, session.id, session.workspace_id, session.principal_id,
-                    f"delegation.cancel_{c_state.value}", {"final_state": final_state, "detail": detail[:250]},
-                )
+                ).rowcount
+                if updated:
+                    self._append_event(
+                        connection, session.id, session.workspace_id, session.principal_id,
+                        f"delegation.cancel_{c_state.value}", {"final_state": final_state, "detail": detail[:250]},
+                    )
                 row = connection.execute("SELECT * FROM external_agent_sessions WHERE id=?", (session.id,)).fetchone()
                 self.db._commit(connection)
             except Exception:
@@ -1162,13 +1206,9 @@ class ExternalDelegationService:
             raise AccessDenied("authentic_trusted_reconciliation_receipt_required")
         if receipt.session_id != session_id:
             raise AccessDenied("reconciliation_receipt_session_mismatch")
-        if not (
-            receipt.local_container_terminated
-            and receipt.container_cleanup_verified
-            and receipt.remote_execution_stopped
-        ):
+        if not receipt.remote_execution_stopped:
             raise ExternalDelegationConflictError(
-                "remote_or_local_termination_unconfirmed_quarantine_retained"
+                "remote_termination_unconfirmed_quarantine_retained"
             )
         now = _now()
         with self.db._connection() as connection:
@@ -1177,8 +1217,39 @@ class ExternalDelegationService:
                 session = self._require_session(connection, actor_id, session_id, write=True, workspace_id=workspace_id)
                 if session.state != "quarantined":
                     raise ExternalDelegationConflictError(f"session is not quarantined (state={session.state!r})")
-                if session.external_session_id and receipt.external_session_id != session.external_session_id:
+                if not session.external_session_id:
+                    raise ExternalDelegationConflictError(
+                        "remote_session_identifier_unavailable_quarantine_retained"
+                    )
+                if receipt.external_session_id != session.external_session_id:
                     raise AccessDenied("reconciliation_receipt_external_id_mismatch")
+                adapter = self.registry.get_adapter(session.provider_name)
+                expected_local_kind = (
+                    "provider_managed" if isinstance(adapter, T3CodeCliAdapter)
+                    else getattr(adapter, "reconciliation_local_execution_kind", None)
+                )
+                if expected_local_kind not in {"container", "provider_managed"}:
+                    raise ExternalDelegationConflictError(
+                        "local_termination_evidence_requirement_unavailable_quarantine_retained"
+                    )
+                if receipt.local_execution_kind != expected_local_kind:
+                    raise ExternalDelegationConflictError(
+                        "reconciliation_local_execution_kind_mismatch_quarantine_retained"
+                    )
+                if expected_local_kind == "container" and not (
+                    receipt.local_container_terminated is True
+                    and receipt.container_cleanup_verified is True
+                ):
+                    raise ExternalDelegationConflictError(
+                        "container_termination_or_cleanup_unverified_quarantine_retained"
+                    )
+                if expected_local_kind == "provider_managed" and (
+                    receipt.local_container_terminated is not None
+                    or receipt.container_cleanup_verified is not None
+                ):
+                    raise ExternalDelegationConflictError(
+                        "provider_managed_container_evidence_must_be_not_applicable"
+                    )
                 connection.execute(
                     """UPDATE external_agent_sessions
                        SET state='interrupted', verification_state='rejected',
@@ -1228,11 +1299,19 @@ class ExternalDelegationService:
             if session.state != "quarantined":
                 raise ExternalDelegationConflictError(f"session is not quarantined (state={session.state!r})")
 
-        # Independently verify remote termination via registered adapter
+        # Independently verify remote termination and determine which local
+        # termination evidence applies to this provider.
         remote_stopped = False
         evidence_source = ""
+        local_execution_kind: str | None = None
+        local_container_terminated: bool | None = None
+        container_cleanup_verified: bool | None = None
         try:
             adapter = self.registry.get_adapter(session.provider_name)
+            if isinstance(adapter, T3CodeCliAdapter):
+                local_execution_kind = "provider_managed"
+            else:
+                local_execution_kind = getattr(adapter, "reconciliation_local_execution_kind", None)
             if isinstance(adapter, T3CodeCliAdapter) and session.external_session_id:
                 mode = (session.contract.get("metadata") or {}).get("t3_mode", "thread")
                 if mode == "workflow":
@@ -1241,6 +1320,15 @@ class ExternalDelegationService:
                     if st in {"cancelled", "canceled", "completed", "failed"}:
                         remote_stopped = True
                         evidence_source = "provider_workflow_show_cancelled"
+            elif local_execution_kind == "container":
+                verify_local = getattr(adapter, "verify_local_termination", None)
+                observed = verify_local(session.id) if callable(verify_local) else None
+                if isinstance(observed, dict):
+                    local_container_terminated = observed.get("local_container_terminated")
+                    container_cleanup_verified = observed.get("container_cleanup_verified")
+                    if local_container_terminated is not True or container_cleanup_verified is not True:
+                        local_container_terminated = False
+                        container_cleanup_verified = False
         except Exception:
             remote_stopped = False
 
@@ -1248,12 +1336,23 @@ class ExternalDelegationService:
             raise ExternalDelegationConflictError(
                 "remote_termination_unverifiable_quarantine_retained"
             )
+        if local_execution_kind not in {"container", "provider_managed"}:
+            raise ExternalDelegationConflictError(
+                "local_termination_evidence_requirement_unavailable_quarantine_retained"
+            )
+        if local_execution_kind == "container" and not (
+            local_container_terminated is True and container_cleanup_verified is True
+        ):
+            raise ExternalDelegationConflictError(
+                "container_termination_or_cleanup_unverified_quarantine_retained"
+            )
 
         receipt = TrustedReconciliationReceipt.issue(
             session_id=session.id,
             external_session_id=session.external_session_id,
-            local_container_terminated=True,
-            container_cleanup_verified=True,
+            local_execution_kind=local_execution_kind,
+            local_container_terminated=local_container_terminated,
+            container_cleanup_verified=container_cleanup_verified,
             remote_execution_stopped=True,
             evidence_source=evidence_source,
         )
@@ -1278,15 +1377,15 @@ class ExternalDelegationService:
                 rows = connection.execute(
                     """SELECT * FROM external_agent_sessions
                        WHERE state IN ('submitting','running','waiting_for_provider','cancelling')
-                          OR (state='authorized' AND authorization_expires_at IS NOT NULL AND authorization_expires_at <= ?)""",
+                           OR (state='authorized' AND authorization_expires_at IS NOT NULL AND authorization_expires_at <= ?)""",
                     (now,),
                 ).fetchall()
                 for row in rows:
                     sid = row["id"]
                     state = row["state"]
-                    if state in {"submitting", "cancelling"}:
+                    if state in {"submitting", "running", "waiting_for_provider", "cancelling"}:
                         new_state = "quarantined"
-                        reason = "backend_restart_during_transition"
+                        reason = "backend_restart_with_unverified_remote_termination"
                     else:
                         new_state = "interrupted"
                         reason = "backend_restart_or_expired_authorization"

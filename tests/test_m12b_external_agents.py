@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 
 from jarvis_core.coding_agents import CodingCapability
@@ -289,6 +290,101 @@ class ExternalDelegationServiceTests(unittest.TestCase):
             adapter=self.adapter,
         )
 
+    def _authorized_session(self, svc: ExternalDelegationService, key: str):
+        session = svc.prepare_delegation(
+            "alice", self.ws_a.id, self.proj.id, "T-001", "t3-code",
+            idempotency_key=key, model="gpt-5", allowed_paths=["app.py"],
+        )
+        return svc.authorize_delegation(
+            "alice", session.id, expected_contract_sha256=session.contract_sha256,
+            confirmed=True, allow_billable_confirmed=True,
+        )
+
+    def test_unknown_submission_cancellation_race_and_repeated_quarantine(self) -> None:
+        svc = ExternalDelegationService(
+            self.db, projects=self.projects, repositories=self.dev, registry=self.registry,
+            live_external_agents_enabled=True,
+        )
+        svc.configure_provider("alice", self.ws_a.id, "t3-code", enabled=True, allow_billable=True, preferred_model="gpt-5")
+
+        # Hold the mocked provider response after its submission starts; cancel
+        # while there is no returned remote ID, then let the response arrive.
+        entered_submit = threading.Event()
+        release_submit = threading.Event()
+
+        def blocked_runner(argv, stdin_text, timeout):
+            if "--version" in argv:
+                return CommandOutcome(0, "t3 v0.1.12\n", "")
+            if "thread" in argv and "start" in argv:
+                entered_submit.set()
+                if not release_submit.wait(5):
+                    return CommandOutcome(1, "", "synthetic timeout")
+                return CommandOutcome(0, json.dumps({"threadId": "thr-race-001"}), "")
+            if "thread" in argv and "show" in argv:
+                return CommandOutcome(0, json.dumps({"status": "running"}), "")
+            return CommandOutcome(0, "{}", "")
+
+        self.adapter._custom_runner = blocked_runner
+        raced = self._authorized_session(svc, "idem-cancel-submit-race")
+        result: list[object] = []
+        errors: list[BaseException] = []
+
+        def submit():
+            try:
+                result.append(svc.start_session("alice", raced.id))
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=submit)
+        worker.start()
+        self.assertTrue(entered_submit.wait(3), "mocked submission did not reach provider call")
+        during_submit = svc.cancel_session("alice", raced.id)
+        self.assertEqual(during_submit.state, "quarantined")
+        self.assertEqual(svc.cancel_session("alice", raced.id).state, "quarantined")
+        release_submit.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "mocked submission thread did not finish")
+        self.assertFalse(errors, errors)
+        after_race = svc.get_session("alice", raced.id)
+        self.assertEqual(after_race.state, "quarantined")
+        self.assertEqual(after_race.external_session_id, "thr-race-001")
+
+        # Once submission may have started, a missing remote ID is not proof
+        # that no provider run exists. Repeated cancellation cannot release it.
+        unknown = self._authorized_session(svc, "idem-cancel-unknown-id")
+        with self.db._connection() as conn:
+            conn.execute("UPDATE external_agent_sessions SET state='submitting' WHERE id=?", (unknown.id,))
+            conn.commit()
+        quarantined = svc.cancel_session("alice", unknown.id)
+        self.assertEqual(quarantined.state, "quarantined")
+        self.assertEqual(quarantined.cancellation_state, "unconfirmed")
+        repeated = svc.cancel_session("alice", unknown.id, reason="retry")
+        self.assertEqual(repeated.state, "quarantined")
+        self.assertEqual(repeated.cancellation_state, "unconfirmed")
+
+    def test_restart_quarantines_active_sessions_but_interrupts_expired_unsent_auth(self) -> None:
+        svc = ExternalDelegationService(
+            self.db, projects=self.projects, repositories=self.dev, registry=self.registry,
+            live_external_agents_enabled=True,
+        )
+        svc.configure_provider("alice", self.ws_a.id, "t3-code", enabled=True, allow_billable=True, preferred_model="gpt-5")
+        running = self._authorized_session(svc, "idem-restart-running")
+        waiting = self._authorized_session(svc, "idem-restart-waiting")
+        expired = self._authorized_session(svc, "idem-restart-expired-auth")
+        with self.db._connection() as conn:
+            conn.execute("UPDATE external_agent_sessions SET state='running' WHERE id=?", (running.id,))
+            conn.execute("UPDATE external_agent_sessions SET state='waiting_for_provider' WHERE id=?", (waiting.id,))
+            conn.execute(
+                "UPDATE external_agent_sessions SET authorization_expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+                (expired.id,),
+            )
+            conn.commit()
+        recovered = svc.recover_after_restart()
+        self.assertEqual(set(recovered), {running.id, waiting.id, expired.id})
+        self.assertEqual(svc.get_session("alice", running.id).state, "quarantined")
+        self.assertEqual(svc.get_session("alice", waiting.id).state, "quarantined")
+        self.assertEqual(svc.get_session("alice", expired.id).state, "interrupted")
+
     def test_schema_v22_opt_in_authorization_idempotency_and_no_auto_completion(self) -> None:
         self.assertEqual(self.db.current_version, SCHEMA_VERSION)
         # Default-off service blocks live start (opt-in required)
@@ -410,6 +506,9 @@ class ExternalDelegationServiceTests(unittest.TestCase):
             svc.validate_and_record_artifacts("alice", s.id, [{"relative_path": "app.py", "content": "api_key = sk-1234567890abcdef1234567890"}])
 
         # Unconfirmed cancellation in thread mode -> quarantined (blocks artifacts AND new live submissions!)
+        with self.db._connection() as conn:
+            conn.execute("UPDATE external_agent_sessions SET state='running' WHERE id=?", (s.id,))
+            conn.commit()
         cancelled = svc.cancel_session("alice", s.id, reason="stop_now")
         self.assertEqual(cancelled.state, "quarantined")
         self.assertEqual(cancelled.cancellation_state, "unconfirmed")
@@ -436,8 +535,9 @@ class ExternalDelegationServiceTests(unittest.TestCase):
         forged_receipt = TrustedReconciliationReceipt(
             session_id=s.id,
             external_session_id=s.external_session_id,
-            local_container_terminated=True,
-            container_cleanup_verified=True,
+            local_execution_kind="provider_managed",
+            local_container_terminated=None,
+            container_cleanup_verified=None,
             remote_execution_stopped=True,
             evidence_source="provider_workflow_show_cancelled",
             observed_at="2026-12-03T00:00:00Z",
@@ -451,14 +551,25 @@ class ExternalDelegationServiceTests(unittest.TestCase):
         incomplete_receipt = TrustedReconciliationReceipt.issue(
             session_id=s.id,
             external_session_id=s.external_session_id,
-            local_container_terminated=True,
-            container_cleanup_verified=True,
+            local_execution_kind="provider_managed",
+            local_container_terminated=None,
+            container_cleanup_verified=None,
             remote_execution_stopped=False,
             evidence_source="docker_inspect_and_provider_confirmed",
         )
         with self.assertRaises(ExternalDelegationConflictError):
             svc.reconcile_quarantined_session(
                 "alice", s.id, resolution_note="Local stopped only", confirmed=True, receipt=incomplete_receipt,
+            )
+        with self.assertRaises(ValueError):
+            TrustedReconciliationReceipt.issue(
+                session_id=s.id,
+                external_session_id=s.external_session_id,
+                local_execution_kind="provider_managed",
+                local_container_terminated=True,
+                container_cleanup_verified=True,
+                remote_execution_stopped=True,
+                evidence_source="provider_workflow_show_cancelled",
             )
         # Server-side active verification for thread-mode session retains quarantine (unverifiable)
         with self.assertRaises(ExternalDelegationConflictError):
@@ -470,10 +581,11 @@ class ExternalDelegationServiceTests(unittest.TestCase):
         authentic_receipt = TrustedReconciliationReceipt.issue(
             session_id=s.id,
             external_session_id=s.external_session_id,
-            local_container_terminated=True,
-            container_cleanup_verified=True,
+            local_execution_kind="provider_managed",
+            local_container_terminated=None,
+            container_cleanup_verified=None,
             remote_execution_stopped=True,
-            evidence_source="docker_inspect_and_provider_confirmed",
+            evidence_source="provider_workflow_show_cancelled",
         )
         reconciled = svc.reconcile_quarantined_session(
             "alice", s.id, resolution_note="Confirmed remote process stopped", confirmed=True,
