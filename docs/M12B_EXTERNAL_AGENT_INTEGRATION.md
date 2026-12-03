@@ -85,10 +85,14 @@ A minimal bilingual External Agent Delegation panel (`#external-delegation-panel
     - Verified `codex login --device-auth` is natively supported in `codex-cli 0.173.0`.
     - Created dedicated isolated Docker volume `jarvis-m12b-codex-auth` (mounted at `/codex-auth`, separate from `/workspace`; never touches T3 Code's credentials).
     - Exact allowlisted outbound HTTPS endpoints for subscription auth & inference: `auth.openai.com:443`, `chatgpt.com:443`, `api.openai.com:443` (all other hosts and private/loopback IPs remain blocked `403`).
-- **Owner Action Required to Execute Live Tests A & C:**
-  - Run the one-time ChatGPT subscription device-auth login inside the isolated container (stores session strictly in `jarvis-m12b-codex-auth`, zero API key or extra API spending):
-    ```powershell
-    docker run --rm -it --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 65532:65532 --memory 512m --pids-limit 64 --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,uid=65532,gid=65532,mode=700 -v jarvis-m12b-codex-auth:/codex-auth jarvis-codex-sandbox:0.173.0 login --device-auth
-    ```
-  - Once you complete the browser device-code sign-in, confirm here and I will run Live Tests A & C through Jarvis immediately.
+- **Authentication boundary (not yet safe for owner login):**
+  - The earlier standalone login command is superseded: it omitted the internal-only network and restricted proxy.
+  - The current live runner mounts `/codex-auth` as a writable tmpfs, not the dedicated auth volume, and does not yet establish a boundary preventing model-controlled shell commands from reading credentials when the auth volume is mounted. Separate paths alone are not credential isolation.
+  - Do not authenticate until a reviewed launcher/runtime design mounts credentials only into a trusted credential broker (not the agent process), runs on the verified internal network with the allowlist proxy, and verifies that synthetic credentials are inaccessible to agent-controlled commands. No replacement owner login command is approved yet.
+- **Mandatory M12-C Local-First Architecture Requirement (confirmed; not implemented in M12-B):**
+  - Jarvis must remain an autonomous engineering system, not a wrapper around Codex or T3 Code. Preserve local Qwen and Bonsai implementation, planning, reasoning, review, testing, and repair capabilities.
+  - Prefer a local model when it can reasonably accomplish the task. Route selection must account for task complexity, demonstrated capability, user preference, privacy, available resources, authorization, and usage budgets.
+  - Users must be able to explicitly select local-only execution or an authorized external agent. External delegation is optional, not a prerequisite for engineering work.
+  - Preserve the existing adapter architecture for Codex, future T3 Code delegation (disabled until isolation and cancellation blockers are resolved), and additional providers. Preserve local-model resource admission thresholds.
+  - This is an acceptance requirement for M12-C; no M12-C implementation is authorized by this documentation update.
 - **Deferred to M12-C:** Autonomous implementation/test/repair loop, independent trusted sandbox verifier integration, controlled GitHub writes, and live OpenCode ACP client.
