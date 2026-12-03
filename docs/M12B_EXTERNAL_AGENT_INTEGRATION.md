@@ -1,6 +1,16 @@
-# M12-B — Live External Agent Integration & Orchestration
+# M12-B — External Agent Integration Foundation
 
-**Status:** **Implemented** on branch `feature/m12-b-external-agent-integration` (based on verified `main` commit `a378fdbfa18c331e04e4a6ef9f3af44ebce621fa`).
+**Status:** **Implemented as an integration foundation; limited closure only.** This milestone does not claim authenticated live provider execution. Branch `feature/m12-b-external-agent-integration` is based on `main` commit `a378fdbfa18c331e04e4a6ef9f3af44ebce621fa`.
+
+## Closure Scope and Evidence
+
+- **Implemented:** Native T3 Code launcher hardening and `T3CodeCliAdapter`; containerized Codex adapter and direct Codex CLI feasibility/image foundation; digest-pinned Codex image definition; Docker isolation runner, internal network and allowlist proxy; external provider registry; durable authorization/budget/session lifecycle, progress, cancellation, quarantine and trusted reconciliation; artifact validation; trusted execution verification boundary; OpenCode integration foundation; and the external-agent dashboard. These capabilities remain in the codebase for future activation.
+- **Unit-tested:** Adapter contracts and fail-closed behavior, provider authorization and budget controls, artifact validation, quarantine/reconciliation, HTTP gates, dashboard/service behavior, and mocked container controls have focused and historical regression evidence in the repository. Unit/mocked tests do not establish production isolation or authenticated provider behavior.
+- **Previously Docker-verified:** The documented M09 and M12-B container canaries verified non-root execution, read-only roots, no host mounts, internal-only networking, proxy allowlisting, cleanup, and the pinned Codex image's basic isolation probes. These are canary results, not authenticated delegation tests.
+- **Unverified:** Authenticated provider dispatch, live progress/result persistence and dashboard flow, and live cancellation/remote termination under actual provider execution.
+- **Blocked for production activation:** T3 Code filesystem isolation and reliable cancellation; Codex subscription credential isolation; a restricted owner authentication launcher; live Test A (authenticated external delegation); live Test C (cancellation and termination verification); and independent security review before production activation. No real provider credentials were requested or accessed, and no unsupported authentication mechanism is approved.
+
+**Final gates remain enforced:** live external delegation is opt-in and disabled by default (HTTP 423); live mutating external execution is disabled; external `agent_report` evidence cannot establish trusted completion; unresolved quarantined sessions retain their concurrency restriction until trusted reconciliation; M09 production execution remains HTTP 423; M11-A workflow diagnosis remains HTTP 503; and GitHub access remains read-only. No automatic completion, merge, deployment, or unauthorized spending is enabled.
 
 ## 1. Verified T3 Code Version & Interface
 
@@ -96,4 +106,5 @@ A minimal bilingual External Agent Delegation panel (`#external-delegation-panel
   - Users must be able to explicitly select local-only execution or an authorized external agent. External delegation is optional, not a prerequisite for engineering work.
   - Preserve the existing adapter architecture for Codex, future T3 Code delegation (disabled until isolation and cancellation blockers are resolved), and additional providers. Preserve local-model resource admission thresholds.
   - This is an acceptance requirement for M12-C; no M12-C implementation is authorized by this documentation update.
-- **Deferred to M12-C:** Autonomous implementation/test/repair loop, independent trusted sandbox verifier integration, controlled GitHub writes, and live OpenCode ACP client.
+- **M12-C handoff (next implementation priority; not started):** Build local-first autonomous engineering with local Qwen and Bonsai; repository understanding and engineering planning; controlled file modifications; isolated command/test execution; failure analysis and bounded repair loops; independent verification; durable progress and recovery; and local-only execution preference. Add approval-controlled GitHub commits and pull requests while preserving read-only GitHub permissions until their applicable gates are met. Optional external delegation is available only when a provider is safely activated; provider availability must never be a prerequisite for local engineering. Preserve M09 execution safety and do not activate production execution without its security gates.
+- **Deferred to M12-C:** Autonomous implementation/test/repair loop, independent trusted sandbox verifier integration, approval-controlled GitHub writes, and live OpenCode ACP client.
