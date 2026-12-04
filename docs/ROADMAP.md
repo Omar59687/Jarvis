@@ -189,6 +189,7 @@ implementation packages, not separate micro-milestones.
 
 ### M13 — Production Readiness
 
+- **Confirmed Jarvis V1 product requirement:** Complete frontend redesign before V1 release, replacing the current dashboard/VS Code/companion interaction model with a unified, accessible conversational engineering workflow. The user should describe a project goal in ordinary language; Jarvis should guide project/task understanding, show grounded plans and scope for review, request only necessary approvals, and report progress/results conversationally. Do not require users to manually enter project IDs, task keys, source paths, or protected test paths. This is a product/UI requirement, not authorization to weaken backend permission checks or execute work without approval.
 - Unified startup and shutdown.
 - Windows installer and onboarding.
 - Improved dashboard, VS Code, voice, and companion experience.

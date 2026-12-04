@@ -84,6 +84,11 @@ def _test_path(path: str) -> bool:
     if any(part in {"eval", "holdouts", ".git", ".env", ".github"} for part in parts):
         return False
     return (
+        path.replace("\\", "/") in {
+            "verification/__init__.py",
+            "verification/m12c_live_acceptance/__init__.py",
+        }
+        or
         any(part in {"test", "tests"} for part in parts)
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
@@ -532,7 +537,11 @@ class ProjectTaskEngineeringCoordinator:
                 if isinstance(exc, CodingAuthorizationDenied):
                     failure_code = str(exc)
                 elif isinstance(exc, AccessDenied):
-                    failure_code = "access_denied"
+                    reason = str(exc)
+                    failure_code = (
+                        reason if re.fullmatch(r"[a-z][a-z0-9_:-]{0,95}", reason)
+                        else "access_denied"
+                    )
                 elif isinstance(exc, EngineeringModelError):
                     failure_code = (
                         "local_model_unavailable"

@@ -13,6 +13,7 @@ from jarvis_core.autonomous_engineering import (
     LocalEngineeringModelRouter,
     ProjectTaskEngineeringCoordinator,
     TrustedEngineeringExecutionReceipt,
+    _test_path,
     m12c_live_acceptance_scope,
 )
 from jarvis_core.coding_agents import CodingCapability, CodingCapabilityPolicy
@@ -74,6 +75,12 @@ class SyntheticSnapshotBackend:
 
 
 class M12CAutonomousEngineeringTests(unittest.TestCase):
+    def test_pinned_acceptance_package_initializers_are_verification_paths_only(self):
+        self.assertTrue(_test_path("verification/__init__.py"))
+        self.assertTrue(_test_path("verification/m12c_live_acceptance/__init__.py"))
+        self.assertFalse(_test_path("verification/other_project/__init__.py"))
+        self.assertFalse(_test_path("src/__init__.py"))
+
     def test_live_acceptance_scope_is_pinned_to_committed_fixture_contents(self):
         root = Path(__file__).resolve().parents[1]
         scope = m12c_live_acceptance_scope()
