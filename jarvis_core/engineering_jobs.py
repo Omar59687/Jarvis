@@ -79,6 +79,7 @@ def _test_source_path(path: str) -> bool:
         return False
     return (
         any(part in {"test", "tests"} for part in parts)
+        or (parts[0] == "verification" and name == "__init__.py")
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
         or name in {"conftest.py", "pytest.ini", "tox.ini"}

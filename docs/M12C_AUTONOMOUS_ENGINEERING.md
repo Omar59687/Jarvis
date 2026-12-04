@@ -58,6 +58,28 @@ The router is constrained to local providers. External preference is rejected, a
 
 ## Owner-Run Live Acceptance (Prepared; Not Run)
 
+### Automated deterministic acceptance setup
+
+Run this single command from the repository root in PowerShell:
+
+```powershell
+.\scripts\run_m12c_acceptance.ps1
+```
+
+It creates/reuses an isolated database at `eval/.m12c-acceptance/`, creates
+separate bootstrap and minimum-permission synthetic principals, registers and
+indexes the current repository commit, creates the pinned project/task, and
+submits the complete source/protected-path/criterion mapping to the authenticated
+planning endpoint using a deterministic provider. Re-running is safe: an
+existing successful plan is reused and duplicate project/task/job counts fail
+the acceptance. Failures produce bounded sanitized diagnostics; the prior
+acceptance database is not opened or modified. This verifies planning only and
+does not start Qwen, Docker, or execution.
+
+The real Qwen/Docker flow remains deferred below. The legacy live launcher
+still requires dashboard interaction and explicit local executable/model paths;
+this automated runner does not claim live acceptance.
+
 This is the single synthetic test-only scenario. The source has a realistic
 percentage-vs-currency discount defect at
 [`examples/m12c_live_acceptance/src/discounts.py`](../examples/m12c_live_acceptance/src/discounts.py).
