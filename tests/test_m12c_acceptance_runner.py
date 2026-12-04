@@ -283,6 +283,153 @@ class M12CAcceptanceRunnerTests(unittest.TestCase):
             self.assertEqual(evidence["resource_measurements"]["command_exit_codes"], [1, 0])
             self.assertEqual(evidence["owned_container_cleanup"]["remaining_containers"], [])
 
+    def test_real_mode_planning_validation_failure_preserves_specific_code_in_job_http_and_evidence(self):
+        lifecycle = _FakeModelLifecycle()
+
+        class _InvalidPlanProvider:
+            timeout = 2.0
+
+            def __init__(self) -> None:
+                self.calls = 0
+                self.response_formats: list[object] = []
+
+            def generate(self, prompt, model, **kwargs):
+                self.calls += 1
+                self.response_formats.append(kwargs.get("response_format"))
+                # Return a JSON object with a non-string step item to trigger plan_item_invalid.
+                return GenerationResult(model, json.dumps({
+                    "summary": "Plan summary",
+                    "steps": [{"step": "structured object not allowed"}],
+                    "risks": [],
+                    "test_targets": ["verification/m12c_live_acceptance/test_discounts.py"],
+                }), True)
+
+        provider = _InvalidPlanProvider()
+
+        def fake_server_factory(*, db, scope, base_url, pairing_code):
+            return make_server(
+                0,
+                generator=provider,
+                provider="llamacpp",
+                model=m12c_acceptance.MODEL,
+                actor_id=m12c_acceptance.PRINCIPAL,
+                database=db,
+                pairing_code=pairing_code,
+                engineering_execution_enabled=True,
+                engineering_execution_scope=scope,
+                engineering_backend_factory=lambda: _FakeIsolatedBackend(),
+                model_lifecycle=lifecycle,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "real-plan-invalid"
+            with self.assertRaises(RuntimeError) as ctx:
+                m12c_acceptance.run_real(
+                    work_dir,
+                    base_url="http://127.0.0.1:1236",
+                    approval_callback=lambda job: False,
+                    server_factory=fake_server_factory,
+                    container_cleanup=lambda task_id: {
+                        "checked": True, "removed_containers": [], "remaining_containers": [],
+                    },
+                    poll_interval=0.05,
+                    execution_timeout=30.0,
+                )
+            # 1 initial + 2 bounded format-correction attempts = 3 total.
+            self.assertEqual(provider.calls, 3)
+            self.assertTrue(all(
+                isinstance(rf, dict) and rf.get("type") == "json_schema"
+                for rf in provider.response_formats
+            ))
+            # HTTP diagnostic preserves the specific allowlisted validation code.
+            self.assertEqual(
+                str(ctx.exception),
+                "authenticated_plan_failed_http_503_engineering_plan_failed:plan_item_invalid",
+            )
+            # Owned model is still cleanly unloaded on failure.
+            self.assertEqual(lifecycle.unload_calls, 1)
+            # Acceptance evidence preserves the specific failure code and event.
+            evidence = json.loads((work_dir / "evidence.json").read_text(encoding="utf-8"))
+            self.assertEqual(evidence["result"], "FAIL")
+            self.assertEqual(evidence["job_state"], "failed")
+            self.assertEqual(evidence["planning_failure_reason"], "plan_item_invalid")
+            self.assertEqual(
+                evidence["diagnostic"],
+                "authenticated_plan_failed_http_503_engineering_plan_failed:plan_item_invalid",
+            )
+            planning_failed_events = [
+                ev for ev in evidence["events"] if ev.get("event") == "planning_failed"
+            ]
+            self.assertEqual(len(planning_failed_events), 1)
+            self.assertEqual(planning_failed_events[0]["metadata"]["reason"], "plan_item_invalid")
+
+    def test_real_mode_planning_recovers_within_two_bounded_format_retries(self):
+        lifecycle = _FakeModelLifecycle()
+
+        class _FlakyPlanProvider:
+            timeout = 2.0
+
+            def __init__(self) -> None:
+                self.prompts: list[dict[str, object]] = []
+
+            def generate(self, prompt, model, **kwargs):
+                parsed = json.loads(prompt)
+                self.prompts.append(parsed)
+                if len(self.prompts) == 1:
+                    return GenerationResult(model, '{"summary":"Missing keys"}', True)
+                if len(self.prompts) == 2:
+                    return GenerationResult(model, json.dumps({
+                        "summary": "Still bad",
+                        "steps": [{"bad": "item"}],
+                        "risks": [],
+                        "test_targets": [],
+                    }), True)
+                return GenerationResult(model, json.dumps({
+                    "summary": "Fix percentage discount calculation.",
+                    "steps": ["Inspect discounts.py", "Run protected suite"],
+                    "risks": [],
+                    "test_targets": ["verification/m12c_live_acceptance/test_discounts.py"],
+                }), True)
+
+        provider = _FlakyPlanProvider()
+
+        def fake_server_factory(*, db, scope, base_url, pairing_code):
+            return make_server(
+                0,
+                generator=provider,
+                provider="llamacpp",
+                model=m12c_acceptance.MODEL,
+                actor_id=m12c_acceptance.PRINCIPAL,
+                database=db,
+                pairing_code=pairing_code,
+                engineering_execution_enabled=True,
+                engineering_execution_scope=scope,
+                engineering_backend_factory=lambda: _FakeIsolatedBackend(),
+                model_lifecycle=lifecycle,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "real-plan-retry"
+            report = m12c_acceptance.run_real(
+                work_dir,
+                base_url="http://127.0.0.1:1236",
+                approval_callback=lambda job: False,
+                server_factory=fake_server_factory,
+                container_cleanup=lambda task_id: {
+                    "checked": True, "removed_containers": [], "remaining_containers": [],
+                },
+                poll_interval=0.05,
+                execution_timeout=30.0,
+            )
+            self.assertEqual(report["result"], "DECLINED")
+            self.assertEqual(report["job_state"], "plan_ready")
+            self.assertEqual(len(provider.prompts), 3)
+            self.assertNotIn("previous_validation_error", provider.prompts[0])
+            self.assertIn("model_output_schema_invalid", str(provider.prompts[1]["previous_validation_error"]))
+            self.assertIn("plan_item_invalid", str(provider.prompts[2]["previous_validation_error"]))
+            self.assertNotIn("Still bad", str(provider.prompts[2]["previous_validation_error"]))
+            self.assertEqual(lifecycle.unload_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

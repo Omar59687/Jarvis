@@ -69,7 +69,12 @@ from jarvis_core.autonomous_engineering import (
     m12c_live_acceptance_scope,
 )
 from jarvis_core.docker_execution import PINNED_PYTHON_IMAGE, RestrictedDockerBackend
-from jarvis_core.python_engineering import EngineeringModelError, LocalPythonEngineeringAdapter
+from jarvis_core.python_engineering import (
+    EngineeringModelError,
+    HARD_MAX_ENGINEERING_ATTEMPTS,
+    LocalPythonEngineeringAdapter,
+    SAFE_PLANNING_MODEL_ERROR_CODES,
+)
 from jarvis_core.coding_agents import AgentTaskInput
 from jarvis_core.orchestration import (
     MAX_GOAL_CHARS,
@@ -2335,7 +2340,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     selected_model=model_id or None,
                 )
                 planner = LocalPythonEngineeringAdapter(
-                    self.server.generator, model=selection.selected_model
+                    self.server.generator,
+                    model=selection.selected_model,
+                    max_attempts=HARD_MAX_ENGINEERING_ATTEMPTS,
                 )
                 job = self.server.autonomous_engineering.prepare(
                     actor, workspace, project_id, task_key, allowed_paths, planner,
@@ -2400,7 +2407,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     int(budgets["max_file_bytes"]), int(budgets["max_diff_bytes"]),
                 )
                 adapter = LocalPythonEngineeringAdapter(
-                    self.server.generator, model=selection.selected_model
+                    self.server.generator,
+                    model=selection.selected_model,
+                    max_attempts=HARD_MAX_ENGINEERING_ATTEMPTS,
                 )
                 plan = adapter.plan(envelope)
                 current = self.server.sessions.resolve(session_id)
@@ -2495,16 +2504,19 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 })
                 return
         except EngineeringModelError as exc:
+            raw_code = str(exc)
+            safe_reason = (
+                raw_code if (
+                    raw_code in SAFE_PLANNING_MODEL_ERROR_CODES
+                    or raw_code in {"engineering_plan_invalid", "repository_snapshot_stale"}
+                ) else "engineering_plan_failed"
+            )
             if "job" in locals():
                 try:
-                    code = str(exc) if str(exc) in {
-                        "local_model_unavailable", "engineering_plan_invalid",
-                        "repository_snapshot_stale",
-                    } else "engineering_plan_failed"
-                    service.fail_planning(actor, job["id"], code)
+                    service.fail_planning(actor, job["id"], safe_reason)
                 except Exception:
                     pass
-            self._json(503, {"error": "engineering_plan_failed"})
+            self._json(503, {"error": "engineering_plan_failed", "reason": safe_reason})
             return
         except ValueError:
             self._json(400, {"error": "engineering_request_invalid"})

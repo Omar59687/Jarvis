@@ -1067,6 +1067,7 @@ class CoordinatedModelProvider:
         max_output_tokens: int = 192,
         cancelled: threading.Event | None = None,
         timeout: float | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> GenerationResult:
         effective_timeout = self.timeout if timeout is None else float(timeout)
         self._coordinator.acquire_inference(
@@ -1084,9 +1085,20 @@ class CoordinatedModelProvider:
             }
             if timeout is not None:
                 kwargs["timeout"] = effective_timeout
+            if response_format is not None:
+                kwargs["response_format"] = response_format
             try:
                 return self._provider.generate(prompt, model, **kwargs)
             except TypeError:
+                if "response_format" in kwargs:
+                    kwargs.pop("response_format")
+                    try:
+                        return self._provider.generate(prompt, model, **kwargs)
+                    except TypeError:
+                        if "timeout" not in kwargs:
+                            raise
+                        kwargs.pop("timeout")
+                        return self._provider.generate(prompt, model, **kwargs)
                 if "timeout" not in kwargs:
                     raise
                 kwargs.pop("timeout")

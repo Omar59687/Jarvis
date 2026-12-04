@@ -121,5 +121,26 @@ class LocalPythonEngineeringAdapterTests(unittest.TestCase):
         self.assertIn("Untrusted test failure output", provider.prompts[0])
 
 
+    def test_plan_passes_json_schema_response_format_and_preserves_duplicate_key_error(self):
+        captured: list[dict[str, object]] = []
+
+        class SchemaProvider:
+            timeout = 10.0
+
+            def generate(self, prompt, model, **kwargs):
+                captured.append(kwargs)
+                return GenerationResult(model, '{"summary":"a","summary":"b","steps":["s"],"risks":[],"test_targets":[]}', True)
+
+        with self.assertRaisesRegex(EngineeringModelError, "^duplicate_json_key$"):
+            LocalPythonEngineeringAdapter(SchemaProvider()).plan(task_input())
+        self.assertEqual(len(captured), 1)
+        rf = captured[0].get("response_format")
+        self.assertIsInstance(rf, dict)
+        self.assertEqual(rf["type"], "json_schema")
+        self.assertEqual(rf["json_schema"]["name"], "engineering_plan")
+        self.assertTrue(rf["json_schema"]["strict"])
+        self.assertFalse(rf["json_schema"]["schema"]["additionalProperties"])
+
+
 if __name__ == "__main__":
     unittest.main()

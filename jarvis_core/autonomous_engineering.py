@@ -28,6 +28,7 @@ from .python_engineering import (
     DEFAULT_ENGINEERING_MODEL,
     EngineeringModelError,
     LocalPythonEngineeringAdapter,
+    SAFE_PLANNING_MODEL_ERROR_CODES,
 )
 from .storage import AccessDenied, Database
 
@@ -543,9 +544,9 @@ class ProjectTaskEngineeringCoordinator:
                         else "access_denied"
                     )
                 elif isinstance(exc, EngineeringModelError):
+                    code = str(exc)
                     failure_code = (
-                        "local_model_unavailable"
-                        if str(exc) == "local_model_unavailable"
+                        code if code in SAFE_PLANNING_MODEL_ERROR_CODES
                         else "engineering_model_error"
                     )
                 elif isinstance(exc, EngineeringJobError):

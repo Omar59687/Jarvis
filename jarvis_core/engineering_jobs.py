@@ -25,7 +25,7 @@ from .engineering_runtime import (
     validate_command,
 )
 from .docker_execution import RestrictedDockerBackend
-from .python_engineering import LocalPythonEngineeringAdapter
+from .python_engineering import LocalPythonEngineeringAdapter, SAFE_PLANNING_MODEL_ERROR_CODES
 from .project_intelligence import ProjectIntelligenceService
 from .storage import AccessDenied, Database, Permission
 
@@ -48,6 +48,7 @@ _SAFE_PLANNING_FAILURE_REASONS = frozenset({
     "protected_test_snapshot_stale", "protected_test_suite_unavailable",
     "repository_permission_denied", "repository_snapshot_stale", "repository_unavailable",
     "task_expired", "task_not_proposable", "task_unavailable",
+    *SAFE_PLANNING_MODEL_ERROR_CODES,
 })
 
 

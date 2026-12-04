@@ -531,15 +531,50 @@ def run_real(
         cookie, csrf = _authenticate_session(server, pairing_code)
         telemetry_before = _safe_lifecycle_telemetry(server)
 
-        job, reused_plan = _plan_or_reuse_job(
-            server,
-            project_id=project.id,
-            scope=scope,
-            indexed_head_commit=indexed.head_commit,
-            cookie=cookie,
-            csrf=csrf,
-            plan_timeout=180.0,
-        )
+        try:
+            job, reused_plan = _plan_or_reuse_job(
+                server,
+                project_id=project.id,
+                scope=scope,
+                indexed_head_commit=indexed.head_commit,
+                cookie=cookie,
+                csrf=csrf,
+                plan_timeout=180.0,
+            )
+        except RuntimeError as exc:
+            if str(exc).startswith("authenticated_plan_failed_http_"):
+                failed_jobs = server.engineering_jobs.list(PRINCIPAL, WORKSPACE)
+                failed_job = failed_jobs[0] if len(failed_jobs) == 1 else None
+                failure_reason = (
+                    (failed_job.get("progress") or {}).get("error")
+                    if isinstance(failed_job, dict) else None
+                )
+                failed_events = (
+                    server.engineering_jobs.events(PRINCIPAL, WORKSPACE, failed_job["id"])
+                    if isinstance(failed_job, dict) and failed_job.get("id") else []
+                )
+                evidence_path = work_dir / "evidence.json"
+                failure_evidence: dict[str, Any] = {
+                    "mode": "real",
+                    "result": "FAIL",
+                    "owner_approved": False,
+                    "provider": "llamacpp",
+                    "model": MODEL,
+                    "commit": indexed.head_commit,
+                    "diagnostic": str(exc),
+                    "job_id": failed_job["id"] if isinstance(failed_job, dict) else None,
+                    "job_state": failed_job["state"] if isinstance(failed_job, dict) else None,
+                    "planning_failure_reason": failure_reason,
+                    "events": failed_events,
+                    "telemetry_before": telemetry_before,
+                    "database": str(db.path),
+                    "evidence_path": str(evidence_path),
+                }
+                evidence_path.write_text(
+                    json.dumps(failure_evidence, indent=2, sort_keys=True),
+                    encoding="utf-8",
+                )
+            raise
         coding_task_id = job.get("coding_task_id")
 
         if not approve(job):
