@@ -102,6 +102,7 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
         approved = self.db.register_approved_root("owner", "ws", approved_root)
         repo_dir = approved_root / "synthetic"
         repo_dir.mkdir()
+        self.repository_path = repo_dir
         subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
         subprocess.run(["git", "config", "user.name", "Synthetic"], cwd=repo_dir, check=True)
         subprocess.run(["git", "config", "user.email", "synthetic@example.invalid"], cwd=repo_dir, check=True)
@@ -228,6 +229,80 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
         self.assertIn(
             "planning_retry_started", [item["event"] for item in events]
         )
+
+    def test_failed_plan_rebases_only_when_scoped_source_and_test_digests_are_pinned(self):
+        def indexed_digest(relative_path):
+            with self.db._connection() as connection:
+                row = connection.execute(
+                    "SELECT content_sha256 FROM developer_files WHERE workspace_id=? "
+                    "AND repository_id=? AND commit_sha=? AND relative_path=?",
+                    ("ws", self.repository.id, self.repository.head_commit, relative_path),
+                ).fetchone()
+            self.assertIsNotNone(row)
+            return hashlib.sha256(json.dumps(
+                [(relative_path, row["content_sha256"])], separators=(",", ":")
+            ).encode()).hexdigest()
+        scope = {
+            "selected_model": "qwen3.5-4b",
+            "task_title": "Validate the answer function",
+            "task_description": "Inspect main.py and run the tests.",
+            "acceptance_criteria": ["The approved Python test suite passes."],
+            "criterion_command_map": {},
+            "allowed_paths": ["main.py"],
+            "protected_test_paths": ["test_main.py"],
+            "implementation_base_sha256": indexed_digest("main.py"),
+            "protected_test_sha256": indexed_digest("test_main.py"),
+            "max_wall_seconds": 120,
+            "max_memory_bytes": 512 * 1024 * 1024,
+            "max_process_count": 32,
+            "max_cpu_seconds": 60,
+            "max_writable_bytes": 64 * 1024 * 1024,
+            "max_output_bytes": 256 * 1024,
+        }
+        scoped_jobs = EngineeringJobService(
+            self.db, policy=self.policy, execution_enabled=True,
+            execution_scope=scope,
+        )
+        objective = (
+            f"{self.task.title}\n\n{self.task.description}\n\nAcceptance criteria:\n"
+            + "\n".join(f"- {item}" for item in self.task.acceptance_criteria)
+        )
+        partial = scoped_jobs.create(
+            "owner", "ws", self.repository.id, self.repository.head_commit, objective
+        )
+        self.projects.link_coding_task(
+            "owner", self.project.id, self.task.task_key,
+            partial["coding_task_id"], workspace_id="ws",
+        )
+        scoped_jobs.fail_planning("owner", partial["id"], "local_model_unavailable")
+
+        # Advance only an unrelated tracked file. The protected implementation
+        # and test blobs remain pinned to the controlled acceptance scope.
+        unrelated = self.repository_path / "unrelated.py"
+        unrelated.write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repository_path), "add", "unrelated.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repository_path), "commit", "-qm", "unrelated advance"],
+            check=True,
+        )
+        new_head = subprocess.check_output(
+            ["git", "-C", str(self.repository_path), "rev-parse", "HEAD"], text=True
+        ).strip()
+        self.repositories.index_confirmed("owner", "ws", self.repository.id, new_head)
+
+        recovered = scoped_jobs.recover_failed_planning_job(
+            "owner", "ws", partial["id"],
+            coding_task_id=partial["coding_task_id"],
+            repository_id=self.repository.id,
+            base_commit=new_head,
+            objective=objective,
+        )
+        self.assertEqual(recovered["id"], partial["id"])
+        self.assertEqual(recovered["base_commit"], new_head)
+        self.assertEqual(recovered["state"], "planning")
+        rebound = scoped_jobs.tasks.get_task("owner", partial["coding_task_id"])
+        self.assertEqual(rebound.base_commit, new_head)
+        self.assertEqual(len(scoped_jobs.list("owner", "ws")), 1)
 
     def test_trusted_receipt_authenticates_all_bound_evidence(self):
         receipt = TrustedEngineeringExecutionReceipt.issue(

@@ -544,11 +544,11 @@ class EngineeringJobService:
                     or row["cleanup_state"] != "not_started"
                     or json.loads(row["results_json"] or "[]")
                     or row["repository_id"] != repository_id
-                    or row["base_commit"] != base_commit
                     or row["objective"] != objective.strip()
                 ):
                     raise EngineeringJobError("failed_planning_job_not_recoverable")
                 Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+                Database._require_access(connection, principal_id, workspace_id, Permission.WRITE)
                 repo = connection.execute(
                     """SELECT r.head_commit,r.index_status FROM developer_repositories r
                        JOIN approved_roots a ON a.id=r.approved_root_id
@@ -557,16 +557,17 @@ class EngineeringJobService:
                          AND a.revoked_at IS NULL""",
                     (repository_id, workspace_id),
                 ).fetchone()
-                if (repo is None or repo["head_commit"] != base_commit
-                        or repo["index_status"] != "ready"):
+                if (repo is None or not repo["head_commit"]
+                        or repo["head_commit"] != base_commit or repo["index_status"] != "ready"):
                     raise EngineeringJobError("repository_snapshot_stale")
                 coding = connection.execute(
-                    "SELECT status,base_commit,repository_id,request_sha256,expires_at FROM coding_tasks "
+                    "SELECT status,base_commit,repository_id,request_sha256,manifest_json,"
+                    "manifest_sha256,expires_at FROM coding_tasks "
                     "WHERE id=? AND workspace_id=? AND principal_id=?",
                     (coding_task_id, workspace_id, principal_id),
                 ).fetchone()
                 if (coding is None or coding["status"] != "requested"
-                        or coding["base_commit"] != base_commit
+                        or coding["base_commit"] != row["base_commit"]
                         or coding["repository_id"] != repository_id
                         or coding["request_sha256"] != hashlib.sha256(
                             objective.strip().encode("utf-8")
@@ -578,6 +579,13 @@ class EngineeringJobService:
                     (job_id,),
                 ).fetchone() is not None:
                     raise EngineeringJobError("failed_planning_job_has_artifacts")
+                manifest = json.loads(coding["manifest_json"])
+                manifest_digest = hashlib.sha256(json.dumps(
+                    manifest, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")).hexdigest()
+                if (manifest.get("base_commit") != coding["base_commit"]
+                        or manifest_digest != coding["manifest_sha256"]):
+                    raise EngineeringJobError("linked_coding_task_integrity_failure")
                 if not all(
                     CodingCapabilityPolicy.is_granted_in_connection(
                         connection, principal_id, workspace_id, repository_id, capability
@@ -591,18 +599,91 @@ class EngineeringJobService:
                 retry_count = progress.get("retry_count", 0)
                 if type(retry_count) is not int or retry_count >= 2:
                     raise EngineeringJobError("planning_retry_limit_reached")
+                old_base_commit = row["base_commit"]
+                new_base_commit = repo["head_commit"]
+                snapshot_rebased = old_base_commit != new_base_commit
+                if snapshot_rebased and self.execution_scope is None:
+                    raise EngineeringJobError("repository_snapshot_stale")
+                if self.execution_scope is not None:
+                    scope = self.execution_scope
+                    writable_paths = list(scope["allowed_paths"])
+                    protected_paths = list(scope["protected_test_paths"])
+                    indexed_paths = list(dict.fromkeys(writable_paths + protected_paths))
+                    placeholders = ",".join("?" for _ in indexed_paths)
+                    indexed_rows = connection.execute(
+                        f"""SELECT relative_path,content_sha256 FROM developer_files
+                            WHERE workspace_id=? AND repository_id=? AND commit_sha=?
+                              AND relative_path IN ({placeholders})""",
+                        (workspace_id, repository_id, new_base_commit, *indexed_paths),
+                    ).fetchall()
+                    indexed = {
+                        item["relative_path"]: item["content_sha256"]
+                        for item in indexed_rows
+                    }
+                    if set(indexed) != set(indexed_paths):
+                        raise EngineeringJobError("acceptance_snapshot_files_unavailable")
+                    implementation_digest = hashlib.sha256(json.dumps(
+                        sorted((path, indexed[path]) for path in writable_paths),
+                        separators=(",", ":"),
+                    ).encode("utf-8")).hexdigest()
+                    protected_digest = hashlib.sha256(json.dumps(
+                        sorted((path, indexed[path]) for path in protected_paths),
+                        separators=(",", ":"),
+                    ).encode("utf-8")).hexdigest()
+                    if (
+                        implementation_digest != scope["implementation_base_sha256"]
+                        or protected_digest != scope["protected_test_sha256"]
+                    ):
+                        raise EngineeringJobError("acceptance_fixture_snapshot_mismatch")
+                elif snapshot_rebased:
+                    raise EngineeringJobError("repository_snapshot_stale")
+
+                if snapshot_rebased:
+                    manifest["base_commit"] = new_base_commit
+                    rebased_manifest_json = json.dumps(
+                        manifest, sort_keys=True, separators=(",", ":")
+                    )
+                    rebased_manifest_sha256 = hashlib.sha256(
+                        rebased_manifest_json.encode("utf-8")
+                    ).hexdigest()
+                    coding_update = connection.execute(
+                        """UPDATE coding_tasks SET base_commit=?,manifest_json=?,
+                           manifest_sha256=?,updated_at=?
+                           WHERE id=? AND base_commit=? AND status='requested'""",
+                        (new_base_commit, rebased_manifest_json, rebased_manifest_sha256,
+                         _now(), coding_task_id, old_base_commit),
+                    )
+                    job_update = connection.execute(
+                        "UPDATE engineering_jobs SET base_commit=?,updated_at=? "
+                        "WHERE id=? AND state='failed' AND base_commit=?",
+                        (new_base_commit, _now(), job_id, old_base_commit),
+                    )
+                    if coding_update.rowcount != 1 or job_update.rowcount != 1:
+                        raise EngineeringJobError("failed_planning_job_rebase_race")
+                    self._event(connection, row, "planning_snapshot_rebased", {
+                        "from_commit": old_base_commit,
+                        "to_commit": new_base_commit,
+                        "implementation_base_sha256": str(
+                            self.execution_scope["implementation_base_sha256"]
+                        ),
+                        "protected_test_sha256": str(
+                            self.execution_scope["protected_test_sha256"]
+                        ),
+                    })
                 next_progress = {
                     "phase": "planning_retry",
                     "percent": 0,
                     "retry_count": retry_count + 1,
+                    "snapshot_rebased": snapshot_rebased,
+                    "base_commit": new_base_commit,
                     "previous_failure": progress.get("error", "engineering_plan_failed"),
                 }
                 cursor = connection.execute(
                     """UPDATE engineering_jobs SET state='planning',progress_json=?,
                        revocation_reason=NULL,updated_at=?
-                       WHERE id=? AND state='failed' AND plan_json IS NULL
+                       WHERE id=? AND state='failed' AND base_commit=? AND plan_json IS NULL
                          AND plan_sha256 IS NULL AND authorization_sha256 IS NULL""",
-                    (_json(next_progress), _now(), job_id),
+                    (_json(next_progress), _now(), job_id, new_base_commit),
                 )
                 if cursor.rowcount != 1:
                     raise EngineeringJobError("failed_planning_job_recovery_race")
