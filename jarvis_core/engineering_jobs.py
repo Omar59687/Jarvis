@@ -821,10 +821,12 @@ class EngineeringJobService:
                         CodingCapability.READ_INDEXED_SOURCE):
                     raise EngineeringJobError("repository_permission_revoked")
                 generation = row["worker_generation"] + 1
+                durable_progress = json.loads(row["progress_json"] or "{}")
+                durable_progress.update({"phase": "starting", "percent": 0})
                 cursor = connection.execute(
                     "UPDATE engineering_jobs SET state='running',authorization_consumed_at=?,worker_generation=?,progress_json=?,updated_at=? "
                     "WHERE id=? AND state='authorized' AND authorization_consumed_at IS NULL",
-                    (_now(), generation, _json({"phase": "starting", "percent": 0}), _now(), job_id),
+                    (_now(), generation, _json(durable_progress), _now(), job_id),
                 )
                 if cursor.rowcount != 1:
                     raise EngineeringJobError("engineering_authorization_replayed")
@@ -1340,7 +1342,8 @@ class EngineeringJobService:
                 "stdout": result.stdout[:12000], "stderr": result.stderr[:12000],
                 "resource_usage": result.resource_usage,
                 "command_id": commands[min(index, len(commands) - 1)].command.value,
-                "authorization_sha256": authorization.authorization_sha256,
+                "authorization_sha256": approval_receipt,
+                "runtime_authorization_sha256": authorization.authorization_sha256,
                 "source_snapshot_sha256": authorization.source_snapshot_sha256,
                 **(
                     {"test_outcome": _unittest_outcome(result)}

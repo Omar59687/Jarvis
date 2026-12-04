@@ -675,7 +675,7 @@ class ProjectTaskEngineeringCoordinator:
         attestation_valid = bool(final_attestations) and len(final_attestations) == len(final_outcomes) and all(
             isinstance(item, dict)
             and item.get("backend") == "m09_restricted_docker"
-            and item.get("image_digest") == PINNED_PYTHON_IMAGE.rsplit("@sha256:", 1)[1]
+            and item.get("image_digest") == PINNED_PYTHON_IMAGE.rsplit("@", 1)[1]
             and item.get("uid") == 65532
             and item.get("network_mode") == "none"
             and item.get("readonly_root") is True

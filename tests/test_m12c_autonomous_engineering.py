@@ -425,6 +425,91 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "project_task_revision_stale"):
             self.coordinator.approve("owner", "ws", job["id"], job["plan_sha256"])
 
+    def test_verify_completed_job_preserves_resource_admission_and_issues_trusted_receipt(self):
+        from jarvis_core.docker_execution import PINNED_PYTHON_IMAGE
+        from jarvis_core.engineering_runtime import ArtifactEntry
+
+        criterion = self.projects.list_tasks("owner", self.project.id)[0].acceptance_criteria[0]
+        job = self.coordinator.prepare(
+            "owner", "ws", self.project.id, "T-001", ["main.py"],
+            LocalPythonEngineeringAdapter(self.provider),
+            criterion_command_map={criterion: ["python_unittest"]},
+        )
+        approved = self.coordinator.approve("owner", "ws", job["id"], job["plan_sha256"])
+        observation = {
+            "active_model": "qwen3.5-4b",
+            "free_ram_bytes": 5 * 1024**3,
+            "free_vram_bytes": 5 * 1024**3,
+            "required_free_ram_bytes": 4 * 1024**3 + 512 * 1024**2,
+            "required_free_vram_bytes": 4 * 1024**3,
+        }
+        self.jobs.record_resource_admission("owner", "ws", job["id"], observation)
+        generation, approval_receipt = self.jobs.claim("owner", "ws", job["id"])
+        self.assertEqual(approval_receipt, approved["authorization_sha256"])
+        claimed = self.jobs.get("owner", "ws", job["id"])
+        self.assertEqual(claimed["progress"].get("resource_admission"), observation)
+
+        artifact = ArtifactEntry("main.py", b"def answer():\n    return 42\n")
+        artifact_digest = hashlib.sha256(json.dumps(
+            [(artifact.path, hashlib.sha256(artifact.content).hexdigest())],
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        binding = approved["plan"]["project_binding"]
+        self.jobs.finish(
+            "owner", "ws", job["id"], generation,
+            state="completed",
+            cleanup_confirmed=True,
+            results=[{
+                "command_id": "python_unittest",
+                "exit_code": 0,
+                "cancelled": False,
+                "simulated": False,
+                "stdout": 'JARVIS_TEST_RESULT:{"errors":0,"failures":0,"passed":true,"tests_run":1}\n',
+                "stderr": "",
+                "authorization_sha256": approval_receipt,
+                "source_snapshot_sha256": "e" * 64,
+                "resource_usage": {
+                    "memory_current_bytes": 16 * 1024**2,
+                    "memory_peak_bytes": 24 * 1024**2,
+                    "pids_current": 2,
+                    "cpu_usage_usec": 100_000,
+                },
+                "test_outcome": {
+                    "tests_run": 1,
+                    "failures": 0,
+                    "errors": 0,
+                    "exit_code": 0,
+                    "simulated": False,
+                    "passed": True,
+                    "tested_artifact_sha256": artifact_digest,
+                },
+                "backend_attestation": {
+                    "backend": "m09_restricted_docker",
+                    "image_digest": PINNED_PYTHON_IMAGE.rsplit("@", 1)[1],
+                    "uid": 65532,
+                    "network_mode": "none",
+                    "readonly_root": True,
+                    "cap_drop": ["ALL"],
+                    "no_new_privileges": True,
+                    "bind_mounts": [],
+                    "verification_assets_immutable_observed": True,
+                    "tested_code_snapshot_immutable_observed": True,
+                    "cleanup_verified": True,
+                    "memory_limit_bytes": approved["limits"]["memory_bytes"],
+                    "process_limit": approved["limits"]["process_count"],
+                    "cpu_quota": 1_000_000_000,
+                    "verification_assets_sha256": binding["protected_test_sha256"],
+                    "tested_artifact_sha256": artifact_digest,
+                },
+            }],
+        )
+        self.jobs.store_artifacts("owner", "ws", job["id"], (artifact,), {"main.py"})
+        packet = self.coordinator.verify_completed_job("owner", "ws", job["id"])
+        self.assertTrue(packet["execution_evidence_complete"])
+        self.assertTrue(packet["trusted_project_evidence_recorded"])
+        self.assertIsNotNone(packet["trusted_execution_receipt"])
+        self.assertEqual(packet["resource_admission"], observation)
+
 
 if __name__ == "__main__":
     unittest.main()
