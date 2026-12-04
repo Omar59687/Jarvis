@@ -34,6 +34,21 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _JOB_STATES = frozenset({"planning", "plan_ready", "authorized", "running",
                          "cancelling", "completed", "failed", "cancelled",
                          "interrupted", "quarantined"})
+_SAFE_PLANNING_FAILURE_REASONS = frozenset({
+    "access_denied", "active_task_limit", "coding_capability_denied",
+    "engineering_model_error", "engineering_plan_failed", "engineering_plan_invalid",
+    "engineering_scope_snapshot_mismatch", "planner_model_selection_mismatch",
+    "indexed_source_unavailable", "local_model_unavailable", "project_task_unavailable",
+    "project_repository_unavailable", "project_task_not_actionable",
+    "project_task_already_has_coding_task", "linked_coding_task_job_unavailable",
+    "failed_planning_job_not_recoverable", "linked_coding_task_not_recoverable",
+    "planning_retry_limit_reached",
+    "project_task_revision_stale", "project_task_acceptance_stale",
+    "protected_test_path_rejected", "protected_test_scope_required",
+    "protected_test_snapshot_stale", "protected_test_suite_unavailable",
+    "repository_permission_denied", "repository_snapshot_stale", "repository_unavailable",
+    "task_expired", "task_not_proposable", "task_unavailable",
+})
 
 
 def _now() -> str:
@@ -423,8 +438,21 @@ class EngineeringJobService:
                 raise EngineeringJobError("engineering_job_unavailable")
             return self._payload(row)
 
+    def find_job_for_coding_task(
+        self, principal_id: str, workspace_id: str, coding_task_id: str
+    ) -> dict[str, object] | None:
+        """Read the one durable job already linked to a project task's coding task."""
+        with self.db._connection() as connection:
+            Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+            row = connection.execute(
+                """SELECT * FROM engineering_jobs
+                   WHERE coding_task_id=? AND principal_id=? AND workspace_id=?""",
+                (coding_task_id, principal_id, workspace_id),
+            ).fetchone()
+            return self._payload(row) if row is not None else None
+
     def fail_planning(self, principal_id: str, job_id: str, reason: str) -> None:
-        if reason not in {"local_model_unavailable", "engineering_plan_invalid", "repository_snapshot_stale"}:
+        if reason not in _SAFE_PLANNING_FAILURE_REASONS:
             reason = "engineering_plan_failed"
         with self.db._connection() as connection:
             self.db._begin(connection)
@@ -477,6 +505,117 @@ class EngineeringJobService:
                 ).fetchone()
                 self._event(connection, fresh, "worker_preflight_failed", {"reason": safe_reason})
                 self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+
+    def recover_failed_planning_job(
+        self,
+        principal_id: str,
+        workspace_id: str,
+        job_id: str,
+        *,
+        coding_task_id: str,
+        repository_id: str,
+        base_commit: str,
+        objective: str,
+    ) -> dict[str, object]:
+        """Reuse a failed pre-approval plan job without duplicating its coding task."""
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                row = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=? AND workspace_id=? "
+                    "AND principal_id=? AND coding_task_id=?",
+                    (job_id, workspace_id, principal_id, coding_task_id),
+                ).fetchone()
+                if row is None:
+                    raise EngineeringJobError("failed_planning_job_unavailable")
+                progress = json.loads(row["progress_json"] or "{}")
+                if (
+                    row["state"] != "failed"
+                    or progress.get("phase") != "planning_failed"
+                    or row["plan_json"] is not None
+                    or row["plan_sha256"] is not None
+                    or row["approval_by"] is not None
+                    or row["authorization_sha256"] is not None
+                    or row["authorization_consumed_at"] is not None
+                    or row["cancel_requested"]
+                    or row["cleanup_state"] != "not_started"
+                    or json.loads(row["results_json"] or "[]")
+                    or row["repository_id"] != repository_id
+                    or row["base_commit"] != base_commit
+                    or row["objective"] != objective.strip()
+                ):
+                    raise EngineeringJobError("failed_planning_job_not_recoverable")
+                Database._require_access(connection, principal_id, workspace_id, Permission.READ)
+                repo = connection.execute(
+                    """SELECT r.head_commit,r.index_status FROM developer_repositories r
+                       JOIN approved_roots a ON a.id=r.approved_root_id
+                         AND a.workspace_id=r.workspace_id
+                       WHERE r.id=? AND r.workspace_id=? AND r.revoked_at IS NULL
+                         AND a.revoked_at IS NULL""",
+                    (repository_id, workspace_id),
+                ).fetchone()
+                if (repo is None or repo["head_commit"] != base_commit
+                        or repo["index_status"] != "ready"):
+                    raise EngineeringJobError("repository_snapshot_stale")
+                coding = connection.execute(
+                    "SELECT status,base_commit,repository_id,request_sha256,expires_at FROM coding_tasks "
+                    "WHERE id=? AND workspace_id=? AND principal_id=?",
+                    (coding_task_id, workspace_id, principal_id),
+                ).fetchone()
+                if (coding is None or coding["status"] != "requested"
+                        or coding["base_commit"] != base_commit
+                        or coding["repository_id"] != repository_id
+                        or coding["request_sha256"] != hashlib.sha256(
+                            objective.strip().encode("utf-8")
+                        ).hexdigest()
+                        or datetime.fromisoformat(coding["expires_at"]) <= datetime.now(timezone.utc)):
+                    raise EngineeringJobError("linked_coding_task_not_recoverable")
+                if connection.execute(
+                    "SELECT 1 FROM engineering_job_artifacts WHERE job_id=? LIMIT 1",
+                    (job_id,),
+                ).fetchone() is not None:
+                    raise EngineeringJobError("failed_planning_job_has_artifacts")
+                if not all(
+                    CodingCapabilityPolicy.is_granted_in_connection(
+                        connection, principal_id, workspace_id, repository_id, capability
+                    )
+                    for capability in (
+                        CodingCapability.READ_REPOSITORY_METADATA,
+                        CodingCapability.READ_INDEXED_SOURCE,
+                    )
+                ):
+                    raise AccessDenied("coding_capability_denied")
+                retry_count = progress.get("retry_count", 0)
+                if type(retry_count) is not int or retry_count >= 2:
+                    raise EngineeringJobError("planning_retry_limit_reached")
+                next_progress = {
+                    "phase": "planning_retry",
+                    "percent": 0,
+                    "retry_count": retry_count + 1,
+                    "previous_failure": progress.get("error", "engineering_plan_failed"),
+                }
+                cursor = connection.execute(
+                    """UPDATE engineering_jobs SET state='planning',progress_json=?,
+                       revocation_reason=NULL,updated_at=?
+                       WHERE id=? AND state='failed' AND plan_json IS NULL
+                         AND plan_sha256 IS NULL AND authorization_sha256 IS NULL""",
+                    (_json(next_progress), _now(), job_id),
+                )
+                if cursor.rowcount != 1:
+                    raise EngineeringJobError("failed_planning_job_recovery_race")
+                fresh = connection.execute(
+                    "SELECT * FROM engineering_jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                self._event(connection, fresh, "planning_retry_started", {
+                    "retry_count": str(retry_count + 1),
+                    "previous_failure": str(next_progress["previous_failure"]),
+                })
+                payload = self._payload(fresh)
+                self.db._commit(connection)
+                return payload
             except Exception:
                 self.db._rollback(connection)
                 raise

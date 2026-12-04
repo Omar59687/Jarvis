@@ -245,6 +245,39 @@ class EngineeringJobsHTTPTests(unittest.TestCase):
         )
         self.assertEqual(status, 403)
 
+    def test_coding_capability_denial_keeps_specific_error_code(self):
+        project = self.server.projects.create_project(
+            "alice", "workspace", "Missing-source-grant project",
+            repository_id=self.repository.id,
+        )
+        task = self.server.projects.add_task(
+            "alice", project.id, "T-CAP-1", "Check math source",
+            acceptance_criteria=["The protected test suite passes."],
+        )
+        policy = CodingCapabilityPolicy(self.db)
+        source_grant = next(
+            grant for grant in policy.list_grants("alice", "workspace", self.repository.id)
+            if grant.capability is CodingCapability.READ_INDEXED_SOURCE
+        )
+        policy.revoke("alice", source_grant.id, confirmed=True)
+        status, _, body = self.request(
+            f"{API_PREFIX}/engineering/jobs/from-project-task",
+            method="POST",
+            payload={
+                "project_id": project.id,
+                "task_key": task.task_key,
+                "allowed_paths": ["math.py"],
+                "verification_paths": ["test_math.py"],
+                "execution_preference": "local_only",
+                "model_id": "qwen3.5-4b",
+            },
+            cookie=self.cookie,
+            csrf=self.csrf,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(body)["error"], "coding_capability_denied")
+        self.assertEqual(self.server.engineering_jobs.list("alice", "workspace"), [])
+
     def test_opt_in_worker_manager_route_preserves_approval_and_patch_only_delivery(self):
         import base64
 

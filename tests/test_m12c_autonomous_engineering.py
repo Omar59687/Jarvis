@@ -192,6 +192,43 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
         self.assertEqual(current_task.status, "todo")
         self.assertEqual(current_task.coding_task_id, job["coding_task_id"])
 
+    def test_failed_preapproval_job_is_reused_without_duplicate_task_or_job(self):
+        task = self.task
+        objective = (
+            f"{task.title}\n\n{task.description}\n\nAcceptance criteria:\n"
+            + "\n".join(f"- {criterion}" for criterion in task.acceptance_criteria)
+        )
+        partial = self.jobs.create(
+            "owner", "ws", self.repository.id, self.repository.head_commit, objective
+        )
+        self.projects.link_coding_task(
+            "owner", self.project.id, task.task_key,
+            partial["coding_task_id"], workspace_id="ws",
+        )
+        self.jobs.fail_planning(
+            "owner", partial["id"], "coding_capability_denied"
+        )
+        self.assertEqual(
+            self.jobs.get("owner", "ws", partial["id"])["progress"]["error"],
+            "coding_capability_denied",
+        )
+        recovered = self.coordinator.prepare(
+            "owner", "ws", self.project.id, task.task_key, ["main.py"],
+            LocalPythonEngineeringAdapter(self.provider),
+        )
+        self.assertEqual(recovered["id"], partial["id"])
+        self.assertEqual(recovered["state"], "plan_ready")
+        self.assertEqual(len(self.jobs.list("owner", "ws")), 1)
+        current_task = next(
+            item for item in self.projects.list_tasks("owner", self.project.id)
+            if item.task_key == task.task_key
+        )
+        self.assertEqual(current_task.coding_task_id, partial["coding_task_id"])
+        events = self.jobs.events("owner", "ws", partial["id"])
+        self.assertIn(
+            "planning_retry_started", [item["event"] for item in events]
+        )
+
     def test_trusted_receipt_authenticates_all_bound_evidence(self):
         receipt = TrustedEngineeringExecutionReceipt.issue(
             task_revision="a" * 64,

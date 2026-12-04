@@ -2512,11 +2512,20 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         except EngineeringJobError as exc:
             self._json(409, {"error": str(exc)})
             return
-        except AccessDenied:
-            self._json(403, {"error": "engineering_capability_denied"})
+        except CodingAuthorizationDenied as exc:
+            code = str(exc)
+            if not re.fullmatch(r"[a-zA-Z0-9_]{1,80}", code):
+                code = "coding_authorization_denied"
+            self._json(403, {"error": code})
             return
-        except CodingAuthorizationDenied:
-            self._json(403, {"error": "repository_permission_denied"})
+        except AccessDenied as exc:
+            detail = str(exc)
+            error_code = {
+                "workspace access denied": "workspace_access_denied",
+                "project_unavailable": "project_unavailable",
+                "repository unavailable": "repository_unavailable",
+            }.get(detail, "access_denied")
+            self._json(403, {"error": error_code})
             return
         except StaleRepository:
             self._json(409, {"error": "repository_snapshot_stale"})

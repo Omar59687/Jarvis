@@ -14,7 +14,7 @@ import re
 import secrets
 from typing import Any
 
-from .coding_agents import AgentTaskInput, IndexedSourceInput
+from .coding_agents import AgentTaskInput, CodingAuthorizationDenied, IndexedSourceInput
 from .engineering_jobs import EngineeringJobError, EngineeringJobService
 from .docker_execution import PINNED_PYTHON_IMAGE
 from .intelligence_router import (
@@ -26,6 +26,7 @@ from .model_lifecycle import ResourceSnapshot
 from .project_intelligence import ProjectIntelligenceService, TrustedExecutionVerifier
 from .python_engineering import (
     DEFAULT_ENGINEERING_MODEL,
+    EngineeringModelError,
     LocalPythonEngineeringAdapter,
 )
 from .storage import AccessDenied, Database
@@ -371,8 +372,6 @@ class ProjectTaskEngineeringCoordinator:
             raise EngineeringJobError("project_task_unavailable")
         if task.status in {"completed", "cancelled"}:
             raise EngineeringJobError("project_task_not_actionable")
-        if task.coding_task_id is not None:
-            raise EngineeringJobError("project_task_already_has_coding_task")
         if not project.repository_id:
             raise EngineeringJobError("project_repository_unavailable")
         if type(allowed_paths) not in (list, tuple) or not 1 <= len(allowed_paths) <= 50:
@@ -409,16 +408,34 @@ class ProjectTaskEngineeringCoordinator:
         if (repository is None or repository.index_status != "ready"
                 or not repository.head_commit):
             raise EngineeringJobError("repository_snapshot_stale")
-        job = self.jobs.create(
-            principal_id, workspace_id, repository.id, repository.head_commit,
+        objective = (
             f"{task.title}\n\n{task.description}\n\nAcceptance criteria:\n"
-            + "\n".join(f"- {criterion}" for criterion in task.acceptance_criteria),
+            + "\n".join(f"- {criterion}" for criterion in task.acceptance_criteria)
         )
-        try:
-            self.projects.link_coding_task(
-                principal_id, project_id, task_key, str(job["coding_task_id"]),
-                workspace_id=workspace_id,
+        reused_failed_job = task.coding_task_id is not None
+        if reused_failed_job:
+            partial = self.jobs.find_job_for_coding_task(
+                principal_id, workspace_id, task.coding_task_id
             )
+            if partial is None:
+                raise EngineeringJobError("linked_coding_task_job_unavailable")
+            job = self.jobs.recover_failed_planning_job(
+                principal_id, workspace_id, partial["id"],
+                coding_task_id=task.coding_task_id,
+                repository_id=repository.id,
+                base_commit=repository.head_commit,
+                objective=objective,
+            )
+        else:
+            job = self.jobs.create(
+                principal_id, workspace_id, repository.id, repository.head_commit, objective
+            )
+        try:
+            if not reused_failed_job:
+                self.projects.link_coding_task(
+                    principal_id, project_id, task_key, str(job["coding_task_id"]),
+                    workspace_id=workspace_id,
+                )
             coding_task = self.jobs.tasks.get_task(principal_id, job["coding_task_id"])
             if verification_paths is None:
                 with self.db._connection() as connection:
@@ -510,9 +527,25 @@ class ProjectTaskEngineeringCoordinator:
                 "project_binding": binding,
             })
             return saved
-        except Exception:
+        except Exception as exc:
             try:
-                self.jobs.fail_planning(principal_id, job["id"], "engineering_plan_failed")
+                if isinstance(exc, CodingAuthorizationDenied):
+                    failure_code = str(exc)
+                elif isinstance(exc, AccessDenied):
+                    failure_code = "access_denied"
+                elif isinstance(exc, EngineeringModelError):
+                    failure_code = (
+                        "local_model_unavailable"
+                        if str(exc) == "local_model_unavailable"
+                        else "engineering_model_error"
+                    )
+                elif isinstance(exc, EngineeringJobError):
+                    failure_code = str(exc)
+                elif isinstance(exc, ValueError):
+                    failure_code = "engineering_plan_invalid"
+                else:
+                    failure_code = "engineering_plan_failed"
+                self.jobs.fail_planning(principal_id, job["id"], failure_code)
             except Exception:
                 pass
             raise
