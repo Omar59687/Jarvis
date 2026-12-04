@@ -76,9 +76,17 @@ the acceptance. Failures produce bounded sanitized diagnostics; the prior
 acceptance database is not opened or modified. This verifies planning only and
 does not start Qwen, Docker, or execution.
 
-The real Qwen/Docker flow remains deferred below. The legacy live launcher
-still requires dashboard interaction and explicit local executable/model paths;
-this automated runner does not claim live acceptance.
+### Automated real local acceptance (Prepared; Not Run)
+
+When the owner explicitly approves a live acceptance session (and Docker Desktop Linux is already running with the cached M09 image and sufficient RAM/VRAM headroom), run this single command from the repository root in PowerShell:
+
+```powershell
+.\scripts\run_m12c_acceptance.ps1 -Mode real
+```
+
+This mode is strictly separated from the default deterministic mode (`.\scripts\run_m12c_acceptance.ps1`) and uses its own isolated state directory (`eval/.m12c-acceptance-real/`). It reuses the verified `llama.cpp` `b12843` runtime and pinned `Qwen3.5-4B-Q4_K_M.gguf` model defaults, runs the fail-closed RAM/VRAM/Docker/image preflight checks, starts the bounded `llama-server` router with `--no-models-autoload`, prepares the isolated database/principal/repository/project/task automatically without dashboard navigation or manual ID entry, generates the plan with live `qwen3.5-4b`, prints the exact commit-pinned plan for interactive `APPROVE` confirmation, executes the approved implementation through Jarvis in Docker with bounded repair, collects independent verification evidence, resource measurements, and the final unified diff into `eval/.m12c-acceptance-real/evidence.json`, and cleans up only the `llama-server` process, owned model residency, and task-labeled Docker containers it started.
+
+The legacy interactive dashboard launcher (`scripts/start_m12c_live_acceptance.ps1`) remains available below for manual inspection if needed.
 
 This is the single synthetic test-only scenario. The source has a realistic
 percentage-vs-currency discount defect at
