@@ -437,7 +437,9 @@ class RestrictedDockerBackend:
                 self._cli(["start", container_id], timeout=30, output_limit=4096)
                 self._import_archive(container_id, workspace_archive)
                 if verification_archive is not None:
-                    self._import_archive(container_id, verification_archive, read_only=True)
+                    self._import_archive(
+                        container_id, verification_archive, readonly_root="/verification"
+                    )
                 else:
                     self._cli([
                         "exec", "--user", "0:0", container_id,

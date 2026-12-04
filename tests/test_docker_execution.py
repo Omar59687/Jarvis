@@ -385,6 +385,72 @@ class DockerBackendUnitTests(unittest.TestCase):
                 ):
                     case.setUp()
 
+    def test_start_imports_protected_verification_archive_into_readonly_verification_root(self):
+        task_id = "verification-import-task"
+        limits = ResourceLimits()
+        task = AgentTaskInput(
+            task_id, "synthetic", "synthetic-repo", "a" * 40,
+            "Verify read-only verification archive import.",
+            {"execution_enabled": True, "process_execution_enabled": True},
+            (_source("src/discounts.py", "def f(): return 1\n"),),
+            60, 10, 65536, 65536,
+            ("src/discounts.py",),
+            (_source("verification/test_discounts.py", "import unittest\n"),),
+        )
+        backend = RestrictedDockerBackend(PINNED_PYTHON_IMAGE, enabled=True)
+        container_id = "c" * 64
+        task_label = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+        inspect_payload = json.dumps([{
+            "Config": {
+                "User": "65532:65532",
+                "Labels": {
+                    "com.jarvis.m09.owner": "jarvis",
+                    "com.jarvis.m09.task": task_label,
+                },
+            },
+            "Mounts": [],
+            "HostConfig": {
+                "NetworkMode": "none",
+                "ReadonlyRootfs": True,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "Memory": limits.memory_bytes,
+                "PidsLimit": limits.process_count,
+                "NanoCpus": 1_000_000_000,
+                "Tmpfs": {
+                    "/workspace": f"rw,nosuid,nodev,noexec,size={limits.writable_bytes},uid=65532,gid=65532,mode=700",
+                    "/tmp": "rw,nosuid,nodev,noexec,size=16777216,uid=65532,gid=65532,mode=700",
+                    "/verification": "rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
+                    "/verification-code": "rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
+                },
+            },
+        }]).encode("utf-8")
+        cli_calls: list[list[str]] = []
+
+        def fake_cli(args, **_kwargs):
+            cli_calls.append(list(args))
+            if args[:2] == ["image", "inspect"]:
+                return json.dumps([PINNED_PYTHON_IMAGE]).encode("utf-8")
+            if args[0] == "create":
+                return (container_id + "\n").encode("utf-8")
+            if args[0] == "inspect":
+                return inspect_payload
+            return b""
+
+        with patch.object(backend, "_cli", side_effect=fake_cli):
+            report = backend.start(task, limits)
+
+        self.assertEqual(report.container_id, container_id)
+        self.assertIsNotNone(backend.execution_attestation)
+        self.assertTrue(backend.execution_attestation["verification_assets_immutable_observed"])
+        verification_imports = [
+            call for call in cli_calls
+            if call[:2] == ["exec", "-i"] and "--workdir" in call and call[call.index("--workdir") + 1] == "/verification"
+        ]
+        self.assertEqual(len(verification_imports), 1)
+        self.assertIn("--user", verification_imports[0])
+        self.assertEqual(verification_imports[0][verification_imports[0].index("--user") + 1], "0:0")
+
 
 class ArtifactArchiveValidationTests(unittest.TestCase):
     def test_hostile_archive_member_types_and_traversal_are_rejected(self):
