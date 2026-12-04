@@ -25,8 +25,13 @@ OPTIONAL_ENGINEERING_MODELS = frozenset({
 })
 ENGINEERING_MODELS = frozenset({DEFAULT_ENGINEERING_MODEL, *OPTIONAL_ENGINEERING_MODELS})
 MAX_ENGINEERING_OUTPUT_CHARS = 1_000_000
-MAX_ENGINEERING_STEPS = 12
-MAX_ENGINEERING_STEP_CHARS = 1000
+MAX_ENGINEERING_SUMMARY_CHARS = 1000
+MAX_ENGINEERING_STEPS = 8
+MAX_ENGINEERING_STEP_CHARS = 500
+MAX_ENGINEERING_RISKS = 8
+MAX_ENGINEERING_RISK_CHARS = 500
+MAX_ENGINEERING_TEST_TARGETS = 8
+MAX_ENGINEERING_TEST_TARGET_CHARS = 200
 HARD_MAX_ENGINEERING_ATTEMPTS = 3
 SAFE_PLANNING_MODEL_ERROR_CODES = frozenset({
     "local_model_unavailable",
@@ -61,12 +66,12 @@ ENGINEERING_PLAN_RESPONSE_FORMAT: dict[str, Any] = {
                 "risks": {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},
-                    "maxItems": 8,
+                    "maxItems": MAX_ENGINEERING_RISKS,
                 },
                 "test_targets": {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},
-                    "maxItems": 12,
+                    "maxItems": MAX_ENGINEERING_TEST_TARGETS,
                 },
             },
             "required": ["summary", "steps", "risks", "test_targets"],
@@ -267,14 +272,17 @@ class LocalPythonEngineeringAdapter:
                     repair_feedback=feedback,
                     response_format=ENGINEERING_PLAN_RESPONSE_FORMAT,
                 ), {"summary", "steps", "risks", "test_targets"})
-                summary = _bounded_text(value["summary"], 1200, "plan_summary_invalid")
+                summary = _bounded_text(value["summary"], MAX_ENGINEERING_SUMMARY_CHARS, "plan_summary_invalid")
                 parsed: dict[str, tuple[str, ...]] = {}
-                for key, limit in (("steps", MAX_ENGINEERING_STEPS),
-                                   ("risks", 8), ("test_targets", 12)):
+                for key, count_limit, char_limit in (
+                    ("steps", MAX_ENGINEERING_STEPS, MAX_ENGINEERING_STEP_CHARS),
+                    ("risks", MAX_ENGINEERING_RISKS, MAX_ENGINEERING_RISK_CHARS),
+                    ("test_targets", MAX_ENGINEERING_TEST_TARGETS, MAX_ENGINEERING_TEST_TARGET_CHARS),
+                ):
                     values = value[key]
-                    if type(values) is not list or len(values) > limit:
+                    if type(values) is not list or len(values) > count_limit:
                         raise EngineeringModelError("plan_list_invalid")
-                    parsed[key] = tuple(_bounded_text(item, MAX_ENGINEERING_STEP_CHARS,
+                    parsed[key] = tuple(_bounded_text(item, char_limit,
                                                       "plan_item_invalid") for item in values)
                 if not parsed["steps"]:
                     raise EngineeringModelError("plan_steps_missing")
@@ -292,7 +300,7 @@ class LocalPythonEngineeringAdapter:
                 feedback = (
                     f"Previous response failed deterministic validation ({safe_code}); "
                     'return one JSON object matching exact schema {"summary":string,"steps":[string],"risks":[string],"test_targets":[string]} '
-                    "with summary<=1200 chars, 1..12 steps, <=8 risks, <=12 test_targets, and each item<=1000 chars."
+                    "with summary<=1000 chars, 1..8 steps (<=500 chars each), <=8 risks (<=500 chars each), and <=8 test_targets (<=200 chars each)."
                 )
         assert last_err is not None
         raise last_err

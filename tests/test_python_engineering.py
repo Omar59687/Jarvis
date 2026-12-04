@@ -142,5 +142,36 @@ class LocalPythonEngineeringAdapterTests(unittest.TestCase):
         self.assertFalse(rf["json_schema"]["schema"]["additionalProperties"])
 
 
+    def test_plan_enforces_save_plan_bounds_and_retries_oversized_fields(self):
+        provider = FakeProvider(
+            json.dumps({
+                "summary": "Valid summary",
+                "steps": [f"Step {i}" for i in range(9)],
+                "risks": [],
+                "test_targets": ["tests/test_example.py"],
+            }),
+            json.dumps({
+                "summary": "Valid summary",
+                "steps": ["Step 1"],
+                "risks": [],
+                "test_targets": ["t" * 201],
+            }),
+            json.dumps({
+                "summary": "Valid summary",
+                "steps": ["Inspect normalize", "Add regression test"],
+                "risks": ["Preserve non-empty input handling"],
+                "test_targets": ["tests/test_example.py"],
+            }),
+        )
+        plan = LocalPythonEngineeringAdapter(provider, max_attempts=3).plan(task_input())
+        self.assertEqual(len(provider.prompts), 3)
+        self.assertIn("plan_list_invalid", provider.prompts[1])
+        self.assertIn("plan_item_invalid", provider.prompts[2])
+        self.assertLessEqual(len(plan.summary), 1000)
+        self.assertLessEqual(len(plan.steps), 8)
+        self.assertTrue(all(len(s) <= 500 for s in plan.steps))
+        self.assertTrue(all(len(t) <= 200 for t in plan.test_targets))
+
+
 if __name__ == "__main__":
     unittest.main()
