@@ -10,9 +10,13 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $RepoRoot
 $LlamaProcess = $null
+$LlamaProcessStarted = $false
 $PresetPath = Join-Path $env:TEMP ("jarvis-m12c-qwen-" + [guid]::NewGuid().ToString("N") + ".ini")
 $LlamaStdout = Join-Path $env:TEMP ("jarvis-m12c-llama-" + [guid]::NewGuid().ToString("N") + ".out.log")
 $LlamaStderr = Join-Path $env:TEMP ("jarvis-m12c-llama-" + [guid]::NewGuid().ToString("N") + ".err.log")
+$LlamaStdoutTask = $null
+$LlamaStderrTask = $null
+$LlamaLogsSaved = $false
 
 function Quote-WindowsArgument([string]$Value) {
     return '"' + $Value.Replace('"', '\"') + '"'
@@ -60,6 +64,43 @@ function Invoke-NativeCapture {
         Remove-Item -LiteralPath $stdoutPath -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $stderrPath -Force -ErrorAction SilentlyContinue
     }
+}
+
+function Save-LlamaDiagnostics {
+    if (-not $LlamaProcess -or $LlamaLogsSaved) { return }
+    if ($LlamaProcessStarted -and -not $LlamaProcess.HasExited) {
+        $LlamaProcess.Kill()
+        if (-not $LlamaProcess.WaitForExit(10000)) {
+            throw "could_not_stop_diagnostic_llama_server"
+        }
+    }
+    $LlamaProcess.Refresh()
+    $stdout = if ($LlamaProcessStarted -and $LlamaStdoutTask) { $LlamaStdoutTask.Result } else { "" }
+    $stderr = if ($LlamaProcessStarted -and $LlamaStderrTask) { $LlamaStderrTask.Result } else { "" }
+    [System.IO.File]::WriteAllText($LlamaStdout, $stdout, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($LlamaStderr, $stderr, [System.Text.UTF8Encoding]::new($false))
+    $script:LlamaLogsSaved = $true
+}
+
+function Write-SanitizedLlamaFailure([string]$Reason) {
+    Save-LlamaDiagnostics
+    $exitCode = if ($LlamaProcessStarted) { [string]$LlamaProcess.ExitCode } else { "not_started" }
+    Write-Host "LLAMA_STARTUP_FAILURE=$Reason"
+    Write-Host "LLAMA_PROCESS_EXIT_CODE=$exitCode"
+    Write-Host "LLAMA_STDOUT_LOG=$LlamaStdout"
+    Write-Host "LLAMA_STDERR_LOG=$LlamaStderr"
+    $raw = ""
+    if (Test-Path -LiteralPath $LlamaStderr) {
+        $raw += [System.IO.File]::ReadAllText($LlamaStderr)
+    }
+    if (Test-Path -LiteralPath $LlamaStdout) {
+        $raw += "`n" + [System.IO.File]::ReadAllText($LlamaStdout)
+    }
+    $safe = $raw.Replace($QwenModelPath, "<QWEN_MODEL_PATH>").Replace($PresetPath, "<PRESET_PATH>")
+    if ($safe.Length -gt 4000) { $safe = $safe.Substring(0, 4000) }
+    if (-not $safe.Trim()) { $safe = "<no startup text captured; inspect the preserved log files>" }
+    Write-Host "SANITIZED_LLAMA_STARTUP_OUTPUT:"
+    Write-Host $safe
 }
 
 try {
@@ -143,12 +184,83 @@ try {
         -Arguments @("-3.14", "-c", $RenderArgs, $PresetPath) -UnquotedFirstArgument
     $LlamaArgsJson = $ArgsResult.StdOut.Trim()
     if ($ArgsResult.ExitCode -ne 0 -or -not $LlamaArgsJson) { throw "Could not render bounded llama-server arguments" }
-    $LlamaArgs = @($LlamaArgsJson | ConvertFrom-Json)
+    $ParsedLlamaArgs = ConvertFrom-Json -InputObject $LlamaArgsJson
+    if ($ParsedLlamaArgs -isnot [System.Array]) {
+        throw "llama-server argument profile did not produce an argument array"
+    }
+    # Windows PowerShell 5.1 emits a top-level JSON array as one nested
+    # System.Object[] pipeline object. Cast explicitly to flatten its elements.
+    $LlamaArgs = [string[]]$ParsedLlamaArgs
+    # ConvertFrom-Json in Windows PowerShell 5.1 can return a top-level JSON
+    # array as one nested pipeline object; the explicit string[] cast above
+    # flattens it before each individual argument is quoted for ProcessStartInfo.
     $LlamaArguments = (($LlamaArgs | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join " ")
-    $LlamaProcess = Start-Process -FilePath $LlamaServerExe -ArgumentList $LlamaArguments `
-        -PassThru -NoNewWindow -RedirectStandardOutput $LlamaStdout -RedirectStandardError $LlamaStderr
-    Start-Sleep -Seconds 2
-    if ($LlamaProcess.HasExited) { throw "llama-server exited during startup; inspect its temporary logs" }
+    $LlamaStartInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $LlamaStartInfo.FileName = $LlamaServerExe
+    $LlamaStartInfo.Arguments = $LlamaArguments
+    $LlamaStartInfo.UseShellExecute = $false
+    $LlamaStartInfo.CreateNoWindow = $true
+    $LlamaStartInfo.RedirectStandardOutput = $true
+    $LlamaStartInfo.RedirectStandardError = $true
+    $LlamaProcess = New-Object System.Diagnostics.Process
+    $LlamaProcess.StartInfo = $LlamaStartInfo
+    if (-not $LlamaProcess.Start()) {
+        Write-SanitizedLlamaFailure "process_start_returned_false"
+        throw "llama-server process did not start"
+    }
+    $LlamaProcessStarted = $true
+    $LlamaStdoutTask = $LlamaProcess.StandardOutput.ReadToEndAsync()
+    $LlamaStderrTask = $LlamaProcess.StandardError.ReadToEndAsync()
+
+    $RouterReady = $false
+    $RouterFailure = $null
+    $RouterDeadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ([DateTime]::UtcNow -lt $RouterDeadline -and -not $RouterReady) {
+        if ($LlamaProcess.HasExited) {
+            $LlamaProcess.WaitForExit()
+            Write-SanitizedLlamaFailure "process_exited_before_router_ready"
+            throw "llama-server exited before router readiness"
+        }
+        try {
+            $catalog = Invoke-RestMethod -Uri "http://127.0.0.1:1236/models" -TimeoutSec 2
+            if ($catalog.data -is [array]) {
+                $modelStatuses = @($catalog.data | ForEach-Object {
+                    $statusValue = $_.status.value
+                    if ($null -eq $statusValue) { $statusValue = [string]$_.status }
+                    [string]$statusValue
+                })
+                $qwenEntry = $catalog.data | Where-Object { $_.id -eq "qwen3.5-4b" } | Select-Object -First 1
+                $qwenState = $null
+                if ($qwenEntry) {
+                    $qwenState = $qwenEntry.status.value
+                    if ($null -eq $qwenState) { $qwenState = [string]$qwenEntry.status }
+                }
+                $nonUnloadedCount = @($modelStatuses | Where-Object { $_ -ne "unloaded" }).Count
+                if ($qwenEntry -and $qwenState -eq "unloaded" -and
+                        $modelStatuses.Count -gt 0 -and $nonUnloadedCount -eq 0) {
+                    $RouterReady = $true
+                } elseif ($qwenEntry -and $qwenState -ne "unloaded") {
+                    $RouterFailure = "qwen_model_state_not_unloaded:$qwenState"
+                    break
+                }
+            }
+        } catch {
+            # Startup may need several short readiness requests; final failure
+            # details are captured from the process streams below.
+        }
+        if (-not $RouterReady) { Start-Sleep -Milliseconds 200 }
+    }
+    if (-not $RouterReady) {
+        $failureReason = if ($RouterFailure) { $RouterFailure } else { "router_readiness_timeout" }
+        Write-SanitizedLlamaFailure $failureReason
+        throw "llama-server router failed readiness without loading any model"
+    }
+    Write-Host "LLAMA_ROUTER_READY=True"
+    Write-Host "LLAMA_MODEL=qwen3.5-4b"
+    Write-Host "LLAMA_MODEL_STATE=unloaded"
+    Write-Host "LLAMA_WEIGHTS_LOADED=False"
+    Write-Host "LLAMA_STDOUT_LOG=$LlamaStdout"
+    Write-Host "LLAMA_STDERR_LOG=$LlamaStderr"
 
     Write-Host "Preflight passed. Qwen remains no-autoload until Jarvis receives the plan request."
     Write-Host "Open http://127.0.0.1:$JarvisPort/ after Jarvis prints its one-use pairing code."
@@ -177,16 +289,17 @@ try {
     }
 }
 finally {
-    if ($LlamaProcess -and -not $LlamaProcess.HasExited) {
-        Stop-Process -Id $LlamaProcess.Id -Force
+    if ($LlamaProcess -and $LlamaProcessStarted) {
+        if (-not $LlamaProcess.HasExited) {
+            $LlamaProcess.Kill()
+            $LlamaProcess.WaitForExit(10000) | Out-Null
+        }
+        if (-not $LlamaLogsSaved) {
+            Save-LlamaDiagnostics
+        }
     }
     if (Test-Path -LiteralPath $PresetPath) {
         Remove-Item -LiteralPath $PresetPath -Force
-    }
-    foreach ($log in @($LlamaStdout, $LlamaStderr)) {
-        if (Test-Path -LiteralPath $log) {
-            Remove-Item -LiteralPath $log -Force
-        }
     }
     Pop-Location
 }
