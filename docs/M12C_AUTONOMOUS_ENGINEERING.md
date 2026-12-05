@@ -1,6 +1,6 @@
 # M12-C — Local-First Autonomous Software Engineering
 
-**Status:** Implementation foundation in progress on `feature/m12-c-autonomous-engineering`. No local model or Docker acceptance was run in this implementation session. Production execution remains disabled.
+**Status:** Scoped real local acceptance **PASSED** at implementation commit `950cb176a96e0ab3bbd3fe8ff2ed3974195d2f88` (evidence: `eval/.m12c-acceptance-real-5/evidence.json`). This closes the M12-C synthetic real-acceptance gate only. Production execution remains disabled.
 
 **Preserved gates:** Normal M09 execution remains HTTP 423; M11-A workflow diagnosis remains HTTP 503; M12-B external delegation remains default-off; production GitHub remains read-only. The explicit M12-C live-acceptance switch is restricted to the pinned synthetic Qwen/test/source/command/resource scope below and is not production activation.
 
@@ -26,7 +26,7 @@ The router is constrained to local providers. External preference is rejected, a
 
 - Reuses M12-A requirements, acceptance criteria, repository identity, and revision-bound project tasks.
 - Reuses M09 commit-pinned indexed source, persisted plan, exact human approval, one-use authorization, worker generations, command allowlist, bounded resources, cancellation, permission revocation, restart fencing/quarantine, artifact validation, and dashboard progress/results.
-- Engineering stage, test results, bounded repair-attempt progress, resource admission, and M09 cgroup memory/CPU/process samples are persisted through existing job progress/results. The code now reports actual usage when available; **no live usage was measured in this session**.
+- Engineering stage, test results, bounded repair-attempt progress, resource admission, and M09 cgroup memory/CPU/process samples are persisted through existing job progress/results. The scoped real acceptance measured cgroup usage; see [Real acceptance closure](#real-acceptance-closure).
 - Project-bound plans require an explicit writable path list. Test/verification files are kept out of planning and repair model context; only their commit-pinned digests and count are bound into the approved plan. Failure details from protected tests are withheld from the model. The Docker backend stages protected tests in root-owned read-only `/verification` and a post-implementation copy of the approved writable source artifact set in root-owned read-only `/verification-code`; tests run against that exact immutable copy.
 - `AgentTaskInput.writable_paths` is included in authorization snapshot hashing; model proposal validation, backend changes, and exported artifacts are restricted to that list.
 - The Docker backend uses `/workspace` for approved code edits, `/verification` for immutable tests, and `/verification-code` for an immutable snapshot of the implementation under test. It rejects zero-test discovery and a final artifact digest that differs from the tested snapshot. This code change is **not yet verified by a live Docker canary**.
@@ -56,7 +56,42 @@ The router is constrained to local providers. External preference is rejected, a
 | Local-only without external providers | Router and synthetic tests; external routing explicitly rejected. |
 | GitHub delivery approval | Mock-only adapter tests; production writes fail closed. |
 
-## Owner-Run Live Acceptance (Prepared; Not Run)
+## Real Acceptance Closure
+
+**Implemented evidence:** The owner-run real local acceptance completed with overall `PASS`. The run was bound to base commit `950cb176a96e0ab3bbd3fe8ff2ed3974195d2f88`, used provider `llamacpp` and real `qwen3.5-4b` inference, and completed one project/task-bound job. The plan was approved against its recorded digest; execution evidence is marked complete and has provenance `trusted_restricted_execution_observation`.
+
+The generated, validated diff was exactly one file:
+
+```diff
+--- a/examples/m12c_live_acceptance/src/discounts.py
++++ b/examples/m12c_live_acceptance/src/discounts.py
+@@ -9,4 +9,4 @@
+     if price < 0 or percent < 0 or percent > 100:
+         raise ValueError("price or percent is outside the supported range")
+
+-    return (price - percent).quantize(Decimal("0.01"))
++    return (price - price * (percent / Decimal("100"))).quantize(Decimal("0.01"))
+```
+
+The first fixed `python_unittest` command exited `1`, triggering autonomous failure analysis and repair; the second exited `0`. Independent protected verification recorded **3 tests, 0 failures, 0 errors**, against the exact tested artifact digest. The final job state was `completed`. The evidence records `trusted_project_evidence_recorded=true`, a verified criterion result, and complete execution evidence. It also explicitly records `trusted_completion=false`: no M12-A task auto-completion or general completion authority is established.
+
+Measured resource evidence:
+
+| Measurement | Recorded value |
+|---|---:|
+| Admission free RAM / required | 4,970,852,352 / 4,831,838,208 bytes |
+| Admission free VRAM / required | 4,625,268,736 / 4,294,967,296 bytes |
+| Host RAM free before / after | 8,185,880,576 / 2,715,156,480 bytes |
+| Host VRAM free before / after | 7,760,510,976 / 4,625,268,736 bytes |
+| Container peak memory / configured cap | 37,244,928 / 536,870,912 bytes |
+| Container peak processes / configured cap | 2 / 32 |
+| Command limits | 60 CPU seconds; 120 wall seconds; 64 MiB writable; 256 KiB output |
+
+The evidence reports clean cleanup and zero remaining owned containers. These measurements describe this one acceptance run and are not general capacity or performance guarantees. The evidence file, its accompanying local acceptance data, and evaluation holdouts are preserved locally and are not part of this documentation commit.
+
+**Scope of closure:** This run demonstrates the pinned synthetic scenario only. It does not authorize production execution, broaden the live-acceptance allowlist, or prove restart/revocation/resource-pressure behavior beyond the evidence already described in their respective tests. Existing gates remain: normal M09 execution HTTP 423; M11-A workflow diagnosis HTTP 503; M12-B external delegation default-off; production GitHub read-only; no automatic task completion, merge, or deployment. Independent security review and all applicable M09 production gates remain required. M12-D is not started by this closure.
+
+## Owner-Run Live Acceptance Procedure (Historical)
 
 ### Automated deterministic acceptance setup
 
@@ -76,7 +111,7 @@ the acceptance. Failures produce bounded sanitized diagnostics; the prior
 acceptance database is not opened or modified. This verifies planning only and
 does not start Qwen, Docker, or execution.
 
-### Automated real local acceptance (Prepared; Not Run)
+### Automated real local acceptance (Completed; do not repeat for this closure)
 
 When the owner explicitly approves a live acceptance session (and Docker Desktop Linux is already running with the cached M09 image and sufficient RAM/VRAM headroom), run this single command from the repository root in PowerShell:
 
