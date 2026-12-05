@@ -5,3 +5,7 @@ examples/m12c_live_acceptance/src/discounts.py -text
 verification/__init__.py -text
 verification/m12c_live_acceptance/__init__.py -text
 verification/m12c_live_acceptance/test_discounts.py -text
+# Keep bundled Bash launchers LF-only so Git Bash can parse them on Windows.
+.agents/skills/playwright/scripts/playwright_cli.sh -text
+.agents/skills/impeccable/scripts/impeccable -text
+.agents/skills/systematic-debugging/find-polluter.sh -text
