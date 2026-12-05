@@ -1385,6 +1385,60 @@ class ProjectIntelligenceService:
                 raise
         return self._task_from_row(row)
 
+    def link_coding_task(
+        self,
+        actor_id: str,
+        project_id: str,
+        task_key: str,
+        coding_task_id: str,
+        *,
+        workspace_id: str | None = None,
+    ) -> ProjectTask:
+        """Link the canonical project task to its single M09 coding task."""
+        task_key = _validate_key(task_key, "task key")
+        if not isinstance(coding_task_id, str) or not re.fullmatch(r"[0-9a-f]{32}", coding_task_id):
+            raise ProjectIntelligenceError("coding_task_id_invalid")
+        now = _now()
+        with self.db._connection() as connection:
+            self.db._begin(connection)
+            try:
+                project = self._require_project(
+                    connection, actor_id, project_id, write=True, workspace_id=workspace_id
+                )
+                row = connection.execute(
+                    "SELECT * FROM project_tasks WHERE project_id=? AND task_key=?",
+                    (project.id, task_key),
+                ).fetchone()
+                if row is None:
+                    raise ProjectIntelligenceError(f"task {task_key!r} not found")
+                coding = connection.execute(
+                    "SELECT repository_id,base_commit FROM coding_tasks "
+                    "WHERE id=? AND workspace_id=? AND principal_id=?",
+                    (coding_task_id, project.workspace_id, actor_id),
+                ).fetchone()
+                if (coding is None or coding["repository_id"] != project.repository_id):
+                    raise ProjectConflictError("coding_task_project_repository_mismatch")
+                if row["coding_task_id"] not in (None, coding_task_id):
+                    raise ProjectConflictError("project_task_already_linked_to_coding_task")
+                connection.execute(
+                    "UPDATE project_tasks SET coding_task_id=?,updated_at=? WHERE id=?",
+                    (coding_task_id, now, row["id"]),
+                )
+                self.db._insert_audit(
+                    connection, project.workspace_id, actor_id,
+                    "project.task_coding_execution_linked", "project_task", row["id"],
+                    {"task_key": task_key, "coding_task_id": coding_task_id,
+                     "base_commit": coding["base_commit"]},
+                )
+                updated = connection.execute(
+                    "SELECT * FROM project_tasks WHERE id=?", (row["id"],)
+                ).fetchone()
+                self.db._commit(connection)
+            except Exception:
+                self.db._rollback(connection)
+                raise
+        return self._task_from_row(updated)
+
     @staticmethod
     def _normalize_source_refs(refs: Sequence[dict[str, Any]] | None) -> tuple[dict[str, Any], ...]:
         if not refs:
@@ -1562,6 +1616,7 @@ class ProjectIntelligenceService:
         acceptance_criteria: Sequence[str] | None = None,
         commit_sha: str | None = None,
         artifact_sha256: str | None = None,
+        execution_evidence: dict[str, Any] | None = None,
         reference: str | None = None,
         workspace_id: str | None = None,
     ) -> ProjectTask:
@@ -1599,6 +1654,55 @@ class ProjectIntelligenceService:
             if not isinstance(artifact_sha256, str) or not _SHA256_RE.match(artifact_sha256.strip().lower()):
                 raise ProjectIntelligenceError("artifact_sha256 must be a 64 character hex SHA-256 digest")
             clean_artifact = artifact_sha256.strip().lower()
+        clean_execution_evidence = None
+        if execution_evidence is not None:
+            required = {
+                "repository_id", "base_commit", "approved_plan_sha256",
+                "authorization_sha256", "source_snapshot_sha256",
+                "artifact_set_sha256", "protected_test_sha256",
+                "resource_admission",
+                "command_identity_sha256", "test_results_sha256",
+                "execution_attestation_sha256", "test_outcomes",
+            }
+            if (type(execution_evidence) is not dict
+                    or set(execution_evidence) != required
+                    or not isinstance(execution_evidence.get("repository_id"), str)
+                    or not _COMMIT_REF_RE.fullmatch(
+                        str(execution_evidence.get("base_commit") or "")
+                    )
+                    or any(
+                        not isinstance(execution_evidence.get(key), str)
+                        or not _SHA256_RE.fullmatch(execution_evidence[key])
+                        for key in required - {
+                            "repository_id", "base_commit", "test_outcomes",
+                            "resource_admission",
+                        }
+                    )
+                    or type(execution_evidence.get("test_outcomes")) is not list
+                    or not execution_evidence["test_outcomes"]
+                    or type(execution_evidence.get("resource_admission")) is not dict
+                    or execution_evidence["resource_admission"].get("active_model") != "qwen3.5-4b"
+                    or type(execution_evidence["resource_admission"].get("free_ram_bytes")) is not int
+                    or execution_evidence["resource_admission"]["free_ram_bytes"] < 4 * 1024**3 + 512 * 1024**2
+                    or type(execution_evidence["resource_admission"].get("free_vram_bytes")) is not int
+                    or execution_evidence["resource_admission"]["free_vram_bytes"] < 4 * 1024**3
+                    or any(
+                        type(item) is not dict
+                        or item.get("passed") is not True
+                        or item.get("simulated") is not False
+                        or type(item.get("tests_run")) is not int
+                        or item["tests_run"] <= 0
+                        or item.get("tested_artifact_sha256")
+                        != execution_evidence.get("artifact_set_sha256")
+                        for item in execution_evidence["test_outcomes"]
+                    )):
+                raise ProjectIntelligenceError("trusted_execution_evidence_invalid")
+            if not execution_evidence["repository_id"]:
+                raise ProjectIntelligenceError("trusted_execution_repository_missing")
+            if (clean_commit != execution_evidence["base_commit"]
+                    or clean_artifact != execution_evidence["artifact_set_sha256"]):
+                raise ProjectIntelligenceError("trusted_execution_binding_mismatch")
+            clean_execution_evidence = execution_evidence
         now = _now()
 
         with self.db._connection() as connection:
@@ -1617,6 +1721,10 @@ class ProjectIntelligenceService:
                 current_rev = current.current_task_revision()
                 if expected_rev != current_rev:
                     raise ProjectConflictError("stale_task_revision")
+                if clean_execution_evidence is not None and (
+                    project.repository_id != clean_execution_evidence["repository_id"]
+                ):
+                    raise ProjectConflictError("trusted_execution_repository_mismatch")
                 if criteria_tuple is not None and current.acceptance_criteria:
                     unknown = [c for c in criteria_tuple if c not in current.acceptance_criteria]
                     if unknown:
@@ -1640,6 +1748,8 @@ class ProjectIntelligenceService:
                     entry["commit_sha"] = clean_commit
                 if clean_artifact is not None:
                     entry["artifact_sha256"] = clean_artifact
+                if clean_execution_evidence is not None:
+                    entry["execution_evidence"] = clean_execution_evidence
                 if reference is not None:
                     if not isinstance(reference, str):
                         raise ProjectIntelligenceError("reference must be a string")
@@ -1649,6 +1759,23 @@ class ProjectIntelligenceService:
                         entry["reference"] = ref_clean
 
                 evidence = list(json.loads(row["verification_evidence_json"]))
+                if ref_clean := entry.get("reference"):
+                    duplicate = next(
+                        (existing for existing in evidence
+                         if isinstance(existing, dict)
+                         and existing.get("provenance") == "verified_execution"
+                         and existing.get("reference") == ref_clean),
+                        None,
+                    )
+                    if duplicate is not None:
+                        if (duplicate.get("task_revision") == current_rev
+                                and duplicate.get("execution_evidence") == clean_execution_evidence
+                                and duplicate.get("passed") is passed
+                                and duplicate.get("acceptance_criteria") == entry.get("acceptance_criteria")):
+                            self.db._commit(connection)
+                            return current
+                        raise ProjectConflictError("trusted_execution_reference_replay_mismatch")
+
                 evidence.append(entry)
                 if len(evidence) > 50:
                     evidence = evidence[-50:]

@@ -1,2 +1,7 @@
 # Evaluation skill manifests hash exact canonical bytes; do not convert line endings.
 eval/skills/m11/** -text
+# M12-C pinned acceptance fixtures are hashed as raw bytes; preserve canonical LF.
+examples/m12c_live_acceptance/src/discounts.py -text
+verification/__init__.py -text
+verification/m12c_live_acceptance/__init__.py -text
+verification/m12c_live_acceptance/test_discounts.py -text

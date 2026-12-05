@@ -190,6 +190,7 @@ class ModelLifecycleTests(unittest.TestCase):
         rec1 = coord.ensure_model_loaded(DEFAULT_LOCAL_MODEL, explicit_switch=True)
         self.assertIsNotNone(rec1)
         self.assertEqual(coord.active_model, DEFAULT_LOCAL_MODEL)
+        self.assertTrue(coord.owns_active_model(DEFAULT_LOCAL_MODEL))
         self.assertEqual(coord.state, ModelLifecycleState.READY)
 
         rec2 = coord.ensure_model_loaded(OPTIONAL_ESCALATION_MODEL, explicit_switch=True)

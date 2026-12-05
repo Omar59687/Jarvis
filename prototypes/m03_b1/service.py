@@ -63,7 +63,18 @@ from jarvis_core.engineering_jobs import (
     EngineeringJobService,
     EngineeringJobWorkerManager,
 )
-from jarvis_core.python_engineering import EngineeringModelError, LocalPythonEngineeringAdapter
+from jarvis_core.autonomous_engineering import (
+    LocalEngineeringModelRouter,
+    ProjectTaskEngineeringCoordinator,
+    m12c_live_acceptance_scope,
+)
+from jarvis_core.docker_execution import PINNED_PYTHON_IMAGE, RestrictedDockerBackend
+from jarvis_core.python_engineering import (
+    EngineeringModelError,
+    HARD_MAX_ENGINEERING_ATTEMPTS,
+    LocalPythonEngineeringAdapter,
+    SAFE_PLANNING_MODEL_ERROR_CODES,
+)
 from jarvis_core.coding_agents import AgentTaskInput
 from jarvis_core.orchestration import (
     MAX_GOAL_CHARS,
@@ -762,7 +773,9 @@ class LocalChatServer(ThreadingHTTPServer):
                  clock: Callable[[], float] = time.monotonic,
                  engineering_execution_enabled: bool = False,
                  engineering_backend_factory: Callable[[], object] | None = None,
-                 engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None,
+                 engineering_model_factory: Callable[..., LocalPythonEngineeringAdapter] | None = None,
+                 engineering_execution_scope: dict[str, object] | None = None,
+                 engineering_resource_admission: Callable[[], dict[str, object]] | None = None,
                  model_lifecycle: ModelLifecycleCoordinator | None = None,
                  github_app_client_id: str | None = None, github_client: GitHubClient | None = None,
                  github_credentials=None,
@@ -830,6 +843,7 @@ class LocalChatServer(ThreadingHTTPServer):
             EngineeringJobService(
                 configured_database,
                 execution_enabled=engineering_execution_enabled,
+                execution_scope=engineering_execution_scope,
             )
             if configured_database else None
         )
@@ -841,6 +855,7 @@ class LocalChatServer(ThreadingHTTPServer):
             )
             if self.engineering_jobs is not None else None
         )
+        self.engineering_resource_admission = engineering_resource_admission
         if self.engineering_jobs is not None:
             recovered_jobs = self.engineering_jobs.recover_after_restart()
             if recovered_jobs:
@@ -854,6 +869,14 @@ class LocalChatServer(ThreadingHTTPServer):
             ProjectIntelligenceService(configured_database)
             if configured_database else None
         )
+        self.autonomous_engineering = (
+            ProjectTaskEngineeringCoordinator(
+                configured_database, self.projects, self.engineering_jobs
+            )
+            if configured_database and self.projects is not None
+            and self.engineering_jobs is not None else None
+        )
+        self.local_engineering_router = LocalEngineeringModelRouter()
         self.project_docs = (
             ProjectDocumentationService(
                 configured_database,
@@ -2217,7 +2240,16 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         base = f"{API_PREFIX}/engineering/jobs"
         try:
             if path == base and not query:
-                self._json(200, {"jobs": service.list(actor, workspace)})
+                self._json(200, {
+                    "jobs": service.list(actor, workspace),
+                    "execution_scope": (
+                        {
+                            "acceptance_only": True,
+                            "selected_model": service.execution_scope["selected_model"],
+                        }
+                        if service.execution_scope is not None else None
+                    ),
+                })
                 return
             pieces = path[len(base):].strip("/").split("/")
             if not pieces or not re.fullmatch(r"[0-9a-f]{32}", pieces[0]):
@@ -2225,7 +2257,11 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 return
             if len(pieces) == 1 and not query:
                 self._json(200, {"job": service.get(actor, workspace, pieces[0]),
-                                 "events": service.events(actor, workspace, pieces[0])})
+                                 "events": service.events(actor, workspace, pieces[0]),
+                                 "production_execution_enabled": bool(
+                                     self.server.engineering_workers
+                                     and self.server.engineering_workers.can_execute
+                                 )})
                 return
             if len(pieces) == 2 and not query and pieces[1] == "events":
                 self._json(200, {"events": service.events(actor, workspace, pieces[0])})
@@ -2268,8 +2304,64 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             return
         base = f"{API_PREFIX}/engineering/jobs"
         try:
+            if path == f"{base}/from-project-task":
+                if (self.server.autonomous_engineering is None
+                        or set(value) not in ({
+                            "project_id", "task_key", "allowed_paths", "execution_preference",
+                        }, {
+                            "project_id", "task_key", "allowed_paths", "execution_preference",
+                            "model_id",
+                        }, {
+                            "project_id", "task_key", "allowed_paths", "execution_preference",
+                            "verification_paths",
+                        }, {
+                            "project_id", "task_key", "allowed_paths", "execution_preference",
+                            "model_id", "verification_paths",
+                        }, {
+                            "project_id", "task_key", "allowed_paths", "execution_preference",
+                            "verification_paths", "criterion_command_map",
+                        }, {
+                            "project_id", "task_key", "allowed_paths", "execution_preference",
+                            "model_id", "verification_paths", "criterion_command_map",
+                        })):
+                    raise ValueError("invalid project engineering request")
+                if value.get("execution_preference") != "local_only":
+                    raise ValueError("external engineering routing is unavailable")
+                project_id = value.get("project_id")
+                task_key = value.get("task_key")
+                model_id = value.get("model_id")
+                allowed_paths = value.get("allowed_paths")
+                if (not isinstance(project_id, str) or not re.fullmatch(r"[0-9a-f]{32}", project_id)
+                        or not isinstance(task_key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}", task_key)
+                        or (model_id is not None and not isinstance(model_id, str))):
+                    raise ValueError("invalid project engineering request")
+                selection = self.server.autonomous_engineering.select_model_for_project_task(
+                    actor, workspace, project_id, task_key,
+                    selected_model=model_id or None,
+                )
+                planner = LocalPythonEngineeringAdapter(
+                    self.server.generator,
+                    model=selection.selected_model,
+                    max_attempts=HARD_MAX_ENGINEERING_ATTEMPTS,
+                )
+                job = self.server.autonomous_engineering.prepare(
+                    actor, workspace, project_id, task_key, allowed_paths, planner,
+                    verification_paths=value.get("verification_paths"),
+                    criterion_command_map=value.get("criterion_command_map"),
+                    selected_model=selection.selected_model, route_selection=selection,
+                )
+                self._json(201, {
+                    "job": job,
+                    "execution_preference": "local_only",
+                    "production_execution_enabled": False,
+                    "execution_gate": "independent_host_security_review_required",
+                })
+                return
             if path == base:
-                if set(value) != {"repository_id", "objective"}:
+                if set(value) not in (
+                    {"repository_id", "objective"},
+                    {"repository_id", "objective", "model_id", "execution_preference"},
+                ):
                     raise ValueError("invalid fields")
                 repository_id, objective = value.get("repository_id"), value.get("objective")
                 if (not isinstance(repository_id, str) or not repository_id.isalnum()
@@ -2280,6 +2372,14 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 if repository is None or repository.index_status != "ready" or not repository.head_commit:
                     self._json(409, {"error": "repository_snapshot_stale"})
                     return
+                execution_preference = value.get("execution_preference", "local_only")
+                if execution_preference != "local_only":
+                    raise ValueError("external engineering routing is unavailable")
+                selection = self.server.local_engineering_router.select(
+                    objective,
+                    selected_model=value.get("model_id"),
+                    local_only=True,
+                )
                 job = service.create(actor, workspace, repository_id, repository.head_commit, objective)
                 # Planning uses only commit-pinned indexed text. It has no
                 # process, file-write, or permission-grant authority.
@@ -2306,7 +2406,11 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     int(budgets["wall_time_seconds"]), int(budgets["max_files"]),
                     int(budgets["max_file_bytes"]), int(budgets["max_diff_bytes"]),
                 )
-                adapter = LocalPythonEngineeringAdapter(self.server.generator)
+                adapter = LocalPythonEngineeringAdapter(
+                    self.server.generator,
+                    model=selection.selected_model,
+                    max_attempts=HARD_MAX_ENGINEERING_ATTEMPTS,
+                )
                 plan = adapter.plan(envelope)
                 current = self.server.sessions.resolve(session_id)
                 if (current is None or current.actor_id != actor
@@ -2317,8 +2421,10 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 result = service.save_plan(actor, job["id"], {
                     "summary": plan.summary, "steps": list(plan.steps),
                     "risks": list(plan.risks), "test_targets": list(plan.test_targets),
+                    "model_selection": selection.to_dict(),
                 })
                 self._json(201, {"job": result,
+                                 "execution_preference": "local_only",
                                  "production_execution_enabled": False,
                                  "execution_gate": "independent_host_security_review_required"})
                 return
@@ -2329,7 +2435,12 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if pieces[1] == "authorize":
                 if set(value) != {"confirmed", "plan_sha256"} or value.get("confirmed") is not True:
                     raise ValueError("explicit human confirmation required")
-                result = service.approve(actor, workspace, pieces[0], value.get("plan_sha256", ""))
+                coordinator = self.server.autonomous_engineering
+                result = (
+                    coordinator.approve(actor, workspace, pieces[0], value.get("plan_sha256", ""))
+                    if coordinator is not None
+                    else service.approve(actor, workspace, pieces[0], value.get("plan_sha256", ""))
+                )
                 workers = self.server.engineering_workers
                 self._json(200, {
                     "job": result,
@@ -2341,6 +2452,15 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     raise ValueError("explicit cancellation confirmation required")
                 self._json(200, {"job": service.cancel(actor, workspace, pieces[0])})
                 return
+            if pieces[1] == "verify":
+                if (set(value) != {"confirmed"} or value.get("confirmed") is not True
+                        or self.server.autonomous_engineering is None):
+                    raise ValueError("explicit independent-verification request required")
+                packet = self.server.autonomous_engineering.verify_completed_job(
+                    actor, workspace, pieces[0]
+                )
+                self._json(200, {"verification": packet})
+                return
             if pieces[1] == "execute":
                 # Product execution is deliberately disabled by default until
                 # independent review accepts the Windows/WSL2 host boundary.
@@ -2349,27 +2469,54 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     self._json(423, {"error": "real_execution_disabled",
                                      "reason": "independent_host_security_review_required"})
                     return
+                if (service.execution_scope is not None
+                        and not service.execution_scope_allows_job(actor, workspace, pieces[0])):
+                    self._json(423, {
+                        "error": "real_execution_disabled",
+                        "reason": "acceptance_execution_scope_mismatch",
+                    })
+                    return
                 if (len(value) != 1 or not set(value).issubset({"confirmed", "confirm"})
                         or next(iter(value.values())) is not True):
                     raise ValueError("explicit execution confirmation required")
+                if self.server.engineering_resource_admission is not None:
+                    try:
+                        resource_admission = self.server.engineering_resource_admission()
+                    except Exception:
+                        self._json(423, {
+                            "error": "real_execution_disabled",
+                            "reason": "acceptance_resource_admission_failed",
+                        })
+                        return
+                else:
+                    resource_admission = None
+                if resource_admission is not None:
+                    service.record_resource_admission(
+                        actor, workspace, pieces[0], resource_admission
+                    )
                 dispatch = workers.submit(actor, workspace, pieces[0])
                 self._json(202, {
                     "job": service.get(actor, workspace, pieces[0]),
                     "dispatched": dispatch["dispatched"],
                     "production_execution_enabled": True,
+                    **({"resource_admission": resource_admission}
+                       if resource_admission is not None else {}),
                 })
                 return
         except EngineeringModelError as exc:
+            raw_code = str(exc)
+            safe_reason = (
+                raw_code if (
+                    raw_code in SAFE_PLANNING_MODEL_ERROR_CODES
+                    or raw_code in {"engineering_plan_invalid", "repository_snapshot_stale"}
+                ) else "engineering_plan_failed"
+            )
             if "job" in locals():
                 try:
-                    code = str(exc) if str(exc) in {
-                        "local_model_unavailable", "engineering_plan_invalid",
-                        "repository_snapshot_stale",
-                    } else "engineering_plan_failed"
-                    service.fail_planning(actor, job["id"], code)
+                    service.fail_planning(actor, job["id"], safe_reason)
                 except Exception:
                     pass
-            self._json(503, {"error": "engineering_plan_failed"})
+            self._json(503, {"error": "engineering_plan_failed", "reason": safe_reason})
             return
         except ValueError:
             self._json(400, {"error": "engineering_request_invalid"})
@@ -2377,8 +2524,20 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         except EngineeringJobError as exc:
             self._json(409, {"error": str(exc)})
             return
-        except CodingAuthorizationDenied:
-            self._json(403, {"error": "repository_permission_denied"})
+        except CodingAuthorizationDenied as exc:
+            code = str(exc)
+            if not re.fullmatch(r"[a-zA-Z0-9_]{1,80}", code):
+                code = "coding_authorization_denied"
+            self._json(403, {"error": code})
+            return
+        except AccessDenied as exc:
+            detail = str(exc)
+            error_code = {
+                "workspace access denied": "workspace_access_denied",
+                "project_unavailable": "project_unavailable",
+                "repository unavailable": "repository_unavailable",
+            }.get(detail, "access_denied")
+            self._json(403, {"error": error_code})
             return
         except StaleRepository:
             self._json(409, {"error": "repository_snapshot_stale"})
@@ -4498,11 +4657,13 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
                 actor_id: str | None = None, database: Database | None = None,
                 database_path: str | Path | None = None,
                 voice_service: VoiceService | None = None,
-                persona: str = "default",
-                clock: Callable[[], float] = time.monotonic,
-                engineering_execution_enabled: bool = False,
-                engineering_backend_factory: Callable[[], object] | None = None,
-                engineering_model_factory: Callable[[], LocalPythonEngineeringAdapter] | None = None,
+                 persona: str = "default",
+                 clock: Callable[[], float] = time.monotonic,
+                 engineering_execution_enabled: bool = False,
+                 engineering_backend_factory: Callable[[], object] | None = None,
+                 engineering_model_factory: Callable[..., LocalPythonEngineeringAdapter] | None = None,
+                 engineering_execution_scope: dict[str, object] | None = None,
+                 engineering_resource_admission: Callable[[], dict[str, object]] | None = None,
                 model_lifecycle: ModelLifecycleCoordinator | None = None,
                 min_free_ram_bytes: int | None = None,
                 max_external_vram_used_bytes: int | None = None,
@@ -4546,15 +4707,73 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
                     default_model=model,
                     auto_switch_enabled=False,
                     min_free_vram_bytes=profile.min_free_vram_bytes,
-                    min_free_ram_bytes=min_free_ram_bytes,
+                    min_free_ram_bytes=(
+                        min_free_ram_bytes
+                        if min_free_ram_bytes is not None
+                        else profile.min_free_ram_bytes
+                    ),
                     min_runtime_free_ram_bytes=profile.min_free_ram_bytes,
-                    max_external_vram_used_bytes=max_external_vram_used_bytes,
+                    max_external_vram_used_bytes=(
+                        max_external_vram_used_bytes
+                        if max_external_vram_used_bytes is not None
+                        else profile.max_external_vram_used_bytes
+                    ),
                 )
             generator = CoordinatedModelProvider(raw_generator, model_lifecycle, explicit_switch=True, allow_unload_external=False)
         else:
             raise ValueError("provider must be explicitly set to 'ollama', 'lmstudio', or 'llamacpp'")
     elif provider not in {"test", "ollama", "lmstudio", "llamacpp"}:
         provider = "test"
+    if engineering_execution_scope is not None:
+        if (not engineering_execution_enabled
+                or provider != "llamacpp" or model != "qwen3.5-4b"
+                or engineering_execution_scope != m12c_live_acceptance_scope()):
+            raise ValueError("unsupported_or_disabled_m12c_acceptance_scope")
+        if engineering_resource_admission is None:
+            profile = qwen4b_local_engineering_profile()
+
+            def check_acceptance_resources() -> dict[str, object]:
+                status = model_lifecycle.refresh_status(timeout=5.0)
+                telemetry = status.get("telemetry") or {}
+                required_ram = max(
+                    profile.min_free_ram_bytes, profile.min_free_vram_bytes
+                ) + 512 * 1024 * 1024
+                if (
+                    status.get("state") != "ready"
+                    or status.get("active_model") != "qwen3.5-4b"
+                    or status.get("active_inference_count") != 0
+                    or not model_lifecycle.owns_active_model("qwen3.5-4b")
+                    or telemetry.get("ram_telemetry_available") is not True
+                    or telemetry.get("vram_telemetry_available") is not True
+                    or not isinstance(telemetry.get("ram_free_bytes"), int)
+                    or telemetry["ram_free_bytes"] < required_ram
+                    or not isinstance(telemetry.get("vram_free_bytes"), int)
+                    or telemetry["vram_free_bytes"] < profile.min_free_vram_bytes
+                ):
+                    raise EngineeringJobError("acceptance_resource_admission_failed")
+                RestrictedDockerBackend(PINNED_PYTHON_IMAGE, enabled=True).preflight()
+                return {
+                    "active_model": status["active_model"],
+                    "free_ram_bytes": telemetry["ram_free_bytes"],
+                    "free_vram_bytes": telemetry["vram_free_bytes"],
+                    "required_free_ram_bytes": required_ram,
+                    "required_free_vram_bytes": profile.min_free_vram_bytes,
+                }
+
+            engineering_resource_admission = check_acceptance_resources
+        if engineering_backend_factory is None:
+            def acceptance_backend_factory():
+                engineering_resource_admission()
+                return RestrictedDockerBackend(PINNED_PYTHON_IMAGE, enabled=True)
+            engineering_backend_factory = acceptance_backend_factory
+    if engineering_execution_enabled and engineering_backend_factory is None:
+        raise ValueError("explicit engineering backend factory required for execution enablement")
+    if engineering_execution_enabled and engineering_model_factory is None:
+        engineering_model_factory = lambda selected_model: LocalPythonEngineeringAdapter(
+            generator, model=selected_model
+        )
+    if engineering_execution_scope is not None and not engineering_execution_enabled:
+        raise ValueError("engineering execution scope requires explicit acceptance gate")
     return LocalChatServer(
         port, generator=generator, model=model, provider_name=provider,
         actor_id=actor_id, database=database, database_path=database_path,
@@ -4562,6 +4781,8 @@ def make_server(port: int = 8765, *, provider: str | None = None, model: str | N
         engineering_execution_enabled=engineering_execution_enabled,
         engineering_backend_factory=engineering_backend_factory,
         engineering_model_factory=engineering_model_factory,
+        engineering_execution_scope=engineering_execution_scope,
+        engineering_resource_admission=engineering_resource_admission,
         model_lifecycle=model_lifecycle,
         github_app_client_id=github_app_client_id,
         github_client=github_client,
@@ -4575,6 +4796,11 @@ def main() -> None:
     parser.add_argument("--provider", choices=("lmstudio", "ollama", "llamacpp"), required=True)
     parser.add_argument("--model", required=True,
                         help="explicit installed local model identifier; no discovery or download")
+    parser.add_argument(
+        "--m12c-live-acceptance",
+        action="store_true",
+        help="explicitly enable only the pinned local Qwen + synthetic M12-C Docker acceptance scope",
+    )
     parser.add_argument("--base-url", required=True,
                         help="provider endpoint base URL on numeric loopback, including port")
     parser.add_argument("--timeout", type=float, default=120.0,
@@ -4614,6 +4840,22 @@ def main() -> None:
     parser.add_argument("--tts-device", choices=("cuda", "cpu"), default="cuda",
                         help="device for Chatterbox Multilingual local inference")
     args = parser.parse_args()
+    execution_scope = None
+    if args.m12c_live_acceptance:
+        if (args.provider != "llamacpp" or args.model != "qwen3.5-4b"
+                or not args.actor_id):
+            parser.error(
+                "--m12c-live-acceptance requires --provider llamacpp "
+                "--model qwen3.5-4b and an existing --actor-id"
+            )
+        if args.min_free_ram_mib is not None and args.min_free_ram_mib < 2048:
+            parser.error("M12-C acceptance cannot lower the 2048 MiB RAM admission floor")
+        if args.max_external_vram_mib is not None and args.max_external_vram_mib > 1536:
+            parser.error("M12-C acceptance cannot raise the 1536 MiB external-VRAM allowance")
+        try:
+            execution_scope = m12c_live_acceptance_scope()
+        except (EngineeringJobError, ValueError) as exc:
+            parser.error(str(exc))
     try:
         voice_service = build_voice_service_from_options(
             persona=args.persona,
@@ -4634,12 +4876,20 @@ def main() -> None:
                          base_url=args.base_url, timeout=args.timeout,
                          actor_id=args.actor_id, database_path=args.database,
                          voice_service=voice_service,
-                         github_app_client_id=args.github_app_client_id,
-                         min_free_ram_bytes=(args.min_free_ram_mib * 1024 * 1024) if args.min_free_ram_mib is not None else None,
+                          github_app_client_id=args.github_app_client_id,
+                          engineering_execution_enabled=args.m12c_live_acceptance,
+                           engineering_execution_scope=execution_scope,
+                          min_free_ram_bytes=(args.min_free_ram_mib * 1024 * 1024) if args.min_free_ram_mib is not None else None,
                          max_external_vram_used_bytes=(args.max_external_vram_mib * 1024 * 1024) if args.max_external_vram_mib is not None else None)
     voice_status = server.voice_service.status_payload()
     print(f"Jarvis M03-B2 local chat: http://{server.expected_host}/")
     print(f"Local provider/model: {server.provider_name}/{server.model} (explicitly configured; no discovery or download).")
+    if args.m12c_live_acceptance:
+        print(
+            "M12-C ACCEPTANCE ONLY: Qwen 3.5 4B; one scoped project task; "
+            "Docker network disabled; no external agents or GitHub writes. "
+            "Docker Desktop must already be running; this command will not start it."
+        )
     print(
         "Local voice (push-to-talk, offline only, no audio/transcript storage): "
         f"STT={voice_status['stt_backend'] or 'disabled'} (ready={voice_status['stt_ready']}), "

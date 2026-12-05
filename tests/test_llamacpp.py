@@ -576,5 +576,63 @@ class TestLlamaServerLifecycleAndGuards(unittest.TestCase):
         with self.assertRaises(InsufficientRAMError):
             coordinated.generate("hi 4", "qwen3.5-4b")
 
+    def test_response_format_json_schema_forwarded_and_validated(self) -> None:
+        transport = _FakeTransport(lambda url, body, timeout, max_bytes: (
+            200,
+            json.dumps({"choices": [{"message": {"content": "{\"ok\":true}"}, "finish_reason": "stop"}]}).encode("utf-8"),
+        ))
+        client = LlamaServerClient("http://127.0.0.1:1236", transport=transport)
+        schema_rf = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "engineering_plan",
+                "strict": True,
+                "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False},
+            },
+        }
+        result = client.generate("plan", "qwen3.5-4b", response_format=schema_rf)
+        self.assertEqual(result.text, '{"ok":true}')
+        self.assertEqual(transport.calls[0]["body"]["response_format"], schema_rf)
+
+        with self.assertRaises(ProviderConfigurationError):
+            client.generate("plan", "qwen3.5-4b", response_format={"type": "invalid"})
+        with self.assertRaises(ProviderConfigurationError):
+            client.generate("plan", "qwen3.5-4b", response_format={"type": "json_schema", "json_schema": {"name": ""}})
+
+    def test_coordinated_provider_forwards_response_format_and_falls_back(self) -> None:
+        opener = _FakeLifecycleOpener([{"id": "qwen3.5-4b", "status": {"value": "unloaded"}}])
+        backend = LlamaServerLifecycleAdapter("http://127.0.0.1:1236", opener=opener)
+        coord = ModelLifecycleCoordinator(
+            backend,
+            default_model="qwen3.5-4b",
+            auto_switch_enabled=False,
+            telemetry=_FakeTelemetry(_make_snapshot(ram_free_mib=6000, vram_free_mib=7000, vram_used_mib=500)),
+            min_free_ram_bytes=4096 * 1024 * 1024,
+            min_free_vram_bytes=4096 * 1024 * 1024,
+            max_external_vram_used_bytes=1536 * 1024 * 1024,
+        )
+        transport = _FakeTransport(lambda url, body, timeout, max_bytes: (
+            200,
+            json.dumps({"choices": [{"message": {"content": "{\"ok\":true}"}, "finish_reason": "stop"}]}).encode("utf-8"),
+        ))
+        client = LlamaServerClient("http://127.0.0.1:1236", transport=transport)
+        coordinated = CoordinatedModelProvider(client, coord, explicit_switch=True, allow_unload_external=False)
+        rf = {"type": "json_object"}
+        coordinated.generate("plan", "qwen3.5-4b", response_format=rf)
+        self.assertEqual(transport.calls[0]["body"]["response_format"], rf)
+
+        class _NoResponseFormatProvider:
+            timeout = 10.0
+
+            def generate(self, prompt, model, *, system_prompt=None, temperature=0.3, max_output_tokens=192):
+                from jarvis_core.model_provider import GenerationResult
+                return GenerationResult(model=model, text="fallback", done=True)
+
+        fallback_coord = CoordinatedModelProvider(
+            _NoResponseFormatProvider(), coord, explicit_switch=True, allow_unload_external=False
+        )
+        self.assertEqual(fallback_coord.generate("plan", "qwen3.5-4b", response_format=rf).text, "fallback")
+
+
 if __name__ == "__main__":
     unittest.main()

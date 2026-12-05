@@ -134,6 +134,29 @@ class EngineeringRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(EngineeringRuntimeError, "authorization_replayed"):
                 restarted.run(task, auth, Event(), lambda _auth: True)
 
+    def test_supervisor_stops_after_bounded_repair_budget(self):
+        task = make_task()
+        digest = hashlib.sha256(json.dumps(
+            task.capability_manifest, sort_keys=True, separators=(",", ":")
+        ).encode()).hexdigest()
+        auth = authorize_execution(
+            confirmed=True, task_id="task", principal_id="user", task=task,
+            manifest_sha256=digest,
+            commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
+            expires_monotonic=time.monotonic() + 30,
+        )
+        backend = FakeExecutionBackend(
+            ExecutionResult(1, stderr="synthetic assertion failure"),
+            ExecutionResult(1, stderr="still failing"),
+            ExecutionResult(1, stderr="must not run"),
+        )
+        model = RepairingModel()
+        supervisor = EngineeringSupervisor(model, backend, max_repairs=1)
+        results = supervisor.run(task, auth, Event(), lambda _auth: True)
+        self.assertEqual([result.exit_code for result in results], [1, 1])
+        self.assertEqual(len(backend.calls), 2)
+        self.assertEqual(model.failure_analyses, 1)
+
     def test_permission_revocation_during_execution_cancels_before_success_publication(self):
         from threading import Event as ThreadEvent
 
@@ -194,6 +217,86 @@ class EngineeringRuntimeTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(EngineeringRuntimeError):
                 validate_artifacts(bad, allowed_paths={"src/a.py", "src/A.py"}, max_files=3,
                                    max_file_bytes=100, max_total_bytes=100)
+
+    def test_read_only_verification_assets_are_not_writable_model_paths(self):
+        from dataclasses import replace
+        from jarvis_core.python_engineering import EngineeringModelError
+
+        main = make_task().indexed_sources[0]
+        test_content = "def test_f():\n    assert True\n"
+        test_source = type(main)(
+            "tests/test_f.py", hashlib.sha256(test_content.encode()).hexdigest(), test_content
+        )
+        task = replace(
+            make_task(),
+            indexed_sources=(main, test_source),
+            writable_paths=("src/a.py",),
+        )
+
+        class TestTamperingProvider:
+            def generate(self, prompt, model, **kwargs):
+                return GenerationResult(model, json.dumps({
+                    "analysis": "try to weaken verification",
+                    "changes": [{"path": "tests/test_f.py", "content": "def test_f(): pass\n"}],
+                    "evidence_paths": ["tests/test_f.py"],
+                }), True)
+
+        with self.assertRaisesRegex(EngineeringModelError, "change_path_outside_evidence"):
+            LocalPythonEngineeringAdapter(TestTamperingProvider()).propose(task, Event())
+
+    def test_protected_test_failure_details_are_not_sent_to_repair_model(self):
+        from dataclasses import replace
+        source = make_task().indexed_sources[0]
+        hidden_text = "def test_hidden(): assert 'SECRET_CASE_913' == 'SECRET_CASE_913'\n"
+        hidden = type(source)(
+            "tests/test_hidden.py", hashlib.sha256(hidden_text.encode()).hexdigest(), hidden_text
+        )
+        task = replace(
+            make_task(),
+            indexed_sources=(source,),
+            writable_paths=("src/a.py",),
+            verification_sources=(hidden,),
+        )
+        digest = hashlib.sha256(json.dumps(
+            task.capability_manifest, sort_keys=True, separators=(",", ":")
+        ).encode()).hexdigest()
+        auth = authorize_execution(
+            confirmed=True, task_id=task.task_id, principal_id="user",
+            task=task, manifest_sha256=digest,
+            commands=(PythonCommandRequest(PythonCommand.UNITTEST),),
+            expires_monotonic=time.monotonic() + 30,
+        )
+
+        class CapturingModel(RepairingModel):
+            failure_text = ""
+            def analyze_failure(self, task, failure, cancelled=None):
+                self.failure_text = failure
+                return super().analyze_failure(task, failure, cancelled)
+
+        class VerificationBackend(FakeExecutionBackend):
+            def export_artifacts(self, task_id):
+                content = (
+                    self.changes[0].new_content.encode()
+                    if getattr(self, "changes", None)
+                    else source.content.encode()
+                )
+                return (ArtifactEntry("src/a.py", content),)
+
+            def prepare_verification_snapshot(self, task_id, entries):
+                return hashlib.sha256(json.dumps(
+                    sorted((entry.path, hashlib.sha256(entry.content).hexdigest()) for entry in entries),
+                    separators=(",", ":"),
+                ).encode()).hexdigest()
+
+        model = CapturingModel()
+        backend = VerificationBackend(
+            ExecutionResult(1, stderr="SECRET_CASE_913 failed"),
+            ExecutionResult(0),
+        )
+        supervisor = EngineeringSupervisor(model, backend, max_repairs=1)
+        supervisor.run(task, auth, Event(), lambda _auth: True)
+        self.assertNotIn("SECRET_CASE_913", model.failure_text)
+        self.assertIn("Protected verification suite failed", model.failure_text)
 
 
 if __name__ == "__main__":

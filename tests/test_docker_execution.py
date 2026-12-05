@@ -14,7 +14,8 @@ from unittest.mock import patch
 
 from jarvis_core.coding_agents import AgentChange, AgentTaskInput, IndexedSourceInput
 from jarvis_core.docker_execution import (
-    PINNED_PYTHON_IMAGE, RestrictedDockerBackend, parse_artifact_archive,
+    PINNED_PYTHON_IMAGE, RestrictedDockerBackend, _validate_snapshot,
+    parse_artifact_archive,
 )
 from jarvis_core.engineering_runtime import (
     ArtifactEntry, EngineeringRuntimeError, ExecutionResult, PythonCommand,
@@ -125,6 +126,42 @@ def _docker_acceptance_status() -> tuple[bool, str]:
             f"(set {REQUIRE_DOCKER_ACCEPTANCE_ENV}=1 to require)",
         )
     return True, "ready"
+
+
+class DockerSnapshotUnitTests(unittest.TestCase):
+    def test_scoped_snapshot_allows_read_only_tests_but_not_test_writes(self):
+        task = replace(_task(), writable_paths=("calc.py",))
+        archive = _validate_snapshot(task)
+        self.assertTrue(archive)
+        with self.assertRaisesRegex(EngineeringRuntimeError, "verification_asset_write_scope_rejected"):
+            _validate_snapshot(replace(task, writable_paths=("calc.py", "test_total.py")))
+
+    def test_scoped_snapshot_rejects_unclassified_read_only_source(self):
+        task = _task()
+        # A non-test path cannot be smuggled into the immutable fixture area.
+        task = replace(
+            task,
+            indexed_sources=task.indexed_sources + (_source("notes.txt", "fixture"),),
+            writable_paths=("calc.py",),
+        )
+        with self.assertRaisesRegex(EngineeringRuntimeError, "unclassified_read_only_snapshot_asset"):
+            _validate_snapshot(task)
+
+    def test_separate_protected_suite_is_pinned_but_never_writable(self):
+        source = _source("main.py", "def answer(): return 42\n")
+        test = _source("tests/test_answer.py", "def test_answer(): assert True\n")
+        task = AgentTaskInput(
+            "scoped-verify", "synthetic", "repository", "a" * 40,
+            "Implement answer.",
+            {"execution_enabled": True, "process_execution_enabled": True},
+            (source,), 60, 1, 4096, 8192, ("main.py",), (test,),
+        )
+        self.assertTrue(_validate_snapshot(task))
+        with self.assertRaisesRegex(EngineeringRuntimeError, "protected_verification_snapshot_invalid"):
+            _validate_snapshot(replace(
+                task,
+                verification_sources=(_source("eval/holdouts/test_hidden.py", "def test_x(): pass\n"),),
+            ))
 
 
 class DockerExecutionAcceptanceTests(unittest.TestCase):
@@ -347,6 +384,72 @@ class DockerBackendUnitTests(unittest.TestCase):
                     "Mandatory Docker acceptance prerequisites missing",
                 ):
                     case.setUp()
+
+    def test_start_imports_protected_verification_archive_into_readonly_verification_root(self):
+        task_id = "verification-import-task"
+        limits = ResourceLimits()
+        task = AgentTaskInput(
+            task_id, "synthetic", "synthetic-repo", "a" * 40,
+            "Verify read-only verification archive import.",
+            {"execution_enabled": True, "process_execution_enabled": True},
+            (_source("src/discounts.py", "def f(): return 1\n"),),
+            60, 10, 65536, 65536,
+            ("src/discounts.py",),
+            (_source("verification/test_discounts.py", "import unittest\n"),),
+        )
+        backend = RestrictedDockerBackend(PINNED_PYTHON_IMAGE, enabled=True)
+        container_id = "c" * 64
+        task_label = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+        inspect_payload = json.dumps([{
+            "Config": {
+                "User": "65532:65532",
+                "Labels": {
+                    "com.jarvis.m09.owner": "jarvis",
+                    "com.jarvis.m09.task": task_label,
+                },
+            },
+            "Mounts": [],
+            "HostConfig": {
+                "NetworkMode": "none",
+                "ReadonlyRootfs": True,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "Memory": limits.memory_bytes,
+                "PidsLimit": limits.process_count,
+                "NanoCpus": 1_000_000_000,
+                "Tmpfs": {
+                    "/workspace": f"rw,nosuid,nodev,noexec,size={limits.writable_bytes},uid=65532,gid=65532,mode=700",
+                    "/tmp": "rw,nosuid,nodev,noexec,size=16777216,uid=65532,gid=65532,mode=700",
+                    "/verification": "rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
+                    "/verification-code": "rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
+                },
+            },
+        }]).encode("utf-8")
+        cli_calls: list[list[str]] = []
+
+        def fake_cli(args, **_kwargs):
+            cli_calls.append(list(args))
+            if args[:2] == ["image", "inspect"]:
+                return json.dumps([PINNED_PYTHON_IMAGE]).encode("utf-8")
+            if args[0] == "create":
+                return (container_id + "\n").encode("utf-8")
+            if args[0] == "inspect":
+                return inspect_payload
+            return b""
+
+        with patch.object(backend, "_cli", side_effect=fake_cli):
+            report = backend.start(task, limits)
+
+        self.assertEqual(report.container_id, container_id)
+        self.assertIsNotNone(backend.execution_attestation)
+        self.assertTrue(backend.execution_attestation["verification_assets_immutable_observed"])
+        verification_imports = [
+            call for call in cli_calls
+            if call[:2] == ["exec", "-i"] and "--workdir" in call and call[call.index("--workdir") + 1] == "/verification"
+        ]
+        self.assertEqual(len(verification_imports), 1)
+        self.assertIn("--user", verification_imports[0])
+        self.assertEqual(verification_imports[0][verification_imports[0].index("--user") + 1], "0:0")
 
 
 class ArtifactArchiveValidationTests(unittest.TestCase):

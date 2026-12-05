@@ -197,6 +197,7 @@ class LlamaServerClient:
         temperature: float = 0.3,
         max_output_tokens: int = 192,
         timeout: float | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> GenerationResult:
         validate_generation_options(temperature=temperature, max_output_tokens=max_output_tokens)
         self.validate_model(model)
@@ -235,6 +236,32 @@ class LlamaServerClient:
         }
         if self.disable_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if response_format is not None:
+            if not isinstance(response_format, dict):
+                raise ProviderConfigurationError("response_format must be a JSON object")
+            rf_type = response_format.get("type")
+            if rf_type == "json_object":
+                if set(response_format) != {"type"}:
+                    raise ProviderConfigurationError("response_format json_object has unexpected keys")
+            elif rf_type == "json_schema":
+                spec = response_format.get("json_schema")
+                if (
+                    set(response_format) != {"type", "json_schema"}
+                    or not isinstance(spec, dict)
+                    or not isinstance(spec.get("name"), str)
+                    or not spec["name"].strip()
+                    or not isinstance(spec.get("schema"), dict)
+                ):
+                    raise ProviderConfigurationError("response_format json_schema is invalid")
+            else:
+                raise ProviderConfigurationError("response_format type is unsupported")
+            try:
+                rf_bytes = json.dumps(response_format, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            except (TypeError, ValueError, UnicodeEncodeError) as exc:
+                raise ProviderConfigurationError("response_format is not JSON serializable") from exc
+            if len(rf_bytes) > 16_384:
+                raise ProviderConfigurationError("response_format exceeds size limit")
+            payload["response_format"] = response_format
 
         try:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

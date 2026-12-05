@@ -201,6 +201,83 @@ class EngineeringJobsHTTPTests(unittest.TestCase):
         status, _, _ = self.request(base + "/" + job["id"], cookie=self.cookie)
         self.assertEqual(status, 404)
 
+    def test_project_task_route_binds_revision_scope_and_local_model(self):
+        project = self.server.projects.create_project(
+            "alice", "workspace", "Bound engineering project",
+            repository_id=self.repository.id,
+        )
+        task = self.server.projects.add_task(
+            "alice", project.id, "T-LOCAL-1", "Inspect math module",
+            description="Check the sum helper.",
+            acceptance_criteria=["The fixed Python test suite passes."],
+        )
+        status, _, body = self.request(
+            f"{API_PREFIX}/engineering/jobs/from-project-task",
+            method="POST",
+            payload={
+                "project_id": project.id,
+                "task_key": task.task_key,
+                "allowed_paths": ["math.py"],
+                "execution_preference": "local_only",
+                "model_id": "qwen3.5-4b",
+            },
+            cookie=self.cookie,
+            csrf=self.csrf,
+        )
+        self.assertEqual(status, 201, body)
+        job = json.loads(body)["job"]
+        self.assertEqual(job["plan"]["model_selection"]["selected_model"], "qwen3.5-4b")
+        binding = job["plan"]["project_binding"]
+        self.assertEqual(binding["task_revision"], task.current_task_revision())
+        self.assertEqual(binding["allowed_paths"], ["math.py"])
+
+        status, _, _ = self.request(
+            f"{API_PREFIX}/engineering/jobs",
+            method="POST",
+            payload={
+                "repository_id": self.repository.id,
+                "objective": "try external",
+                "model_id": "codex",
+                "execution_preference": "local_only",
+            },
+            cookie=self.cookie,
+            csrf=self.csrf,
+        )
+        self.assertEqual(status, 403)
+
+    def test_coding_capability_denial_keeps_specific_error_code(self):
+        project = self.server.projects.create_project(
+            "alice", "workspace", "Missing-source-grant project",
+            repository_id=self.repository.id,
+        )
+        task = self.server.projects.add_task(
+            "alice", project.id, "T-CAP-1", "Check math source",
+            acceptance_criteria=["The protected test suite passes."],
+        )
+        policy = CodingCapabilityPolicy(self.db)
+        source_grant = next(
+            grant for grant in policy.list_grants("alice", "workspace", self.repository.id)
+            if grant.capability is CodingCapability.READ_INDEXED_SOURCE
+        )
+        policy.revoke("alice", source_grant.id, confirmed=True)
+        status, _, body = self.request(
+            f"{API_PREFIX}/engineering/jobs/from-project-task",
+            method="POST",
+            payload={
+                "project_id": project.id,
+                "task_key": task.task_key,
+                "allowed_paths": ["math.py"],
+                "verification_paths": ["test_math.py"],
+                "execution_preference": "local_only",
+                "model_id": "qwen3.5-4b",
+            },
+            cookie=self.cookie,
+            csrf=self.csrf,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(body)["error"], "coding_capability_denied")
+        self.assertEqual(self.server.engineering_jobs.list("alice", "workspace"), [])
+
     def test_opt_in_worker_manager_route_preserves_approval_and_patch_only_delivery(self):
         import base64
 
