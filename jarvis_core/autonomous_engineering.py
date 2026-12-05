@@ -316,11 +316,13 @@ class ProjectTaskEngineeringCoordinator:
         jobs: EngineeringJobService,
         *,
         model_router: LocalEngineeringModelRouter | None = None,
+        intelligence_reports=None,
     ) -> None:
         self.db = database
         self.projects = projects
         self.jobs = jobs
         self.model_router = model_router or LocalEngineeringModelRouter()
+        self.intelligence_reports = intelligence_reports
 
     def select_model_for_project_task(
         self,
@@ -418,6 +420,11 @@ class ProjectTaskEngineeringCoordinator:
             f"{task.title}\n\n{task.description}\n\nAcceptance criteria:\n"
             + "\n".join(f"- {criterion}" for criterion in task.acceptance_criteria)
         )
+        intelligence_binding = None
+        if self.intelligence_reports is not None:
+            intelligence_binding = self.intelligence_reports.current_project_repository_report(
+                principal_id, workspace_id, project_id, repository.id, repository.head_commit
+            )
         reused_failed_job = task.coding_task_id is not None
         if reused_failed_job:
             partial = self.jobs.find_job_for_coding_task(
@@ -524,6 +531,8 @@ class ProjectTaskEngineeringCoordinator:
                 "protected_test_paths": protected_paths,
                 "implementation_base_sha256": implementation_base_digest,
             }
+            if intelligence_binding is not None:
+                binding["m12d_repository_report"] = intelligence_binding
             saved = self.jobs.save_plan(principal_id, job["id"], {
                 "summary": plan.summary,
                 "steps": list(plan.steps),

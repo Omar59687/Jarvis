@@ -57,6 +57,11 @@ _SUFFIX_LANGUAGE = {
     ".js": "javascript", ".jsx": "javascript", ".ts": "typescript", ".tsx": "typescript",
     ".sql": "sql", ".md": "markdown",
 }
+_DEPENDENCY_MANIFESTS = {
+    "requirements.txt", "pyproject.toml", "pipfile", "package.json",
+    "cargo.toml", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts",
+    "pubspec.yaml",
+}
 _METADATA_LIMIT = 100
 _SYSTEM = (
     "Answer the software question only from the supplied repository evidence. "
@@ -153,6 +158,8 @@ def _indexable_path(value: str) -> tuple[str, str] | None:
     if (any(part.startswith(".") or part.casefold() in _EXCLUDED_DIRS for part in parts)
             or _SECRET_NAME.search(parts[-1])):
         return None
+    if parts[-1].casefold() in _DEPENDENCY_MANIFESTS:
+        return Path(parts[-1]).suffix.lower() or ".manifest", "manifest"
     suffix = Path(parts[-1]).suffix.lower()
     language = _SUFFIX_LANGUAGE.get(suffix)
     if language is None or suffix in {".pem", ".key", ".p12", ".pfx", ".keystore"}:

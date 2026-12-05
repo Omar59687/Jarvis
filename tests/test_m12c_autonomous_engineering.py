@@ -22,6 +22,7 @@ from jarvis_core.engineering_jobs import EngineeringJobService
 from jarvis_core.engineering_jobs import _unittest_outcome
 from jarvis_core.engineering_runtime import ArtifactEntry, ExecutionResult
 from jarvis_core.model_provider import GenerationResult
+from jarvis_core.m12d_intelligence import M12DIntelligenceService
 from jarvis_core.project_intelligence import (
     ProjectIntelligenceService,
     TrustedExecutionVerifier,
@@ -146,9 +147,13 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
             description="Inspect main.py and run the tests.",
             acceptance_criteria=["The approved Python test suite passes."],
         )
+        self.m12d = M12DIntelligenceService(self.db, self.repositories)
+        self.repository_report = self.m12d.analyze_repository(
+            "owner", "ws", self.repository.id, project_id=self.project.id
+        )
         self.jobs = EngineeringJobService(self.db, policy=self.policy, execution_enabled=True)
         self.coordinator = ProjectTaskEngineeringCoordinator(
-            self.db, self.projects, self.jobs
+            self.db, self.projects, self.jobs, intelligence_reports=self.m12d
         )
         self.provider = SyntheticLocalProvider()
 
@@ -168,6 +173,10 @@ class M12CAutonomousEngineeringTests(unittest.TestCase):
         self.assertEqual(job["plan"]["model_selection"]["selected_model"], "qwen3.5-4b")
         self.assertEqual(job["plan"]["model_selection"]["execution_preference"], "local_only")
         self.assertEqual(job["plan"]["project_binding"]["task_revision"], self.task.current_task_revision())
+        self.assertEqual(
+            job["plan"]["project_binding"]["m12d_repository_report"]["report_id"],
+            self.repository_report["report_id"],
+        )
 
         approved = self.coordinator.approve(
             "owner", "ws", job["id"], job["plan_sha256"]

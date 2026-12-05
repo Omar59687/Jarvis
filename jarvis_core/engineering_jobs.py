@@ -272,15 +272,26 @@ class EngineeringJobService:
                 raise ValueError("engineering_model_selection_invalid")
         if "project_binding" in plan:
             binding = plan["project_binding"]
+            required_binding_keys = {
+                "project_id", "task_key", "task_revision", "acceptance_criteria",
+                "task_title", "task_description",
+                "allowed_paths", "repository_id", "base_commit",
+                "protected_test_sha256", "protected_test_count",
+                "protected_test_paths", "implementation_base_sha256",
+                "criterion_command_map",
+            }
+            optional_binding_keys = {"m12d_repository_report"}
+            report_binding = binding.get("m12d_repository_report") if type(binding) is dict else None
             if (type(binding) is not dict
-                    or set(binding) != {
-                        "project_id", "task_key", "task_revision", "acceptance_criteria",
-                        "task_title", "task_description",
-                        "allowed_paths", "repository_id", "base_commit",
-                        "protected_test_sha256", "protected_test_count",
-                        "protected_test_paths", "implementation_base_sha256",
-                        "criterion_command_map",
-                    }
+                    or set(binding) not in (required_binding_keys, required_binding_keys | optional_binding_keys)
+                    or (report_binding is not None and (
+                        type(report_binding) is not dict
+                        or set(report_binding) != {"report_id", "snapshot_sha256"}
+                        or not isinstance(report_binding.get("report_id"), str)
+                        or not re.fullmatch(r"[0-9a-f]{32}", report_binding["report_id"])
+                        or not isinstance(report_binding.get("snapshot_sha256"), str)
+                        or not _HEX64.fullmatch(report_binding["snapshot_sha256"])
+                    ))
                     or any(not isinstance(binding.get(key), str) or not binding[key]
                            for key in ("project_id", "task_key", "task_revision", "task_title",
                                        "task_description",
