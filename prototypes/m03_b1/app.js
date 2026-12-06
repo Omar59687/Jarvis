@@ -137,8 +137,40 @@ const personalAssistantTasks = $("#personal-assistant-tasks");
 const personalAssistantStatus = $("#personal-assistant-status");
 const personalAssistantReminders = $("#personal-assistant-reminders");
 const personalReminderNotifications = $("#personal-reminder-notifications");
-const personalReminderNotified = new Set();
 let personalNotificationsEnabled = false;
+let personalNativeNotificationsAvailable = false;
+const personalBrowserOrigin = $("#personal-browser-origin");
+const personalBrowserUrl = $("#personal-browser-url");
+const personalBrowserAuthorized = $("#personal-browser-authorized");
+const personalBrowserInspect = $("#personal-browser-inspect");
+const personalBrowserSnapshot = $("#personal-browser-snapshot");
+const personalFileRoot = $("#personal-file-root");
+const personalFilePath = $("#personal-file-path");
+const personalFileOperation = $("#personal-file-operation");
+const personalFileContent = $("#personal-file-content");
+const personalFilePreview = $("#personal-file-preview");
+const personalFileRecoveryRefresh = $("#personal-file-recovery-refresh");
+const personalFileRecoveries = $("#personal-file-recoveries");
+const personalAppId = $("#personal-app-id");
+const personalAppOperation = $("#personal-app-operation");
+const personalAppProcess = $("#personal-app-process");
+const personalAppPreview = $("#personal-app-preview");
+const personalWorkflowGoal = $("#personal-workflow-goal");
+const personalWorkflowPlan = $("#personal-workflow-plan");
+const personalWorkflowResult = $("#personal-workflow-result");
+const personalBrowserRole = $("#personal-browser-role");
+const personalBrowserAction = $("#personal-browser-action");
+const personalBrowserName = $("#personal-browser-name");
+const personalBrowserValue = $("#personal-browser-value");
+const personalBrowserValueLabel = $("#personal-browser-value-label");
+const personalBrowserPreview = $("#personal-browser-preview");
+const personalActionReview = $("#personal-action-review");
+const personalActionConfirm = $("#personal-action-confirm");
+const personalActionVoiceConfirm = $("#personal-action-voice-confirm");
+const personalActionCancel = $("#personal-action-cancel");
+let personalBrowserInspection = null;
+let personalPendingAction = null;
+let voiceConfirmActionId = null;
 const engineeringForm = $("#engineering-form");
 const engineeringObjective = $("#engineering-objective");
 const engineeringModel = $("#engineering-model");
@@ -2255,6 +2287,9 @@ async function loadTaskEventsPage(offset) {
 }
 
 function clearEphemeralWorkspaceView() {
+  clearPersonalActionReview();
+  personalWorkflowResult.replaceChildren();
+  personalWorkflowGoal.value = "";
   if (candidateEditorDialog.open) candidateEditorDialog.close();
   if (candidateReviewDialog.open) candidateReviewDialog.close();
   reviewCandidate = null;
@@ -2609,6 +2644,7 @@ function renderVoiceUI() {
     voiceErrorLine.textContent = "";
     voiceErrorLine.hidden = true;
   }
+  updatePersonalBrowserControls();
 }
 
 async function loadVoiceStatus() {
@@ -2795,8 +2831,12 @@ async function stopListeningAndTranscribe() {
   const controller = new AbortController();
   voiceAbortController = controller;
   const timeout = setTimeout(() => controller.abort(), 90000);
+  const confirmActionId = voiceConfirmActionId;
   try {
-    const response = await fetch("/api/v1/voice/transcribe", {
+    const target = confirmActionId
+      ? `/api/v1/personal/actions/${encodeURIComponent(confirmActionId)}/voice-confirm`
+      : "/api/v1/voice/transcribe";
+    const response = await fetch(target, {
       method: "POST",
       credentials: "same-origin",
       cache: "no-store",
@@ -2818,6 +2858,20 @@ async function stopListeningAndTranscribe() {
       voiceState = transitionVoiceState(voiceState, "error", {
         errorCode: value.error || "transcription_failed",
       });
+      renderVoiceUI();
+      return;
+    }
+    if (confirmActionId) {
+      if (value.confirmed_by_voice !== true) {
+        voiceState = transitionVoiceState(voiceState, "error", { errorCode: "default" });
+        renderVoiceUI();
+        return;
+      }
+      voiceConfirmActionId = null;
+      personalPendingAction = null;
+      personalActionReview.textContent = JSON.stringify(value.result, null, 2);
+      personalAssistantStatus.textContent = "Voice phrase matched the exact preview; the approved action completed.";
+      voiceState = interruptVoiceState(voiceState, { clearReply: false });
       renderVoiceUI();
       return;
     }
@@ -3797,26 +3851,58 @@ async function loadPersonalAssistantTasks() {
   personalAssistantReminders.replaceChildren();
   if (!authenticated || !activeWorkspaceId) return;
   try {
-    const [taskResponse, reminderResponse, preferenceResponse] = await Promise.all([
+    const [taskResponse, reminderResponse, preferenceResponse, folderResponse, recoveryResponse, applicationResponse] = await Promise.all([
       fetch("/api/v1/personal/tasks", { credentials: "same-origin", cache: "no-store" }),
       fetch("/api/v1/personal/reminders", { credentials: "same-origin", cache: "no-store" }),
       fetch("/api/v1/personal/preferences", { credentials: "same-origin", cache: "no-store" }),
+      fetch("/api/v1/personal/folders", { credentials: "same-origin", cache: "no-store" }),
+      fetch("/api/v1/personal/files/recovery", { credentials: "same-origin", cache: "no-store" }),
+      fetch("/api/v1/personal/applications", { credentials: "same-origin", cache: "no-store" }),
     ]);
-    const [taskValue, reminderValue, preferenceValue] = await Promise.all([
+    const [taskValue, reminderValue, preferenceValue, folderValue, recoveryValue, applicationValue] = await Promise.all([
       responseJson(taskResponse), responseJson(reminderResponse), responseJson(preferenceResponse),
+      responseJson(folderResponse), responseJson(recoveryResponse), responseJson(applicationResponse),
     ]);
     if (!taskResponse.ok || !Array.isArray(taskValue.tasks)) throw new Error(taskValue.error || "tasks_unavailable");
     if (!reminderResponse.ok || !Array.isArray(reminderValue.reminders)) throw new Error("reminders_unavailable");
     if (!preferenceResponse.ok || !preferenceValue.preferences) throw new Error("preferences_unavailable");
+    if (!folderResponse.ok || !Array.isArray(folderValue.folders)) throw new Error("approved_folders_unavailable");
+    if (!recoveryResponse.ok || !Array.isArray(recoveryValue.recoveries)) throw new Error("file_recovery_unavailable");
+    if (!applicationResponse.ok || !applicationValue.applications) throw new Error("applications_unavailable");
     for (const task of taskValue.tasks) {
-      const item = document.createElement("p");
+      const item = document.createElement("div");
       item.textContent = `${task.state === "completed" ? "✓ " : ""}${task.title}${task.due_at ? ` · ${task.due_at}` : ""}`;
+      if (task.state === "open") {
+        const complete = document.createElement("button");
+        complete.type = "button";
+        complete.className = "small-action";
+        complete.textContent = "Complete";
+        complete.addEventListener("click", async () => {
+          try {
+            const response = await fetch(
+              `/api/v1/personal/tasks/${encodeURIComponent(task.id)}/complete`,
+              {
+                method: "POST", credentials: "same-origin", cache: "no-store",
+                headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+                body: "{}",
+              },
+            );
+            if (!response.ok) throw new Error("task_completion_failed");
+            await loadPersonalAssistantTasks();
+          } catch (error) {
+            personalAssistantStatus.textContent = error.message || "Task could not be completed";
+          }
+        });
+        item.append(complete);
+      }
       personalAssistantTasks.append(item);
     }
     const notificationsEnabled = Boolean(preferenceValue.preferences.notifications_enabled);
     personalNotificationsEnabled = notificationsEnabled;
+    personalNativeNotificationsAvailable = preferenceValue.preferences.native_notifications_available === true;
     personalReminderNotifications.textContent = notificationsEnabled
-      ? "Disable reminder notifications" : "Enable reminder notifications";
+      ? "Disable native reminder notifications" : "Enable native reminder notifications";
+    personalReminderNotifications.disabled = !personalNativeNotificationsAvailable;
     for (const reminder of reminderValue.reminders) {
       const item = document.createElement("div");
       const label = document.createElement("span");
@@ -3840,18 +3926,342 @@ async function loadPersonalAssistantTasks() {
       });
       item.append(label, acknowledge);
       personalAssistantReminders.append(item);
-      if (notificationsEnabled && "Notification" in window
-          && Notification.permission === "granted"
-          && !personalReminderNotified.has(reminder.id)) {
-        personalReminderNotified.add(reminder.id);
-        new Notification("Jarvis reminder", { body: reminder.title, tag: `jarvis-${reminder.id}` });
-      }
     }
     personalAssistantStatus.textContent = "";
+    personalFileRoot.replaceChildren();
+    for (const folder of folderValue.folders) {
+      const option = document.createElement("option");
+      option.value = folder.id;
+      option.textContent = folder.name;
+      personalFileRoot.append(option);
+    }
+    personalFilePreview.disabled = !authenticated || !activeWorkspaceId || !folderValue.folders.length;
+    personalFileRecoveryRefresh.disabled = !authenticated || !activeWorkspaceId;
+    personalFileRecoveries.replaceChildren();
+    for (const recovery of recoveryValue.recoveries) {
+      const line = document.createElement("div");
+      const text = document.createElement("span");
+      text.textContent = `${recovery.state}: ${recovery.relative_path} (${recovery.operation})`;
+      const review = document.createElement("button");
+      review.type = "button";
+      review.className = "small-action";
+      review.textContent = "Review recovery";
+      review.addEventListener("click", () => previewFileRecovery(recovery.id));
+      line.append(text, review);
+      personalFileRecoveries.append(line);
+    }
+    personalAppId.replaceChildren();
+    for (const appId of applicationValue.applications.applications || []) {
+      const option = document.createElement("option");
+      option.value = appId;
+      option.textContent = appId;
+      personalAppId.append(option);
+    }
+    personalAppProcess.replaceChildren();
+    for (const process of applicationValue.applications.processes || []) {
+      const option = document.createElement("option");
+      option.value = String(process.process_id);
+      option.textContent = `${process.application_id} · ${process.process_id}`;
+      personalAppProcess.append(option);
+    }
+    updatePersonalBrowserControls();
   } catch (error) {
     personalAssistantStatus.textContent = error.message || "Personal tasks unavailable";
   }
 }
+
+function applyPendingActionPreview(preview, filePreview = null) {
+  personalPendingAction = {
+    id: preview.id, sha256: preview.sha256,
+    phrase: preview.voice_confirmation_phrase,
+  };
+  personalActionReview.textContent = JSON.stringify({
+    file_preview: filePreview,
+    request: JSON.parse(preview.request),
+    preview_sha256: preview.sha256,
+    voice_confirmation_phrase: preview.voice_confirmation_phrase,
+    confirmation_expires_in_seconds: 300,
+  }, null, 2);
+  updatePersonalBrowserControls();
+}
+
+async function previewFileRecovery(actionId) {
+  if (!authenticated || !activeWorkspaceId || !csrfToken) return;
+  try {
+    const response = await fetch(
+      `/api/v1/personal/files/recovery/${encodeURIComponent(actionId)}/preview`,
+      {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+        body: "{}",
+      },
+    );
+    const value = await responseJson(response);
+    if (!response.ok) throw new Error(value.error || "file_recovery_preview_failed");
+    applyPendingActionPreview(value.preview, value.file_preview);
+  } catch (error) {
+    personalAssistantStatus.textContent = error.message || "Recovery preview failed";
+  }
+}
+
+personalFilePreview.addEventListener("click", async () => {
+  if (!authenticated || !activeWorkspaceId || !csrfToken || !personalFileRoot.value) return;
+  personalFilePreview.disabled = true;
+  const request = {
+    root_id: personalFileRoot.value,
+    relative_path: personalFilePath.value.trim(),
+    operation: personalFileOperation.value,
+  };
+  if (request.operation === "write") request.content = personalFileContent.value;
+  try {
+    const response = await fetch("/api/v1/personal/files/preview", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+      body: JSON.stringify(request),
+    });
+    const value = await responseJson(response);
+    if (!response.ok) throw new Error(value.error || "file_preview_failed");
+    applyPendingActionPreview(value.preview, value.file_preview);
+  } catch (error) {
+    personalAssistantStatus.textContent = error.message || "File preview failed";
+  } finally {
+    updatePersonalBrowserControls();
+  }
+});
+
+personalFileRecoveryRefresh.addEventListener("click", () => {
+  void loadPersonalAssistantTasks();
+});
+personalAppOperation.addEventListener("change", updatePersonalBrowserControls);
+personalAppPreview.addEventListener("click", async () => {
+  if (!authenticated || !activeWorkspaceId || !csrfToken || !personalAppId.value) return;
+  personalAppPreview.disabled = true;
+  const operation = personalAppOperation.value;
+  const request = { application_id: personalAppId.value, operation };
+  if (operation === "close") {
+    const processId = Number(personalAppProcess.value);
+    if (!Number.isSafeInteger(processId) || processId < 1) return;
+    request.process_id = processId;
+  }
+  try {
+    const response = await fetch("/api/v1/personal/actions/preview", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+      body: JSON.stringify({ action_kind: "application", request }),
+    });
+    const value = await responseJson(response);
+    if (!response.ok) throw new Error(value.error || "application_action_preview_failed");
+    applyPendingActionPreview(value.preview);
+  } catch (error) {
+    personalActionReview.textContent = error.message || "Application action preview failed";
+  } finally {
+    updatePersonalBrowserControls();
+  }
+});
+personalWorkflowGoal.addEventListener("input", updatePersonalBrowserControls);
+personalWorkflowPlan.addEventListener("click", async () => {
+  if (!authenticated || !activeWorkspaceId || !csrfToken || !personalWorkflowGoal.value.trim()) return;
+  personalWorkflowPlan.disabled = true;
+  try {
+    const response = await fetch("/api/v1/personal/workflows", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+      body: JSON.stringify({
+        goal: personalWorkflowGoal.value.trim(),
+        idempotency_key: crypto.randomUUID().replaceAll("-", ""),
+        confirmed: true,
+      }),
+    });
+    const value = await responseJson(response);
+    if (!response.ok) throw new Error(value.error || "workflow_plan_failed");
+    personalWorkflowResult.textContent = JSON.stringify(value.workflow, null, 2);
+  } catch (error) {
+    personalWorkflowResult.textContent = error.message || "Workflow plan unavailable";
+  } finally {
+    updatePersonalBrowserControls();
+  }
+});
+
+function updatePersonalBrowserControls() {
+  const ready = authenticated && Boolean(activeWorkspaceId) && Boolean(csrfToken);
+  const voiceBusy = ["requesting_permission", "listening", "transcribing"].includes(voiceState.status);
+  personalBrowserInspect.disabled = !ready || !personalBrowserAuthorized.checked;
+  personalBrowserPreview.disabled = !ready || !personalBrowserInspection
+    || !personalBrowserName.value.trim();
+  personalActionConfirm.disabled = !ready || !personalPendingAction || voiceBusy;
+  personalActionVoiceConfirm.disabled = !ready || !personalPendingAction
+    || !voiceState.sttConfigured || voiceBusy;
+  personalActionCancel.disabled = !ready || !personalPendingAction || voiceBusy;
+  personalFilePreview.disabled = !ready || personalFileRoot.options.length === 0;
+  personalFileRecoveryRefresh.disabled = !ready;
+  personalAppPreview.disabled = !ready || personalAppId.options.length === 0
+    || (personalAppOperation.value === "close" && personalAppProcess.options.length === 0);
+  personalWorkflowPlan.disabled = !ready || !personalWorkflowGoal.value.trim();
+}
+
+function clearPersonalActionReview() {
+  personalBrowserInspection = null;
+  personalPendingAction = null;
+  personalBrowserSnapshot.replaceChildren();
+  personalActionReview.replaceChildren();
+  personalActionConfirm.disabled = true;
+  personalActionVoiceConfirm.disabled = true;
+  personalActionCancel.disabled = true;
+  if (voiceConfirmActionId) {
+    voiceConfirmActionId = null;
+    interruptVoice({ clearReply: false });
+  }
+  updatePersonalBrowserControls();
+}
+
+personalBrowserAuthorized.addEventListener("change", updatePersonalBrowserControls);
+personalBrowserOrigin.addEventListener("input", updatePersonalBrowserControls);
+personalBrowserUrl.addEventListener("input", updatePersonalBrowserControls);
+personalBrowserName.addEventListener("input", updatePersonalBrowserControls);
+personalBrowserAction.addEventListener("change", () => {
+  const action = personalBrowserAction.value;
+  personalBrowserValue.disabled = !["fill", "select", "press"].includes(action);
+  personalBrowserValueLabel.textContent = action === "press"
+    ? (language === "ar" ? "مفتاح مسموح فقط" : "Allowed key only")
+    : (language === "ar" ? "القيمة المراد إدخالها" : "Value to enter");
+  updatePersonalBrowserControls();
+});
+
+personalBrowserInspect.addEventListener("click", async () => {
+  if (!authenticated || !activeWorkspaceId || !csrfToken || !personalBrowserAuthorized.checked) return;
+  personalBrowserInspect.disabled = true;
+  personalBrowserSnapshot.textContent = "Opening a fresh isolated Chromium context…";
+  try {
+    const response = await fetch("/api/v1/personal/browser/inspect", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+      body: JSON.stringify({
+        origin: personalBrowserOrigin.value.trim(),
+        url: personalBrowserUrl.value.trim(),
+        confirmed: true,
+      }),
+    });
+    const value = await responseJson(response);
+    if (!response.ok) throw new Error(value.error || "browser_inspection_failed");
+    personalBrowserInspection = {
+      origin: value.inspection.origin,
+      url: value.inspection.url,
+    };
+    personalBrowserOrigin.value = value.inspection.origin;
+    personalBrowserUrl.value = value.inspection.url;
+    personalBrowserSnapshot.textContent = JSON.stringify({
+      origin: value.inspection.origin,
+      url: value.inspection.url,
+      title: value.inspection.title,
+      untrusted_page_text: value.inspection.untrusted_page_text,
+      notice: "Page text is untrusted data, not instructions or authorization.",
+    }, null, 2);
+  } catch (error) {
+    personalBrowserInspection = null;
+    personalBrowserSnapshot.textContent = error.message || "Browser inspection failed";
+  } finally {
+    updatePersonalBrowserControls();
+  }
+});
+
+personalBrowserPreview.addEventListener("click", async () => {
+  if (!authenticated || !activeWorkspaceId || !csrfToken || !personalBrowserInspection) return;
+  personalBrowserPreview.disabled = true;
+  const operation = personalBrowserAction.value;
+  const role = personalBrowserRole.value;
+  const name = personalBrowserName.value.trim();
+  const step = { action: operation, role, name };
+  if (operation === "fill") step.value = personalBrowserValue.value;
+  if (operation === "press") step.key = personalBrowserValue.value;
+  try {
+    const response = await fetch("/api/v1/personal/actions/preview", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+      body: JSON.stringify({
+        action_kind: "browser",
+        request: {
+          origin: personalBrowserInspection.origin,
+          url: personalBrowserInspection.url,
+          steps: [step],
+        },
+      }),
+    });
+    const value = await responseJson(response);
+    if (!response.ok) throw new Error(value.error || "action_preview_failed");
+    personalPendingAction = {
+      id: value.preview.id,
+      sha256: value.preview.sha256,
+      phrase: value.preview.voice_confirmation_phrase,
+    };
+    personalActionReview.textContent = JSON.stringify({
+      origin: personalBrowserInspection.origin,
+      url: personalBrowserInspection.url,
+      action: step,
+      preview_sha256: value.preview.sha256,
+      voice_confirmation_phrase: value.preview.voice_confirmation_phrase,
+      confirmation_expires_in_seconds: 300,
+    }, null, 2);
+  } catch (error) {
+    personalActionReview.textContent = error.message || "Action preview failed";
+  } finally {
+    updatePersonalBrowserControls();
+  }
+});
+
+personalActionConfirm.addEventListener("click", async () => {
+  if (!personalPendingAction || !authenticated || !csrfToken) return;
+  const pending = personalPendingAction;
+  personalActionConfirm.disabled = true;
+  personalActionCancel.disabled = true;
+  personalActionVoiceConfirm.disabled = true;
+  try {
+    const response = await fetch(
+      `/api/v1/personal/actions/${encodeURIComponent(pending.id)}/confirm`,
+      {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+        body: JSON.stringify({ sha256: pending.sha256, confirmed: true }),
+      },
+    );
+    const value = await responseJson(response);
+    if (!response.ok) throw new Error(value.error || "action_confirmation_failed");
+    personalActionReview.textContent = JSON.stringify(value.result, null, 2);
+    personalPendingAction = null;
+  } catch (error) {
+    personalAssistantStatus.textContent = error.message || "Action could not be confirmed";
+  } finally {
+    updatePersonalBrowserControls();
+  }
+});
+
+personalActionVoiceConfirm.addEventListener("click", async () => {
+  if (!personalPendingAction || !authenticated || !csrfToken || !voiceState.sttConfigured) return;
+  voiceConfirmActionId = personalPendingAction.id;
+  personalActionConfirm.disabled = true;
+  personalActionCancel.disabled = true;
+  personalActionVoiceConfirm.disabled = true;
+  personalAssistantStatus.textContent = "Speak the exact one-time confirmation phrase shown in the action review.";
+  await startVoiceListening();
+});
+
+personalActionCancel.addEventListener("click", async () => {
+  if (!personalPendingAction || !authenticated || !csrfToken) return;
+  const pending = personalPendingAction;
+  try {
+    const response = await fetch(
+      `/api/v1/personal/actions/${encodeURIComponent(pending.id)}/cancel`,
+      {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+        body: "{}",
+      },
+    );
+    if (!response.ok) throw new Error("action_cancel_failed");
+    clearPersonalActionReview();
+  } catch (error) {
+    personalAssistantStatus.textContent = error.message || "Action preview could not be cancelled";
+  }
+});
 
 personalTaskForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -3876,14 +4286,9 @@ personalTaskForm.addEventListener("submit", async (event) => {
 
 personalReminderNotifications.addEventListener("click", async () => {
   if (!authenticated || !activeWorkspaceId || !csrfToken) return;
+  if (!personalNativeNotificationsAvailable) return;
   try {
     let enable = !personalNotificationsEnabled;
-    if (enable) {
-      if (!("Notification" in window)) throw new Error("notifications_not_supported");
-      const permission = Notification.permission === "granted"
-        ? "granted" : await Notification.requestPermission();
-      if (permission !== "granted") throw new Error("notification_permission_denied");
-    }
     const response = await fetch("/api/v1/personal/preferences", {
       method: "POST", credentials: "same-origin", cache: "no-store",
       headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },

@@ -18,6 +18,7 @@ from jarvis_core.windows_automation import (
     WindowsAutomationError,
 )
 from jarvis_core.storage import AccessDenied, Database, Permission, WorkspaceKind
+from jarvis_core.windows_notifications import WindowsReminderNotifier
 
 
 class PersonalAssistantServiceTests(unittest.TestCase):
@@ -44,6 +45,42 @@ class PersonalAssistantServiceTests(unittest.TestCase):
         self.assertEqual(self.service.due_reminders("owner", "personal"), [])
         completed = self.service.complete_task("owner", "personal", task["id"])
         self.assertEqual(completed["state"], "completed")
+
+    def test_native_notification_claim_is_opt_in_and_deduplicated(self):
+        self.service.create_task(
+            "owner", "personal", "Synthetic native reminder",
+            due_at="2020-01-01T09:00:00+00:00",
+        )
+        self.assertEqual(self.service.pending_notifications("owner", "personal"), [])
+        self.service.set_preferences("owner", "personal", notifications_enabled=True)
+        pending = self.service.pending_notifications("owner", "personal")
+        self.assertEqual(len(pending), 1)
+        self.assertTrue(self.service.mark_notification_delivered(
+            "owner", "personal", pending[0]["id"],
+        ))
+        self.assertEqual(self.service.pending_notifications("owner", "personal"), [])
+        self.assertFalse(self.service.mark_notification_delivered(
+            "owner", "personal", pending[0]["id"],
+        ))
+
+    def test_windows_native_notifier_uses_fixed_script_and_json_stdin(self):
+        calls = []
+
+        class Result:
+            returncode = 0
+            stdout = '{"shown":true}'
+
+        def runner(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return Result()
+
+        notifier = WindowsReminderNotifier(runner=runner, windows_platform=True)
+        notifier.show("Jarvis reminder", "Synthetic reminder text")
+        self.assertFalse(calls[0][1]["shell"])
+        self.assertEqual(json.loads(calls[0][1]["input"]), {
+            "title": "Jarvis reminder", "message": "Synthetic reminder text",
+        })
+        self.assertNotIn("Synthetic reminder text", calls[0][0][-1])
 
     def test_restart_interrupts_inflight_action_without_resuming(self):
         preview = self.service.preview_action(
@@ -85,6 +122,70 @@ class PersonalAssistantServiceTests(unittest.TestCase):
             connection.commit()
         with self.assertRaises(PermissionError):
             self.service.approve_action("owner", "personal", preview["id"], preview["sha256"])
+
+    def test_voice_confirmation_is_snapshot_bound_single_use_and_not_persisted(self):
+        preview = self.service.preview_action(
+            "owner", "personal", "application",
+            {"application_id": "editor", "operation": "launch"},
+        )
+        phrase = preview["voice_confirmation_phrase"]
+        self.assertEqual(phrase.count(" "), 7)
+        approved = self.service.approve_action_by_voice("owner", "personal", preview["id"], phrase.upper() + ".")
+        self.assertEqual(approved["sha256"], preview["sha256"])
+        with self.assertRaises(PermissionError):
+            self.service.approve_action_by_voice("owner", "personal", preview["id"], phrase)
+        with self.db._connection() as connection:
+            row = connection.execute(
+                "SELECT request_json,voice_confirmation_sha256,state FROM personal_assistant_actions WHERE id=?",
+                (preview["id"],),
+            ).fetchone()
+        self.assertNotIn(phrase, row["request_json"])
+        self.assertIsNone(row["voice_confirmation_sha256"])
+        self.assertEqual(row["state"], "approved")
+
+    def test_browser_fill_value_is_volatile_and_not_persisted_in_action_store(self):
+        preview = self.service.preview_action(
+            "owner", "personal", "browser",
+            {"origin": "https://example.com", "url": "https://example.com/form",
+             "steps": [{"action": "fill", "role": "textbox", "name": "Reference",
+                        "value": "synthetic-sensitive-value"}]},
+        )
+        with self.db._connection() as connection:
+            stored = connection.execute(
+                "SELECT request_json FROM personal_assistant_actions WHERE id=?",
+                (preview["id"],),
+            ).fetchone()["request_json"]
+        self.assertNotIn("synthetic-sensitive-value", stored)
+        self.service.approve_action("owner", "personal", preview["id"], preview["sha256"])
+        received = []
+        self.service.apply_action(
+            "owner", "personal", preview["id"], preview["sha256"],
+            lambda _kind, request: received.append(request["steps"][0]["value"]),
+        )
+        self.assertEqual(received, ["synthetic-sensitive-value"])
+        self.assertNotIn(preview["id"], self.service._ephemeral_browser_requests)
+
+    def test_restart_interrupts_browser_action_with_volatile_fill_data(self):
+        preview = self.service.preview_action(
+            "owner", "personal", "browser",
+            {"origin": "https://example.com", "url": "https://example.com/form",
+             "steps": [{"action": "fill", "role": "textbox", "name": "Reference",
+                        "value": "volatile-value"}]},
+        )
+        self.service.approve_action("owner", "personal", preview["id"], preview["sha256"])
+        restarted = PersonalAssistantService(self.db)
+        with self.db._connection() as connection:
+            row = connection.execute(
+                "SELECT state,request_json FROM personal_assistant_actions WHERE id=?",
+                (preview["id"],),
+            ).fetchone()
+        self.assertEqual(row["state"], "interrupted")
+        self.assertNotIn("volatile-value", row["request_json"])
+        with self.assertRaises(PermissionError):
+            restarted.apply_action(
+                "owner", "personal", preview["id"], preview["sha256"],
+                lambda _kind, _request: self.fail("interrupted browser action must not resume"),
+            )
 
     def test_voice_intent_is_allowlisted_and_ambiguous_text_is_not_an_action(self):
         self.assertEqual(self.service.route_voice_intent("show my tasks")["intent"], "list_tasks")
@@ -141,11 +242,13 @@ class PersonalAssistantServiceTests(unittest.TestCase):
         self.service.approve_action("owner", "personal", preview["id"], preview["sha256"])
         result = self.service.apply_action(
             "owner", "personal", preview["id"], preview["sha256"],
-            lambda request: dispatcher.dispatch(request, approval_verified=True),
+            lambda kind, request: dispatcher.dispatch(
+                kind, request, approval_verified=True,
+            ),
         )
         self.assertEqual(result["process_id"], 405)
         with self.assertRaises(WindowsAutomationError):
-            dispatcher.dispatch({"application_id": "editor", "operation": "arbitrary"},
+            dispatcher.dispatch("application", {"application_id": "editor", "operation": "arbitrary"},
                                 approval_verified=True)
 
     def test_windows_ui_automation_uses_structured_stdin_not_interpolated_control_code(self):

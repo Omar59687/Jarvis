@@ -1,73 +1,91 @@
 # M12-E Differential Security Review
 
-**Review scope:** Changes from baseline `f2d8b6b59c4ad4348ed9ed06c3398d49ac396f84` on `feature/m12-e-personal-assistant`.
+**Review scope:** Follow-up changes from `6da1f00c12e4e2b55322444e3c80cfade97c1179` on `feature/m12-e-personal-assistant`, compared against baseline `f2d8b6b59c4ad4348ed9ed06c3398d49ac396f84`.
 
-**Coverage:** Focused review of new schema, `PersonalAssistantService`, new authenticated routes, tests, and runner. This is not an independent security certification or review of the entire Jarvis codebase.
-
-**Differential context:** The follow-up diff is additive (no existing permission
-checks or production gates were removed). Blast radius for action dispatch is
-one authenticated `/personal/actions/{id}/confirm` route, one trusted server
-dispatcher injection point, and the two platform adapters; repository search
-found one production `apply_action` caller. Mission proposal uses one existing
-MissionService adapter and one authenticated route.
+**Coverage:** Focused review of Playwright, action dispatch/voice challenge, approved-root files, native notifications, authenticated routes, and acceptance scripts. This is not independent security certification. No live browser/UI/toast action was performed.
 
 ## Findings
 
-### High — Application/UI adapters are usable only when injected by trusted server construction
+### High — Approved-root operations are not an OS-enforced same-user sandbox
 
-`PersonalAssistantService.apply_action` accepts a Python callback. The HTTP
-confirmation route now dispatches only through the server-injected
-`WindowsPersonalActionDispatcher`, which accepts fixed application/UI operation
-shapes and current digest approval. The trusted server must construct its
-`ApplicationGrant` registry from owner-approved absolute executable paths; the
-registry defaults to absent. Never expose callback names or app registration
-from model output, and ensure a client renders the exact preview before posting
-confirmation.
+`ApprovedFolderMutationAdapter` resolves an active approved root, rejects
+traversal and reparse components, rechecks the target immediately before use,
+limits content to small UTF-8 text, and replaces files atomically in the same
+directory. The checks are still Python path-based; a same-user process can race
+a Windows reparse-point replacement between the final check and filesystem
+operation. Operations are limited to write/delete and one-level empty-directory
+create/remove, never recursive deletion. Do not treat this as protection from a
+hostile process under the same Windows account.
 
-### Medium — Task completion and reminder acknowledgement are distinct state changes
+### High — Playwright site JavaScript runs in Chromium
 
-Reminder acknowledgement clears `due_at`; it does not complete or delete the task. This is intentional in the current foundation, but callers must not represent reminder acknowledgement as task completion.
+The adapter restricts all HTTP(S) requests and WebSockets to the exact approved
+M12-D HTTPS origin, validates/pins a public DNS address, enables Chromium's
+sandbox, creates a fresh context without cookies/storage/permissions/downloads
+or service workers, limits structured steps/requests/time, and closes the
+browser/context in `finally`. The target site's JavaScript still executes as
+ordinary browser content. This is not a separately verified OS sandbox.
 
-### Medium — Notifications are foreground-tab only
+### Medium — Live Chromium and Windows platform behavior remain unverified
 
-The preference controls opt-in browser Notification delivery from the active
-dashboard. No scheduler, tray bridge, or background notification worker is
-wired. Closing Jarvis stops delivery.
+The owner explicitly prohibited live browser sessions in this task. Browser
+acceptance uses injected runtime fakes; Windows launch/UIA and notification
+tests use fake process/runner seams. The Playwright package/Chromium runtime
+were installed, but neither Chromium nor a real app/window/notification was
+launched. The M12-D synchronous DNS resolver can also outlast request deadlines.
 
-### Medium — Isolated browser, voice confirmation, and user-facing preview remain unavailable
+### Medium — App grants are trusted-construction only
 
-The real runner requests an exact authorization phrase but then stops because
-isolated browser automation and voice-bound confirmation are absent. The
-dashboard does not yet provide an action preview/confirmation screen, and no
-real desktop action was accepted or executed in this change.
+The app catalog is empty by default. Registered absolute executable paths and
+fixed arguments must be injected by trusted server construction. Client/model
+input cannot register an executable or select a callback. Action review binds
+the exact request digest and click/one-use voice phrase; voice phrase is not
+speaker biometric verification.
 
-### Medium — Reminder delivery is foreground-tab only
+### Medium — Native toast depends on Windows PowerShell/WinForms availability
 
-Browser notifications are polled while the authenticated dashboard tab remains
-visible. Closing Jarvis or the tab stops delivery; this does not provide
-background notifications or a durable scheduler.
+The notifier uses a fixed non-interactive PowerShell script, passes title/body
+as JSON stdin, and uses `shell=False`. It is called only after persisted
+workspace/principal opt-in and due-time checks. The actual tray balloon display
+was not tested on this host, and notification processing stops when the Jarvis
+backend stops.
 
-## Positive controls observed
+Because the Windows shell and SQLite do not share a transaction, a crash after
+the balloon is displayed but before `notification_sent_at` commits can produce
+one duplicate reminder after restart. Delivery is at-least-once across that
+failure window; it does not mark a task completed.
 
-- Additive schema uses principal/workspace keys and checks current READ/WRITE permissions in service methods.
-- HTTP entry points reuse paired-session, selected-workspace, same-origin, and CSRF enforcement.
-- Mutating action records bind canonical request SHA-256 and are single-use; cancellation and restart interruption prevent automatic execution.
-- Action approval expires after five minutes; dispatch rechecks current workspace permissions and holds a SQLite write transaction during the bounded adapter call so permission revocation cannot race the OS action.
-- Audit metadata contains action kind/digest or due-time presence, not task details or request bodies.
-- Voice intents are fixed-pattern and unsupported text maps to `unsupported`.
-- Windows app launch uses registered `.exe` paths, fixed registration-time
-  arguments, and `shell=False`; close uses `WM_CLOSE`.
-- UI Automation calls only `invoke` and `toggle` for a unique
-  AutomationId under a process owned by the app adapter. The fixed script uses
-  JSON stdin, has an 8-second subprocess timeout, and does not accept source.
-- No arbitrary command interface, credential access, model invocation, browser
-  launch, or network code was added.
+## Positive controls
 
-## Verification and remaining gaps
+- Schema migrations v26/v27 bind one-use voice confirmation hashes and
+  deduplicate native reminder delivery; v28 keeps browser fill values
+  process-local and marks affected previews non-resumable after restart.
+- Confirmation/dispatch rechecks READ/WRITE in the trusted service; bounded
+  action execution is serialized against permission revocation.
+- Browser routing validates current workspace/principal origin grants for
+  browser requests and WebSockets; snapshots are returned as explicitly
+  untrusted text and dashboard code uses `textContent`.
+- Folder mutation requires an active `approved_roots` record, exact before
+  snapshot, secret-pattern filtering, small file/empty-directory bounds, and
+  explicit digest-bound approval. Recovery is inspection plus a new approval,
+  never automatic replay/rollback.
+- Voice WAV and transcript are not persisted. Only a one-use phrase digest is
+  retained, and cleared upon approval/cancellation/expiry.
+- No model, external agent, arbitrary shell, credential extraction, or personal
+  browser profile access was added. M09, M11, M12-B/C/D, and GitHub gates remain.
 
-Focused unit, authenticated HTTP, and storage migration tests ran; see the
-implementation acceptance report. No live UI/browser/Windows action was
-performed. No isolated browser driver is present in repository dependencies;
-no dependency was installed. Workspace/path symlink behavior for personal
-folder mutation remains unverified because arbitrary approved-folder writes
-are not implemented. M12-E remains partial.
+## Differential context and verification
+
+The follow-up adds the browser adapter, file adapter, native notifier, and
+authenticated routes; no pre-existing execution restrictions were removed.
+Production `apply_action` has two authenticated HTTP entry points (click-confirm
+and voice-confirm) and focused service tests; both dispatch only via the trusted
+server registry.
+
+The focused acceptance suite covers browser isolation policy with injected
+Playwright runtime, path validation/recovery with synthetic temp roots, voice
+challenge replay denial, exact action confirmation, native-notifier payload
+through a fake runner, and authenticated HTTP behavior. These tests do not
+prove live Chromium/Windows sandboxing, same-user path race resistance, actual
+microphone recognition, or native toast display. See
+[M12-E implementation](M12E_PERSONAL_ASSISTANT.md) for current command results.

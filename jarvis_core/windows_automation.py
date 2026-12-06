@@ -106,6 +106,17 @@ class WindowsApplicationAdapter:
         process = self._processes[(application_id, process_id)]
         return "running" if process.poll() is None else "stopped"
 
+    def list_authorized_applications(self) -> tuple[str, ...]:
+        """Expose grant IDs only; never disclose registered executable paths."""
+        return tuple(sorted(self._applications))
+
+    def list_running_processes(self) -> tuple[dict[str, object], ...]:
+        running = []
+        for (application_id, process_id), process in tuple(self._processes.items()):
+            if process.poll() is None:
+                running.append({"application_id": application_id, "process_id": process_id})
+        return tuple(running)
+
     def close(self, application_id: str, process_id: int, *, owner_confirmed: bool) -> bool:
         if owner_confirmed is not True:
             raise WindowsAutomationError("owner_confirmation_required")
@@ -266,18 +277,58 @@ class ApprovedFileMutationAdapter:
         )
 
 
-class WindowsPersonalActionDispatcher:
+class PersonalActionDispatcher:
     """Fixed action-kind registry for use only inside an approved action callback."""
 
-    def __init__(self, applications: WindowsApplicationAdapter,
-                 ui_automation: WindowsUIAutomationAdapter):
-        if ui_automation._applications is not applications:
+    def __init__(
+        self,
+        applications: WindowsApplicationAdapter | None = None,
+        ui_automation: WindowsUIAutomationAdapter | None = None,
+        browser: Any | None = None,
+        files: Any | None = None,
+    ):
+        if (applications is None) != (ui_automation is None):
+            raise ValueError("application and UI adapters must be configured together")
+        if ui_automation is not None and ui_automation._applications is not applications:
             raise ValueError("UI Automation must share the registered application set")
+        if applications is None and browser is None:
+            raise ValueError("at least one approved personal action adapter is required")
         self.applications = applications
         self.ui_automation = ui_automation
+        self.browser = browser
+        self.files = files
 
-    def validate_preview(self, action_kind: str, request: dict[str, Any]) -> None:
+    def application_catalog(self) -> dict[str, Any]:
+        if self.applications is None:
+            return {"applications": [], "processes": []}
+        return {
+            "applications": list(self.applications.list_authorized_applications()),
+            "processes": list(self.applications.list_running_processes()),
+        }
+
+    def validate_preview(
+        self, action_kind: str, request: dict[str, Any], *,
+        actor_id: str | None = None, workspace_id: str | None = None,
+    ) -> None:
         if not isinstance(request, dict):
+            raise WindowsAutomationError("action_not_allowlisted")
+        if action_kind == "browser":
+            if self.browser is None or not actor_id or not workspace_id:
+                raise WindowsAutomationError("browser_action_unavailable")
+            try:
+                self.browser.validate_request(actor_id, workspace_id, request)
+            except Exception:
+                raise WindowsAutomationError("browser_request_rejected") from None
+            return
+        if action_kind == "file":
+            if self.files is None or not actor_id or not workspace_id:
+                raise WindowsAutomationError("personal_file_adapter_unavailable")
+            try:
+                self.files.validate_request(actor_id, workspace_id, request)
+            except Exception:
+                raise WindowsAutomationError("personal_file_preview_rejected") from None
+            return
+        if self.applications is None:
             raise WindowsAutomationError("action_not_allowlisted")
         application_id = request.get("application_id")
         if not isinstance(application_id, str):
@@ -304,9 +355,32 @@ class WindowsPersonalActionDispatcher:
                 return
         raise WindowsAutomationError("action_not_allowlisted")
 
-    def dispatch(self, request: dict[str, Any], *, approval_verified: bool) -> dict[str, Any]:
+    def dispatch(
+        self, action_kind: str, request: dict[str, Any], *, approval_verified: bool,
+        actor_id: str | None = None, workspace_id: str | None = None,
+    ) -> dict[str, Any]:
         if approval_verified is not True or not isinstance(request, dict):
             raise WindowsAutomationError("approved_action_required")
+        if action_kind == "browser":
+            if self.browser is None or not actor_id or not workspace_id:
+                raise WindowsAutomationError("browser_action_unavailable")
+            try:
+                return self.browser.execute(
+                    actor_id, workspace_id, request, approval_verified=True,
+                )
+            except Exception:
+                raise WindowsAutomationError("browser_workflow_rejected") from None
+        if action_kind == "file":
+            if self.files is None or not actor_id or not workspace_id:
+                raise WindowsAutomationError("personal_file_adapter_unavailable")
+            try:
+                return self.files.apply(
+                    actor_id, workspace_id, request, approval_verified=True,
+                )
+            except Exception:
+                raise WindowsAutomationError("personal_file_operation_rejected") from None
+        if self.applications is None or self.ui_automation is None:
+            raise WindowsAutomationError("action_not_allowlisted")
         application_id = request.get("application_id")
         operation = request.get("operation")
         if operation == "launch" and set(request) == {"application_id", "operation"}:
@@ -336,3 +410,6 @@ class WindowsPersonalActionDispatcher:
             return {"operation": operation, "application_id": application_id,
                     "process_id": process_id, "result": result}
         raise WindowsAutomationError("action_not_allowlisted")
+
+
+WindowsPersonalActionDispatcher = PersonalActionDispatcher

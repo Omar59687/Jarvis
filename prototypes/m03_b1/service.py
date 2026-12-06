@@ -91,8 +91,11 @@ from jarvis_core.personal_assistant import (
     PersonalAssistantService, PersonalMissionWorkflowAdapter,
 )
 from jarvis_core.windows_automation import (
-    WindowsAutomationError, WindowsPersonalActionDispatcher,
+    PersonalActionDispatcher, WindowsAutomationError,
 )
+from jarvis_core.personal_browser import PersonalBrowserError, PlaywrightBrowserAdapter
+from jarvis_core.personal_files import ApprovedFolderMutationAdapter, PersonalFolderError
+from jarvis_core.windows_notifications import WindowsReminderNotifier
 from jarvis_core.missions import MissionService
 from jarvis_core.mission_planning import MissionPlanningService
 from jarvis_core.project_intelligence import (
@@ -792,7 +795,8 @@ class LocalChatServer(ThreadingHTTPServer):
                  github_credentials=None,
                  live_external_agents_enabled: bool = False,
                  external_provider_registry: ExternalProviderRegistry | None = None,
-                 personal_action_dispatcher: WindowsPersonalActionDispatcher | None = None):
+                 personal_action_dispatcher: PersonalActionDispatcher | None = None,
+                 personal_reminder_notifier=None):
         if actor_id is None:
             if database is not None or database_path is not None:
                 raise ValueError("database configuration requires an explicit actor ID")
@@ -964,9 +968,39 @@ class LocalChatServer(ThreadingHTTPServer):
         self.proactivity = ProactivityService(configured_database) if configured_database else None
         self.personal_assistant = PersonalAssistantService(configured_database) if configured_database else None
         if (personal_action_dispatcher is not None
-                and not isinstance(personal_action_dispatcher, WindowsPersonalActionDispatcher)):
-            raise ValueError("personal_action_dispatcher must be a trusted WindowsPersonalActionDispatcher")
-        self.personal_action_dispatcher = personal_action_dispatcher
+                and not isinstance(personal_action_dispatcher, PersonalActionDispatcher)):
+            raise ValueError("personal_action_dispatcher must be a trusted PersonalActionDispatcher")
+        self.personal_browser = (
+            PlaywrightBrowserAdapter(configured_database)
+            if configured_database is not None else None
+        )
+        self.personal_files = (
+            ApprovedFolderMutationAdapter(configured_database)
+            if configured_database is not None else None
+        )
+        self.personal_action_dispatcher = (
+            personal_action_dispatcher
+            if personal_action_dispatcher is not None
+            else (PersonalActionDispatcher(
+                browser=self.personal_browser, files=self.personal_files,
+            )
+                  if self.personal_browser is not None else None)
+        )
+        self.personal_reminder_notifier = (
+            personal_reminder_notifier
+            if personal_reminder_notifier is not None
+            else (WindowsReminderNotifier() if os.name == "nt" else None)
+        )
+        self._personal_notification_stop = threading.Event()
+        self._personal_notification_thread = None
+        if (self.personal_assistant is not None and self.personal_reminder_notifier is not None
+                and configured_actor is not None):
+            self._personal_notification_thread = threading.Thread(
+                target=self._personal_notification_loop,
+                args=(configured_actor,),
+                name="jarvis-personal-reminders",
+                daemon=True,
+            )
         self.missions = MissionService(configured_database, self.orchestration) if configured_database else None
         self.personal_workflows = (
             PersonalMissionWorkflowAdapter(self.missions, MissionPlanningService())
@@ -1005,6 +1039,34 @@ class LocalChatServer(ThreadingHTTPServer):
                 daemon=True,
             )
             self._conversation_memory_thread.start()
+        if self._personal_notification_thread is not None:
+            self._personal_notification_thread.start()
+
+    def _personal_notification_loop(self, actor_id: str) -> None:
+        while not self._personal_notification_stop.wait(15.0):
+            try:
+                self.deliver_personal_notifications_once(actor_id)
+            except Exception:
+                LOGGER.warning("Personal reminder delivery pass failed")
+
+    def deliver_personal_notifications_once(self, actor_id: str) -> int:
+        assistant = self.personal_assistant
+        notifier = self.personal_reminder_notifier
+        if assistant is None or notifier is None:
+            return 0
+        delivered = 0
+        for workspace_id in assistant.notification_scopes(actor_id):
+            for reminder in assistant.pending_notifications(
+                actor_id, workspace_id, limit=1,
+            ):
+                notifier.show("Jarvis reminder", reminder["title"])
+                if assistant.mark_notification_delivered(
+                    actor_id, workspace_id, reminder["id"],
+                ):
+                    delivered += 1
+                if delivered >= 3:
+                    return delivered
+        return delivered
 
     def _conversation_memory_sweep(self) -> None:
         while not self._conversation_memory_stop.is_set():
@@ -1035,6 +1097,13 @@ class LocalChatServer(ThreadingHTTPServer):
 
     def service_actions(self) -> None:
         """Run bounded local checks only while the explicitly started server serves."""
+        if (self.personal_assistant is not None
+                and time.monotonic() - getattr(self, "_last_action_expiry_sweep", 0.0) >= 30.0):
+            self._last_action_expiry_sweep = time.monotonic()
+            try:
+                self.personal_assistant.expire_pending_actions(limit=100)
+            except Exception:
+                LOGGER.warning("Personal action expiry sweep failed")
         if self.proactivity is None:
             return
         try:
@@ -1056,6 +1125,9 @@ class LocalChatServer(ThreadingHTTPServer):
         self._conversation_memory_stop.set()
         if self._conversation_memory_thread is not None:
             self._conversation_memory_thread.join(timeout=2)
+        self._personal_notification_stop.set()
+        if self._personal_notification_thread is not None:
+            self._personal_notification_thread.join(timeout=2)
         if self.engineering_workers is not None:
             self.engineering_workers.shutdown(timeout=5.0)
         super().server_close()
@@ -1364,7 +1436,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._developer_get(path, query)
             return
         if path in {f"{API_PREFIX}/personal/tasks", f"{API_PREFIX}/personal/preferences",
-                    f"{API_PREFIX}/personal/reminders"}:
+                    f"{API_PREFIX}/personal/reminders", f"{API_PREFIX}/personal/folders",
+                    f"{API_PREFIX}/personal/files/recovery",
+                    f"{API_PREFIX}/personal/applications"}:
             if self._reject_foreign_origin_if_present():
                 return
             self._personal_assistant_get(path)
@@ -1439,6 +1513,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if query:
                 self._discard_bounded_request_body(8192)
                 self._json(404, {"error": "not_found"})
+                return
+            voice_confirmation = re.fullmatch(
+                rf"{re.escape(API_PREFIX)}/personal/actions/([0-9a-f]{{32}})/voice-confirm",
+                path,
+            )
+            if voice_confirmation:
+                self._personal_voice_action_confirm(voice_confirmation.group(1))
                 return
             self._personal_assistant_post(path)
             return
@@ -3840,8 +3921,44 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 self._json(200, {"tasks": assistant.list_tasks(actor, workspace)})
             elif path.endswith("/reminders"):
                 self._json(200, {"reminders": assistant.due_reminders(actor, workspace)})
+            elif path.endswith("/folders"):
+                roots = self.server.database.list_approved_roots(actor, workspace)
+                self._json(200, {"folders": [
+                    {"id": root.id, "name": Path(root.canonical_path).name or root.canonical_path}
+                    for root in roots
+                ]})
+            elif path.endswith("/files/recovery"):
+                files = self.server.personal_files
+                if files is None:
+                    self._json(503, {"error": "personal_file_adapter_unavailable"})
+                    return
+                items = []
+                for action in assistant.list_interrupted_file_actions(actor, workspace):
+                    try:
+                        status = files.inspect_recovery(actor, workspace, action["request"])
+                    except PersonalFolderError:
+                        status = {
+                            "state": "manual_review_required",
+                            "operation": action["request"].get("operation"),
+                            "root_id": action["request"].get("root_id"),
+                            "relative_path": action["request"].get("relative_path"),
+                            "content_returned": False,
+                        }
+                    items.append({"id": action["id"], **status})
+                self._json(200, {"recoveries": items})
+            elif path.endswith("/applications"):
+                dispatcher = self.server.personal_action_dispatcher
+                self._json(
+                    200,
+                    {"applications": dispatcher.application_catalog()
+                     if dispatcher is not None else {"applications": [], "processes": []}},
+                )
             else:
-                self._json(200, {"preferences": assistant.get_preferences(actor, workspace)})
+                preferences = assistant.get_preferences(actor, workspace)
+                preferences["native_notifications_available"] = (
+                    self.server.personal_reminder_notifier is not None
+                )
+                self._json(200, {"preferences": preferences})
         except AccessDenied:
             self._json(404, {"error": "workspace_unavailable"})
         except Exception:
@@ -3861,13 +3978,65 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(503, {"error": "personal_assistant_unavailable"})
             return
         try:
+            task_complete_match = re.fullmatch(
+                rf"{re.escape(API_PREFIX)}/personal/tasks/([0-9a-f]{{32}})/complete", path,
+            )
+            if task_complete_match:
+                if value:
+                    raise ValueError("invalid task completion request")
+                result = assistant.complete_task(actor, workspace, task_complete_match.group(1))
+                self._json(200, {"task": result})
+                return
+            recovery_match = re.fullmatch(
+                rf"{re.escape(API_PREFIX)}/personal/files/recovery/([0-9a-f]{{32}})/preview", path,
+            )
+            if recovery_match:
+                if value or self.server.personal_files is None:
+                    self._json(400, {"error": "file_recovery_request_invalid"})
+                    return
+                interrupted = assistant.get_interrupted_action(
+                    actor, workspace, recovery_match.group(1),
+                )
+                request, file_preview = self.server.personal_files.prepare_recovery(
+                    actor, workspace, interrupted["request"],
+                )
+                preview = assistant.preview_action(actor, workspace, "file", request)
+                self._json(201, {"preview": preview, "file_preview": file_preview})
+                return
+            if path == f"{API_PREFIX}/personal/browser/inspect":
+                browser = (
+                    self.server.personal_action_dispatcher.browser
+                    if self.server.personal_action_dispatcher is not None else None
+                )
+                if (set(value) != {"origin", "url", "confirmed"}
+                        or value.get("confirmed") is not True
+                        or browser is None):
+                    self._json(400, {"error": "browser_inspection_confirmation_required"})
+                    return
+                report = browser.inspect(
+                    actor, workspace, value["origin"], value["url"],
+                    confirmed=True,
+                )
+                self._json(200, {"inspection": report})
+                return
+            if path == f"{API_PREFIX}/personal/files/preview":
+                if self.server.personal_files is None:
+                    self._json(503, {"error": "personal_file_adapter_unavailable"})
+                    return
+                file_request, file_preview = self.server.personal_files.prepare(
+                    actor, workspace, value,
+                )
+                preview = assistant.preview_action(actor, workspace, "file", file_request)
+                self._json(201, {"preview": preview, "file_preview": file_preview})
+                return
             if path == f"{API_PREFIX}/personal/actions/preview":
                 if (set(value) != {"action_kind", "request"}
-                        or value.get("action_kind") not in {"application", "ui"}
+                        or value.get("action_kind") not in {"application", "ui", "browser"}
                         or self.server.personal_action_dispatcher is None):
                     raise ValueError("invalid action preview")
                 self.server.personal_action_dispatcher.validate_preview(
                     value["action_kind"], value["request"],
+                    actor_id=actor, workspace_id=workspace,
                 )
                 preview = assistant.preview_action(
                     actor, workspace, value["action_kind"], value["request"],
@@ -3889,6 +4058,15 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 )
                 self._json(201, {"workflow": result})
                 return
+            cancel_match = re.fullmatch(
+                rf"{re.escape(API_PREFIX)}/personal/actions/([0-9a-f]{{32}})/cancel", path,
+            )
+            if cancel_match:
+                if value:
+                    raise ValueError("invalid cancellation request")
+                assistant.cancel_action(actor, workspace, cancel_match.group(1))
+                self._json(200, {"cancelled": True})
+                return
             action_match = re.fullmatch(
                 rf"{re.escape(API_PREFIX)}/personal/actions/([0-9a-f]{{32}})/confirm", path,
             )
@@ -3905,8 +4083,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 assistant.approve_action(actor, workspace, action_id, digest)
                 result = assistant.apply_action(
                     actor, workspace, action_id, digest,
-                    lambda request: self.server.personal_action_dispatcher.dispatch(
-                        request, approval_verified=True,
+                    lambda kind, request: self.server.personal_action_dispatcher.dispatch(
+                        kind, request, approval_verified=True,
+                        actor_id=actor, workspace_id=workspace,
                     ),
                 )
                 self._json(200, {"result": result})
@@ -3923,6 +4102,10 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if path == f"{API_PREFIX}/personal/preferences":
                 if set(value) - {"notifications_enabled", "timezone"}:
                     raise ValueError("invalid preferences")
+                if (value.get("notifications_enabled") is True
+                        and self.server.personal_reminder_notifier is None):
+                    self._json(503, {"error": "native_notifications_unavailable"})
+                    return
                 result = assistant.set_preferences(
                     actor, workspace,
                     notifications_enabled=value.get("notifications_enabled", False),
@@ -3945,10 +4128,76 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not_found"})
         except AccessDenied:
             self._json(404, {"error": "workspace_unavailable"})
-        except (PermissionError, WindowsAutomationError):
+        except (PermissionError, WindowsAutomationError, PersonalBrowserError):
             self._json(409, {"error": "personal_action_stale_or_rejected"})
+        except PersonalFolderError:
+            self._json(409, {"error": "personal_file_request_rejected"})
         except (TypeError, ValueError):
             self._json(400, {"error": "personal_assistant_request_rejected"})
+
+    def _personal_voice_action_confirm(self, action_id: str) -> None:
+        context = self._authenticated_workspace(write=True)
+        if context is None:
+            self._discard_bounded_request_body(self.server.voice_service.max_audio_bytes)
+            return
+        session_id, _, actor, workspace = context
+        assistant = self.server.personal_assistant
+        dispatcher = self.server.personal_action_dispatcher
+        voice = self.server.voice_service
+        if assistant is None or dispatcher is None:
+            self._discard_bounded_request_body(voice.max_audio_bytes)
+            self._json(503, {"error": "voice_action_unavailable"})
+            return
+        if voice.stt is None:
+            self._discard_bounded_request_body(voice.max_audio_bytes)
+            self._json(503, {"error": "voice_stt_not_configured"})
+            return
+        try:
+            language = normalize_stt_language_hint(
+                self.headers.get("X-Jarvis-Voice-Language"),
+            )
+        except VoiceAudioValidationError:
+            self._discard_bounded_request_body(voice.max_audio_bytes)
+            self._json(400, {"error": "invalid_language"})
+            return
+        audio_bytes = self._read_wav_audio(voice.max_audio_bytes)
+        if audio_bytes is None:
+            return
+        state, _ = self.server.sessions.begin_voice(session_id)
+        if state == "unauthorized":
+            self._json(401, {"error": "authentication_required"})
+            return
+        if state == "busy":
+            self._json(409, {"error": "voice_in_progress"})
+            return
+        if state == "rate_limited":
+            self._json(429, {"error": "rate_limited"})
+            return
+        try:
+            transcription = voice.transcribe(audio_bytes, language=language)
+            approved = assistant.approve_action_by_voice(
+                actor, workspace, action_id, transcription.text,
+            )
+            result = assistant.apply_action(
+                actor, workspace, action_id, approved["sha256"],
+                lambda kind, request: dispatcher.dispatch(
+                    kind, request, approval_verified=True,
+                    actor_id=actor, workspace_id=workspace,
+                ),
+            )
+            self._json(200, {"confirmed_by_voice": True, "result": result})
+        except VoiceAudioValidationError:
+            self._json(400, {"error": "invalid_audio"})
+        except VoiceModelUnavailableError:
+            self._json(503, {"error": "stt_model_unavailable"})
+        except VoiceTimeoutError:
+            self._json(504, {"error": "transcription_timeout"})
+        except (PermissionError, WindowsAutomationError):
+            self._json(409, {"error": "voice_confirmation_or_action_rejected"})
+        except Exception:
+            self._json(502, {"error": "voice_action_failed"})
+        finally:
+            self.server.sessions.end_voice(session_id)
 
     def _proactivity_preferences_update(self) -> None:
         context = self._authenticated_workspace(write=True)

@@ -514,7 +514,7 @@ security gates. See [M11-A limited-scope closure](M11A_CLOSURE.md).
 
 **Open / preserved limitations:** Live authenticated GitHub browsing through the VS Code extension was not completed (acceptance backend lacked a GitHub App client ID), source-citation click navigation is not yet included, repository Q&A does not establish exhaustive call-site discovery, the UI is an initial functional integration, manual service startup and resource headroom remain usability considerations, production execution remains HTTP 423, and M11-A workflow diagnosis remains HTTP 503. See [M11-B VS Code integration](M11B_VSCODE.md).
 
-### M12-E personal assistant foundation (2026-12-06)
+### M12-E personal assistant implementation follow-up (2026-12-07)
 
 **Confirmed scope:** Build on existing workspace/principal authorization,
 audit, SQLite, authenticated loopback, local voice, and orchestration interfaces.
@@ -522,19 +522,23 @@ All consequential actions require an explicit preview and digest-bound owner
 approval. No unrestricted shell, arbitrary control, credential access,
 continuous monitoring, or automatic consequential action is allowed.
 
-**Implemented (partial):** Schema v24 personal tasks/reminders/preferences,
-v25 action preview expiry, and digest-bound action records; authenticated preview/confirm routes for
-trusted configured Windows app/UI adapters; a fixed executable launcher and
-bounded UIA patterns; browser-tab notification delivery; and workflow proposals
-through existing M08 missions. Plans remain unapproved and missions
-simulation-only.
+**Implemented (delivery; live acceptance deferred):** Add schema v26 voice
+confirmation hashes, v27 native-notification delivery fencing, and v28 marking
+browser fill payloads as in-memory-only. Playwright Python 1.65.3 with
+greenlet 3.5.6 and matching Chromium Headless Shell are pinned and installed.
+The dispatcher handles isolated origin-granted Chromium workflows, fixed
+Windows app/UI adapters, and approved-root file/empty-folder operations after
+digest-bound preview and click or one-use voice phrase confirmation. Native
+reminders are opt-in and run while the operator-started service is active.
+Workflow proposals reuse MissionService and remain authorization/simulation-only.
 
-**Open / blocked:** Isolated browser automation needs an approved browser
-runtime/driver not present in repository dependencies. Voice audio is not yet
-bound to action confirmation; arbitrary approved-folder file writes and
-background notifications are unavailable. The real acceptance runner fails
-closed. No package was installed. M09/M11/M12-B/C/D and GitHub restrictions
-remain unchanged. See [M12-E](M12E_PERSONAL_ASSISTANT.md).
+**Remaining gates:** Live Chromium, Windows UI, real local-STT voice confirmation,
+filesystem reparse-point behavior, and native-toast acceptance were not run
+because this task explicitly forbade live browser/UI sessions and model loading.
+Same-user Windows reparse-point races are not OS-isolated; file changes are
+limited to small UTF-8 files and single-level empty directories. App grants are
+server-construction-only and default empty. Existing M09/M11/M12-B/C/D and
+GitHub restrictions remain unchanged. See [M12-E](M12E_PERSONAL_ASSISTANT.md).
 
 
 ### M12-A Project Intelligence, Persistent State, and Orchestration Foundation (2026-12-02)

@@ -400,6 +400,93 @@
         <p id="personal-assistant-status" role="status" aria-live="polite"></p>
         <div id="personal-assistant-tasks" aria-live="polite"></div>
         <div id="personal-assistant-reminders" aria-live="polite"></div>
+        <div class="personal-browser-controls">
+          <h3 data-en="Authorized browser workflow" data-ar="سير عمل المتصفح المصرح">Authorized browser workflow</h3>
+          <p data-en="Use only a previously approved M12-D HTTPS origin. Page content is untrusted; each action must be reviewed and confirmed." data-ar="استخدم فقط نطاق HTTPS معتمدًا مسبقًا عبر M12-D. محتوى الصفحة غير موثوق؛ راجع كل إجراء وأكّده.">Use only a previously approved M12-D HTTPS origin. Page content is untrusted; each action must be reviewed and confirmed.</p>
+          <label><span data-en="Approved origin" data-ar="النطاق المعتمد">Approved origin</span>
+            <input id="personal-browser-origin" maxlength="255" placeholder="https://example.com">
+          </label>
+          <label><span data-en="Page URL" data-ar="عنوان الصفحة">Page URL</span>
+            <input id="personal-browser-url" maxlength="2048" type="url">
+          </label>
+          <label class="proactivity-field">
+            <input id="personal-browser-authorized" type="checkbox">
+            <span data-en="I own or am authorized to use this origin" data-ar="أملك هذا النطاق أو لدي تصريح باستخدامه">I own or am authorized to use this origin</span>
+          </label>
+          <button id="personal-browser-inspect" class="small-action" type="button" disabled data-en="Inspect isolated page" data-ar="فحص الصفحة المعزولة">Inspect isolated page</button>
+          <pre id="personal-browser-snapshot" aria-label="Untrusted page snapshot" data-en-aria-label="Untrusted page snapshot" data-ar-aria-label="لقطة صفحة غير موثوقة"></pre>
+          <div class="proactivity-controls">
+            <label><span data-en="Control role" data-ar="نوع عنصر التحكم">Control role</span>
+              <select id="personal-browser-role" class="workspace-select">
+                <option value="button">button</option><option value="link">link</option>
+                <option value="textbox">textbox</option><option value="searchbox">searchbox</option>
+                <option value="checkbox">checkbox</option><option value="radio">radio</option>
+                <option value="combobox">combobox</option><option value="menuitem">menuitem</option>
+                <option value="tab">tab</option>
+              </select>
+            </label>
+            <label><span data-en="Action" data-ar="الإجراء">Action</span>
+              <select id="personal-browser-action" class="workspace-select">
+                <option value="click">click</option><option value="fill">fill</option>
+                <option value="check">check</option><option value="uncheck">uncheck</option>
+                <option value="select">select</option><option value="press">press</option>
+              </select>
+            </label>
+            <label><span data-en="Exact accessible name" data-ar="الاسم الميسر المطابق">Exact accessible name</span>
+              <input id="personal-browser-name" maxlength="500">
+            </label>
+            <label><span id="personal-browser-value-label" data-en="Value or allowed key" data-ar="قيمة أو مفتاح مسموح">Value or allowed key</span>
+              <input id="personal-browser-value" maxlength="500" autocomplete="off">
+            </label>
+          <button id="personal-browser-preview" class="small-action" type="button" disabled data-en="Preview action" data-ar="معاينة الإجراء">Preview action</button>
+          </div>
+          <h3 data-en="Approved-folder file changes" data-ar="تغييرات الملفات في المجلدات المعتمدة">Approved-folder file changes</h3>
+          <label><span data-en="Approved folder" data-ar="المجلد المعتمد">Approved folder</span>
+            <select id="personal-file-root" class="workspace-select"></select>
+          </label>
+          <label><span data-en="Relative path" data-ar="المسار النسبي">Relative path</span>
+            <input id="personal-file-path" maxlength="500">
+          </label>
+          <label><span data-en="Operation" data-ar="العملية">Operation</span>
+            <select id="personal-file-operation" class="workspace-select">
+              <option value="write">write</option><option value="delete">delete</option>
+              <option value="mkdir">mkdir</option><option value="rmdir">rmdir (empty folder only)</option>
+            </select>
+          </label>
+          <label><span data-en="UTF-8 file contents (max 2 KiB)" data-ar="محتوى UTF-8 (حد أقصى 2 كيلوبايت)">UTF-8 file contents (max 2 KiB)</span>
+            <textarea id="personal-file-content" maxlength="2048"></textarea>
+          </label>
+          <button id="personal-file-preview" class="small-action" type="button" disabled data-en="Preview file change" data-ar="معاينة تغيير الملف">Preview file change</button>
+        <div class="proactivity-controls">
+            <button id="personal-file-recovery-refresh" class="small-action" type="button" disabled data-en="Check interrupted changes" data-ar="فحص التغييرات المنقطعة">Check interrupted changes</button>
+          </div>
+          <div id="personal-file-recoveries" aria-live="polite"></div>
+          <h3 data-en="Personal workflow proposal" data-ar="مقترح سير عمل شخصي">Personal workflow proposal</h3>
+          <label><span data-en="Workflow goal" data-ar="هدف سير العمل">Workflow goal</span>
+            <input id="personal-workflow-goal" maxlength="4000">
+          </label>
+          <button id="personal-workflow-plan" class="small-action" type="button" disabled data-en="Create reviewable plan" data-ar="إنشاء خطة للمراجعة">Create reviewable plan</button>
+          <pre id="personal-workflow-result" aria-live="polite"></pre>
+          <h3 data-en="Authorized applications" data-ar="التطبيقات المصرح بها">Authorized applications</h3>
+          <label><span data-en="Application" data-ar="التطبيق">Application</span>
+            <select id="personal-app-id" class="workspace-select"></select>
+          </label>
+          <label><span data-en="Lifecycle action" data-ar="إجراء دورة الحياة">Lifecycle action</span>
+            <select id="personal-app-operation" class="workspace-select">
+              <option value="launch">launch</option><option value="close">close</option>
+            </select>
+          </label>
+          <label><span data-en="Running process" data-ar="العملية قيد التشغيل">Running process</span>
+            <select id="personal-app-process" class="workspace-select"></select>
+          </label>
+          <button id="personal-app-preview" class="small-action" type="button" disabled data-en="Preview application action" data-ar="معاينة إجراء التطبيق">Preview application action</button>
+          <pre id="personal-action-review" aria-label="Action review" data-en-aria-label="Action review" data-ar-aria-label="مراجعة الإجراء"></pre>
+          <div class="proactivity-controls">
+            <button id="personal-action-confirm" class="small-action" type="button" disabled data-en="Confirm action" data-ar="تأكيد الإجراء">Confirm action</button>
+            <button id="personal-action-voice-confirm" class="small-action" type="button" disabled data-en="Confirm by voice" data-ar="التأكيد بالصوت">Confirm by voice</button>
+            <button id="personal-action-cancel" class="small-action reject-action" type="button" disabled data-en="Cancel preview" data-ar="إلغاء المعاينة">Cancel preview</button>
+          </div>
+        </div>
       </section>
       <section id="external-delegation-panel" class="proactivity-panel" aria-labelledby="external-delegation-heading">
         <div class="memory-heading">

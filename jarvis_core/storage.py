@@ -20,7 +20,7 @@ from typing import Iterator, Protocol, Sequence
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 28
 REQUIRED_BACKUP_COLUMNS = {
     "workspaces": {"id", "name", "kind", "created_at"},
     "workspace_permissions": {
@@ -1704,6 +1704,27 @@ DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
     ),
 ))
 
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=26,
+    statements=(
+        "ALTER TABLE personal_assistant_actions ADD COLUMN voice_confirmation_sha256 TEXT",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=27,
+    statements=(
+        "ALTER TABLE personal_assistant_tasks ADD COLUMN notification_sent_at TEXT",
+        "CREATE INDEX personal_assistant_reminder_due ON personal_assistant_tasks(workspace_id,principal_id,state,due_at,notification_sent_at)",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=28,
+    statements=(
+        "ALTER TABLE personal_assistant_actions ADD COLUMN ephemeral_payload INTEGER NOT NULL DEFAULT 0 CHECK(ephemeral_payload IN (0,1))",
+    ),
+))
 
 def default_database_path(app_name: str = "Jarvis") -> Path:
     """Return a per-user database path without creating it."""

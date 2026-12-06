@@ -226,17 +226,17 @@ for exact limits, acceptance evidence, and deferred real acceptance.
 
 ## 15. M12-E Personal Assistant Foundation
 
-M12-E adds additive schema v24 personal tasks/reminders plus v25 action approval
-expiry, opt-in notification
-preferences, scoped authenticated task/preference routes, deterministic
-voice-intent classification, and digest-bound action preview/approval records
-in `jarvis_core/personal_assistant.py`. `jarvis_core/windows_automation.py`
-provides a fixed-executable Windows launcher and bounded UIA adapter; execution
-is exposed only through configured trusted adapters and digest-bound
-authenticated confirmation. Browser-tab reminder delivery is opt-in.
-Multi-step workflow proposals reuse M08 MissionService and remain awaiting
-explicit authorization. Isolated browser automation, voice-bound action
-confirmation, arbitrary approved-folder writes, background notifications, and
-real OS acceptance remain unavailable. Existing M09/M11/M12 and GitHub gates
-remain unchanged. See
-[M12-E implementation and acceptance](M12E_PERSONAL_ASSISTANT.md).
+M12-E extends schema v24 with v25 action expiry, v26 one-use voice challenge
+hashes, v27 notification deduplication, and v28 ephemeral browser fill values.
+`PersonalActionDispatcher` routes
+only fixed approved app/UI/Playwright/file adapters following exact digest
+preview and click or audio confirmation. `PlaywrightBrowserAdapter` launches a
+fresh headless Chromium context on demand, uses M12-D principal/workspace origin
+grants, DNS pinning, same-origin request/WebSocket filters, and always closes
+the context/browser. Approved-root file operations are bounded text writes,
+deletes and single-level empty-folder changes with restart inspection and
+owner-approved recovery. The local Windows notifier sends reminders only for
+opted-in scopes while Jarvis is running. Multi-step plans reuse M08 missions
+and stay awaiting authorization/simulation-only. Existing M09/M11/M12 and
+GitHub gates remain unchanged. Real browser/Windows behavior was not launched
+in this delivery. See [M12-E implementation and acceptance](M12E_PERSONAL_ASSISTANT.md).
