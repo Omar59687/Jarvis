@@ -389,10 +389,17 @@
           <label class="proactivity-field"><span data-en="Task or reminder" data-ar="مهمة أو تذكير">Task or reminder</span>
             <input id="personal-task-title" maxlength="200" required autocomplete="off">
           </label>
+          <label class="proactivity-field"><span data-en="Reminder time (optional)" data-ar="موعد التذكير (اختياري)">Reminder time (optional)</span>
+            <input id="personal-task-due" type="datetime-local">
+          </label>
           <button class="small-action" type="submit" data-en="Add" data-ar="إضافة">Add</button>
         </form>
+        <div class="proactivity-controls">
+          <button id="personal-reminder-notifications" class="small-action" type="button" data-en="Enable reminder notifications" data-ar="تفعيل إشعارات التذكير">Enable reminder notifications</button>
+        </div>
         <p id="personal-assistant-status" role="status" aria-live="polite"></p>
         <div id="personal-assistant-tasks" aria-live="polite"></div>
+        <div id="personal-assistant-reminders" aria-live="polite"></div>
       </section>
       <section id="external-delegation-panel" class="proactivity-panel" aria-labelledby="external-delegation-heading">
         <div class="memory-heading">

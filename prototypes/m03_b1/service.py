@@ -87,8 +87,14 @@ from jarvis_core.orchestration import (
     TaskState,
 )
 from jarvis_core.proactivity import ProactivityError, ProactivityService, suggestion_payload
-from jarvis_core.personal_assistant import PersonalAssistantService
+from jarvis_core.personal_assistant import (
+    PersonalAssistantService, PersonalMissionWorkflowAdapter,
+)
+from jarvis_core.windows_automation import (
+    WindowsAutomationError, WindowsPersonalActionDispatcher,
+)
 from jarvis_core.missions import MissionService
+from jarvis_core.mission_planning import MissionPlanningService
 from jarvis_core.project_intelligence import (
     ProjectConflictError,
     ProjectIntelligenceError,
@@ -785,7 +791,8 @@ class LocalChatServer(ThreadingHTTPServer):
                  github_app_client_id: str | None = None, github_client: GitHubClient | None = None,
                  github_credentials=None,
                  live_external_agents_enabled: bool = False,
-                 external_provider_registry: ExternalProviderRegistry | None = None):
+                 external_provider_registry: ExternalProviderRegistry | None = None,
+                 personal_action_dispatcher: WindowsPersonalActionDispatcher | None = None):
         if actor_id is None:
             if database is not None or database_path is not None:
                 raise ValueError("database configuration requires an explicit actor ID")
@@ -956,6 +963,15 @@ class LocalChatServer(ThreadingHTTPServer):
         )
         self.proactivity = ProactivityService(configured_database) if configured_database else None
         self.personal_assistant = PersonalAssistantService(configured_database) if configured_database else None
+        if (personal_action_dispatcher is not None
+                and not isinstance(personal_action_dispatcher, WindowsPersonalActionDispatcher)):
+            raise ValueError("personal_action_dispatcher must be a trusted WindowsPersonalActionDispatcher")
+        self.personal_action_dispatcher = personal_action_dispatcher
+        self.missions = MissionService(configured_database, self.orchestration) if configured_database else None
+        self.personal_workflows = (
+            PersonalMissionWorkflowAdapter(self.missions, MissionPlanningService())
+            if self.missions is not None else None
+        )
         if configured_database is not None and configured_actor is not None:
             with configured_database._connection() as connection:
                 recovery_scopes = connection.execute(
@@ -969,10 +985,9 @@ class LocalChatServer(ThreadingHTTPServer):
                     (Permission.READ.value, Permission.WRITE.value, configured_actor,
                      Permission.MANAGE_WORKSPACE.value),
                 ).fetchall()
-            recovery = MissionService(configured_database, self.orchestration)
             recovered_missions = 0
             for scope in recovery_scopes:
-                recovered_missions += len(recovery.recover_after_restart(
+                recovered_missions += len(self.missions.recover_after_restart(
                     configured_actor, scope["workspace_id"]))
             if recovered_missions:
                 LOGGER.info("Startup recovery processed %d active mission(s)", recovered_missions)
@@ -3846,6 +3861,56 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(503, {"error": "personal_assistant_unavailable"})
             return
         try:
+            if path == f"{API_PREFIX}/personal/actions/preview":
+                if (set(value) != {"action_kind", "request"}
+                        or value.get("action_kind") not in {"application", "ui"}
+                        or self.server.personal_action_dispatcher is None):
+                    raise ValueError("invalid action preview")
+                self.server.personal_action_dispatcher.validate_preview(
+                    value["action_kind"], value["request"],
+                )
+                preview = assistant.preview_action(
+                    actor, workspace, value["action_kind"], value["request"],
+                )
+                self._json(201, {"preview": preview})
+                return
+            if path == f"{API_PREFIX}/personal/workflows":
+                if (set(value) != {"goal", "idempotency_key", "confirmed"}
+                        or value.get("confirmed") is not True
+                        or not isinstance(value.get("goal"), str)
+                        or not isinstance(value.get("idempotency_key"), str)
+                        or self.server.personal_workflows is None):
+                    self._json(400, {"error": "personal_workflow_request_rejected"})
+                    return
+                result = self.server.personal_workflows.create_and_plan(
+                    actor, workspace, value["goal"],
+                    idempotency_key=value["idempotency_key"],
+                    owner_confirmed=True,
+                )
+                self._json(201, {"workflow": result})
+                return
+            action_match = re.fullmatch(
+                rf"{re.escape(API_PREFIX)}/personal/actions/([0-9a-f]{{32}})/confirm", path,
+            )
+            if action_match:
+                if (set(value) != {"sha256", "confirmed"}
+                        or value.get("confirmed") is not True
+                        or self.server.personal_action_dispatcher is None):
+                    self._json(409, {"error": "personal_action_unavailable_or_confirmation_required"})
+                    return
+                action_id = action_match.group(1)
+                digest = value.get("sha256")
+                if not isinstance(digest, str):
+                    raise ValueError("invalid action digest")
+                assistant.approve_action(actor, workspace, action_id, digest)
+                result = assistant.apply_action(
+                    actor, workspace, action_id, digest,
+                    lambda request: self.server.personal_action_dispatcher.dispatch(
+                        request, approval_verified=True,
+                    ),
+                )
+                self._json(200, {"result": result})
+                return
             if path == f"{API_PREFIX}/personal/tasks":
                 if set(value) - {"title", "details", "due_at"} or not isinstance(value.get("title"), str):
                     raise ValueError("invalid task")
@@ -3865,12 +3930,23 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 )
                 self._json(200, {"preferences": result})
                 return
+            reminder_prefix = f"{API_PREFIX}/personal/reminders/"
+            if path.startswith(reminder_prefix) and path.endswith("/ack"):
+                reminder_id = path[len(reminder_prefix):-4].rstrip("/")
+                if not re.fullmatch(r"[0-9a-f]{32}", reminder_id) or value:
+                    self._json(400, {"error": "personal_assistant_request_rejected"})
+                    return
+                assistant.acknowledge_reminder(actor, workspace, reminder_id)
+                self._json(200, {"acknowledged": True})
+                return
             if path == f"{API_PREFIX}/personal/voice-intent":
                 self._json(200, {"intent": assistant.route_voice_intent(value.get("transcript"))})
                 return
             self._json(404, {"error": "not_found"})
         except AccessDenied:
             self._json(404, {"error": "workspace_unavailable"})
+        except (PermissionError, WindowsAutomationError):
+            self._json(409, {"error": "personal_action_stale_or_rejected"})
         except (TypeError, ValueError):
             self._json(400, {"error": "personal_assistant_request_rejected"})
 

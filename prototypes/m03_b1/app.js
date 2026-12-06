@@ -132,8 +132,13 @@ const m12dReport = $("#m12d-report");
 const m12dSkillList = $("#m12d-skill-list");
 const personalTaskForm = $("#personal-task-form");
 const personalTaskTitle = $("#personal-task-title");
+const personalTaskDue = $("#personal-task-due");
 const personalAssistantTasks = $("#personal-assistant-tasks");
 const personalAssistantStatus = $("#personal-assistant-status");
+const personalAssistantReminders = $("#personal-assistant-reminders");
+const personalReminderNotifications = $("#personal-reminder-notifications");
+const personalReminderNotified = new Set();
+let personalNotificationsEnabled = false;
 const engineeringForm = $("#engineering-form");
 const engineeringObjective = $("#engineering-objective");
 const engineeringModel = $("#engineering-model");
@@ -3789,17 +3794,58 @@ async function loadWorkspaces(preferredWorkspaceId = null) {
 
 async function loadPersonalAssistantTasks() {
   personalAssistantTasks.replaceChildren();
+  personalAssistantReminders.replaceChildren();
   if (!authenticated || !activeWorkspaceId) return;
   try {
-    const response = await fetch("/api/v1/personal/tasks", {
-      credentials: "same-origin", cache: "no-store"
-    });
-    const value = await responseJson(response);
-    if (!response.ok || !Array.isArray(value.tasks)) throw new Error(value.error || "tasks_unavailable");
-    for (const task of value.tasks) {
+    const [taskResponse, reminderResponse, preferenceResponse] = await Promise.all([
+      fetch("/api/v1/personal/tasks", { credentials: "same-origin", cache: "no-store" }),
+      fetch("/api/v1/personal/reminders", { credentials: "same-origin", cache: "no-store" }),
+      fetch("/api/v1/personal/preferences", { credentials: "same-origin", cache: "no-store" }),
+    ]);
+    const [taskValue, reminderValue, preferenceValue] = await Promise.all([
+      responseJson(taskResponse), responseJson(reminderResponse), responseJson(preferenceResponse),
+    ]);
+    if (!taskResponse.ok || !Array.isArray(taskValue.tasks)) throw new Error(taskValue.error || "tasks_unavailable");
+    if (!reminderResponse.ok || !Array.isArray(reminderValue.reminders)) throw new Error("reminders_unavailable");
+    if (!preferenceResponse.ok || !preferenceValue.preferences) throw new Error("preferences_unavailable");
+    for (const task of taskValue.tasks) {
       const item = document.createElement("p");
       item.textContent = `${task.state === "completed" ? "✓ " : ""}${task.title}${task.due_at ? ` · ${task.due_at}` : ""}`;
       personalAssistantTasks.append(item);
+    }
+    const notificationsEnabled = Boolean(preferenceValue.preferences.notifications_enabled);
+    personalNotificationsEnabled = notificationsEnabled;
+    personalReminderNotifications.textContent = notificationsEnabled
+      ? "Disable reminder notifications" : "Enable reminder notifications";
+    for (const reminder of reminderValue.reminders) {
+      const item = document.createElement("div");
+      const label = document.createElement("span");
+      label.textContent = `${reminder.title} · ${reminder.due_at}`;
+      const acknowledge = document.createElement("button");
+      acknowledge.type = "button";
+      acknowledge.className = "small-action";
+      acknowledge.textContent = "Done";
+      acknowledge.addEventListener("click", async () => {
+        try {
+          const response = await fetch(`/api/v1/personal/reminders/${encodeURIComponent(reminder.id)}/ack`, {
+            method: "POST", credentials: "same-origin", cache: "no-store",
+            headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+            body: "{}",
+          });
+          if (!response.ok) throw new Error("reminder_acknowledgement_failed");
+          await loadPersonalAssistantTasks();
+        } catch (error) {
+          personalAssistantStatus.textContent = error.message || "Reminder could not be acknowledged";
+        }
+      });
+      item.append(label, acknowledge);
+      personalAssistantReminders.append(item);
+      if (notificationsEnabled && "Notification" in window
+          && Notification.permission === "granted"
+          && !personalReminderNotified.has(reminder.id)) {
+        personalReminderNotified.add(reminder.id);
+        new Notification("Jarvis reminder", { body: reminder.title, tag: `jarvis-${reminder.id}` });
+      }
     }
     personalAssistantStatus.textContent = "";
   } catch (error) {
@@ -3812,19 +3858,48 @@ personalTaskForm.addEventListener("submit", async (event) => {
   if (!authenticated || !activeWorkspaceId || !csrfToken || !personalTaskTitle.value.trim()) return;
   const title = personalTaskTitle.value.trim();
   try {
+    const dueAt = personalTaskDue.value ? new Date(personalTaskDue.value).toISOString() : null;
     const response = await fetch("/api/v1/personal/tasks", {
       method: "POST", credentials: "same-origin", cache: "no-store",
       headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, ...(dueAt ? { due_at: dueAt } : {}) }),
     });
     const value = await responseJson(response);
     if (!response.ok) throw new Error(value.error || "task_create_failed");
     personalTaskTitle.value = "";
+    personalTaskDue.value = "";
     await loadPersonalAssistantTasks();
   } catch (error) {
     personalAssistantStatus.textContent = error.message || "Task could not be saved";
   }
 });
+
+personalReminderNotifications.addEventListener("click", async () => {
+  if (!authenticated || !activeWorkspaceId || !csrfToken) return;
+  try {
+    let enable = !personalNotificationsEnabled;
+    if (enable) {
+      if (!("Notification" in window)) throw new Error("notifications_not_supported");
+      const permission = Notification.permission === "granted"
+        ? "granted" : await Notification.requestPermission();
+      if (permission !== "granted") throw new Error("notification_permission_denied");
+    }
+    const response = await fetch("/api/v1/personal/preferences", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+      body: JSON.stringify({ notifications_enabled: enable }),
+    });
+    const value = await responseJson(response);
+    if (!response.ok) throw new Error(value.error || "preference_update_failed");
+    await loadPersonalAssistantTasks();
+  } catch (error) {
+    personalAssistantStatus.textContent = error.message || "Notifications could not be enabled";
+  }
+});
+
+setInterval(() => {
+  if (document.visibilityState === "visible") void loadPersonalAssistantTasks();
+}, 60_000);
 
 async function selectWorkspace() {
   if (!authenticated || !csrfToken || (sending && !voiceChatInFlight)) return;

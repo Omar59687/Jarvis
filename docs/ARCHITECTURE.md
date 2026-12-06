@@ -226,15 +226,17 @@ for exact limits, acceptance evidence, and deferred real acceptance.
 
 ## 15. M12-E Personal Assistant Foundation
 
-M12-E adds additive schema v24 personal tasks/reminders, opt-in notification
+M12-E adds additive schema v24 personal tasks/reminders plus v25 action approval
+expiry, opt-in notification
 preferences, scoped authenticated task/preference routes, deterministic
 voice-intent classification, and digest-bound action preview/approval records
-in `jarvis_core/personal_assistant.py`. Service authorization uses the existing
-principal/workspace permissions and audit ledger; in-flight actions are marked
-interrupted during service startup and never resumed. This is a foundation,
-not unrestricted Windows automation: platform launch, UI Automation, secure
-browser-context automation, file mutation review, notification delivery, and
-durable action orchestration are unavailable until separately implemented and
-owner-accepted. The real acceptance mode fails closed for those absent adapters.
-Existing production execution/GitHub/provider gates remain unchanged. See
+in `jarvis_core/personal_assistant.py`. `jarvis_core/windows_automation.py`
+provides a fixed-executable Windows launcher and bounded UIA adapter; execution
+is exposed only through configured trusted adapters and digest-bound
+authenticated confirmation. Browser-tab reminder delivery is opt-in.
+Multi-step workflow proposals reuse M08 MissionService and remain awaiting
+explicit authorization. Isolated browser automation, voice-bound action
+confirmation, arbitrary approved-folder writes, background notifications, and
+real OS acceptance remain unavailable. Existing M09/M11/M12 and GitHub gates
+remain unchanged. See
 [M12-E implementation and acceptance](M12E_PERSONAL_ASSISTANT.md).

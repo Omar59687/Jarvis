@@ -20,7 +20,7 @@ from typing import Iterator, Protocol, Sequence
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 REQUIRED_BACKUP_COLUMNS = {
     "workspaces": {"id", "name", "kind", "created_at"},
     "workspace_permissions": {
@@ -1693,6 +1693,14 @@ DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
             UNIQUE(id,workspace_id,principal_id)
         )""",
         "CREATE INDEX personal_assistant_actions_scope ON personal_assistant_actions(workspace_id,principal_id,state,created_at DESC)",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=25,
+    statements=(
+        "ALTER TABLE personal_assistant_actions ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''",
+        "CREATE INDEX personal_assistant_actions_expiry ON personal_assistant_actions(state,expires_at)",
     ),
 ))
 

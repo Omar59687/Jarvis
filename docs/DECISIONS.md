@@ -522,17 +522,19 @@ All consequential actions require an explicit preview and digest-bound owner
 approval. No unrestricted shell, arbitrary control, credential access,
 continuous monitoring, or automatic consequential action is allowed.
 
-**Implemented:** Schema v24 adds scoped personal tasks/reminders, preferences,
-and action approval records. The service exposes a narrow deterministic voice
-intent router and authenticated task/preference/reminder endpoints. Restart
-recovery interrupts actions marked in progress; it never resumes them.
+**Implemented (partial):** Schema v24 personal tasks/reminders/preferences,
+v25 action preview expiry, and digest-bound action records; authenticated preview/confirm routes for
+trusted configured Windows app/UI adapters; a fixed executable launcher and
+bounded UIA patterns; browser-tab notification delivery; and workflow proposals
+through existing M08 missions. Plans remain unapproved and missions
+simulation-only.
 
-**Open / not implemented:** Windows process/UI Automation adapters, isolated
-browser-context adapter, approved file mutation integration, notification
-delivery, and complete multi-step mission linkage are unavailable. The
-acceptance runner's real mode denies execution until those adapters exist and
-pass owner acceptance. No new dependency was adopted. M09/M11/M12-B/C/D and
-GitHub restrictions remain unchanged. See [M12-E](M12E_PERSONAL_ASSISTANT.md).
+**Open / blocked:** Isolated browser automation needs an approved browser
+runtime/driver not present in repository dependencies. Voice audio is not yet
+bound to action confirmation; arbitrary approved-folder file writes and
+background notifications are unavailable. The real acceptance runner fails
+closed. No package was installed. M09/M11/M12-B/C/D and GitHub restrictions
+remain unchanged. See [M12-E](M12E_PERSONAL_ASSISTANT.md).
 
 
 ### M12-A Project Intelligence, Persistent State, and Orchestration Foundation (2026-12-02)
