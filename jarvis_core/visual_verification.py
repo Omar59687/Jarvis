@@ -131,7 +131,7 @@ def compare_png_screenshots(before_png: bytes, after_png: bytes, *, before_ref: 
         abs_total += sum(abs(pixels_a[pos + channel] - pixels_b[pos + channel]) for channel in range(4))
         if delta > channel_threshold:
             changed += 1
-            pixel = pos // 3
+            pixel = pos // 4
             x, y = pixel % width_a, pixel // width_a
             min_x, min_y, max_x, max_y = min(min_x, x), min(min_y, y), max(max_x, x), max(max_y, y)
     total = width_a * height_a

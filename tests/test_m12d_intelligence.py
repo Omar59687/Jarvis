@@ -246,6 +246,14 @@ class M12DTests(unittest.TestCase):
                                         approved_after=True)
         self.assertEqual(report, again)
 
+    def test_visual_difference_bounds_use_rgba_pixel_offsets(self):
+        before = _png(4, 1, bytes(12))
+        after = _png(4, 1, bytes((0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255)))
+        report = compare_png_screenshots(before, after, before_ref="baseline",
+                                         after_ref="candidate", approved_before=True,
+                                         approved_after=True)
+        self.assertEqual(report["difference_bounds"], {"left": 3, "top": 0, "right": 3, "bottom": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

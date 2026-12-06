@@ -62,7 +62,7 @@ Real mode is separate and prompts for the exact authorization phrase and exact H
 
 It creates a temporary synthetic database/principal, registers only the URL origin entered by the owner, fetches up to three same-origin pages under the SSRF and resource limits, records a sanitized report/evidence summary, and removes the temporary database. It does **not** start local inference, run browser automation, use external agents, or change the existing execution/GitHub gates. Only run it for a target you own or are explicitly authorized to test.
 
-**Observed deterministic result:** 26 tests run, 26 passed, 0 failures/errors/skips. Evidence: generated `eval/.m12d-acceptance/deterministic-20261205-132851.json` and its adjacent log. An earlier run exposed an M09 closed-schema mismatch for M12-D plan provenance; the metadata shape was tightened and the final run passed.
+**Observed deterministic result:** 27 tests run, 27 passed, 0 failures/errors/skips on 2026-12-06. Evidence: generated `eval/.m12d-acceptance/deterministic-20261206-185929.json` and its adjacent log. The closure review found and fixed a visual-difference coordinate calculation defect; the added regression test is included in this run. An earlier run exposed an M09 closed-schema mismatch for M12-D plan provenance; the metadata shape was tightened and the final run passed.
 
 ## Security review and limitations
 
@@ -79,7 +79,8 @@ It creates a temporary synthetic database/principal, registers only the URL orig
 
 Commands run on this branch:
 
-- `pwsh -NoProfile -File scripts/run_m12d_acceptance.ps1 -Mode deterministic` — final run 26/26 passed.
+- `pwsh -NoProfile -File scripts/run_m12d_acceptance.ps1 -Mode deterministic` — 2026-12-05 implementation run 26/26 passed.
+- `pwsh -NoProfile -File scripts/run_m12d_acceptance.ps1 -Mode deterministic` — 2026-12-06 closure recheck 27/27 passed, including the RGBA difference-bounds regression test.
 - Focused M12-A/B, Developer Intelligence, Engineering Jobs, and M12-D suites — see final verification summary in the security review.
 - `python -m unittest discover -s tests -v` — attempted, but the command timed out after 900 seconds during task-control-center tests; no full-suite completion/count is claimed.
 - `node --test tests/*.test.mjs` — 32/32 passed; `node --check prototypes/m03_b1/app.js` passed.
