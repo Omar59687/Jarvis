@@ -1,6 +1,6 @@
 # M12-D — Advanced Repository and Website Intelligence
 
-**Status:** Implemented foundation on `feature/m12-d-reverse-engineering`. Deterministic acceptance and the focused regression suite pass as recorded below. Real acceptance is prepared for owner authorization and has **not** been run in this session. No live website was opened, no inference was started, and no M12-E work was started.
+**Status:** Implemented foundation; limited-scope closure is **GO** for merge only under the restrictions below. Deterministic acceptance and focused tests are recorded below. Owner-authorized real website acceptance has **not** been run. No live website was opened, no inference was started, and no M12-E work was started.
 
 ## Confirmed scope and implementation
 
@@ -26,6 +26,8 @@ The indexer now admits a conservative set of named dependency manifests (`requir
 - Rechecks current workspace READ permission and the exact approved origin before each page or stylesheet request.
 - Follows only same-origin links; caps navigation at 10 pages, HTML at 1 MB/page, CSS at 512 KB/resource, 4 stylesheet links/page, 12 stylesheets/crawl, 10 seconds/request, and 60 seconds/crawl.
 - Sends no cookies, credentials, or authorization headers and executes no JavaScript.
+
+**Limited-scope use restriction:** Live website crawling is available only through the existing loopback authenticated API. The user must register the exact origin under their workspace/principal with `MANAGE_SOURCES`, then separately confirm each crawl. The target and READ permission are rechecked for every page and stylesheet. This is restricted to explicitly authorized local-owner use; it is not approved for remote clients, unattended/background crawling, or production exposure. A slow system DNS resolver can exceed the fetch/crawl deadlines and occupy a local request thread.
 
 Static evidence includes headings, landmarks, forms/controls, same/cross-origin navigation, DOM layout counts, CSS grid/flex/width/media hints, colors, font families, visible-text requirement candidates, and HTML/CSS digests. Candidate requirements are low-confidence and require human confirmation. Script-like or prompt-injection text is data only and is never run or passed to a model. Static snapshots do not establish runtime behavior, authentication flows, responsive appearance, or visual fidelity.
 
@@ -68,12 +70,18 @@ It creates a temporary synthetic database/principal, registers only the URL orig
 
 - DNS answers are pinned to a validated public address for the TLS connection, avoiding a second resolver lookup at connect time. Redirects, private/link-local destinations, cross-origin navigation, non-HTTPS, non-443 ports, and proxy use are denied.
 - Parsing and reports are bounded and read-only. Repository text, HTML/CSS, skill content, and screenshots remain untrusted. No inference or delegated analysis was required by deterministic acceptance.
-- Per-request deadlines rely on Python socket timeout behavior; system DNS resolution itself is delegated to the host resolver. No independent adversarial security audit, Windows reparse-point race review, browser runtime validation, or live-target review is claimed.
+- **Outstanding gates:** synchronous system DNS resolution is not interrupted by the Python fetch/crawl deadlines; a slow resolver can occupy a local authenticated request thread. Owner-authorized real website acceptance and independent transport security review remain pending. No independent security certification is claimed.
 - Repository parser coverage is deliberately partial; dynamic dispatch, framework semantics, and runtime API behavior are not resolved.
 - Website CSS evidence excludes cross-origin stylesheets; pages requiring them may have incomplete style findings. Static layout hints cannot replace browser rendering.
 - Visual comparison is pixelwise only and supports a limited PNG subset.
 - Real website acceptance, live local-model analysis, and production activation were not run or authorized here.
 - No new package or runtime dependency was introduced.
+
+## Limited-scope closure
+
+**Decision:** GO for a limited-scope merge of the local-first implementation only. Live crawling remains restricted to explicitly authorized use from a paired local session, with principal/workspace-scoped origin registration and separate per-crawl confirmation. Do not expose the endpoint remotely or add unattended crawling.
+
+This closure does not clear the DNS availability risk, owner real website acceptance, or independent transport security review. These remain outstanding gates before broader exposure or production-readiness claims. Existing M09, M11-A, M12-B, and GitHub restrictions remain unchanged; M12-E is not started.
 
 ## Verification record
 

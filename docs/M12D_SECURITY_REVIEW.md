@@ -62,7 +62,7 @@ Cross-origin stylesheets are skipped; JavaScript is not executed; requirements a
 - Earlier focused M12-A/B, Developer Intelligence, Engineering Jobs, and M12-D suites: **85 run, 83 passed, 2 skipped** because this Windows host lacks symlink-creation privilege. This is prior-session evidence, not rerun for closure.
 - Earlier dashboard Node suite: **32/32 passed**; JavaScript syntax check passed. These were not rerun because the correction is Python-only.
 - The full local `python -m unittest discover -s tests -v` previously timed out after 900 seconds during task-control-center tests. It was not rerun under the current 2.5 GB RAM limit.
-- GitHub Actions runs the full Python suite on Ubuntu and Windows with Python 3.12, then syntax compilation and Node tests. Hosted CI is the appropriate remaining full-regression attempt; its result is pending until the final-review PR runs.
+- GitHub Actions runs the full Python suite on Ubuntu and Windows with Python 3.12, then syntax compilation and Node tests. At the earlier closure review, the final-review PR result had not yet been observed; see the final transport gate below for the later PR #36 status reported by the owner and this session's verification limit.
 - The current M12-D closure recheck passed, but Python compilation, Node tests, and final `git diff --check` remain separate checks and are not implied by that acceptance command.
 - Earlier deterministic acceptance attempts exposed a strict M09 plan-binding metadata mismatch and a test double that bypassed core crawl confirmation. Both causes were corrected at their respective service/test seams; the final deterministic run passed.
 
@@ -94,4 +94,37 @@ This was a manual focused differential review of trust-boundary code and the rel
 - **Implemented:** bounded commit-pinned repository analysis; authenticated same-origin website snapshot/crawl path; DNS public-address validation and pinned HTTPS connection; no redirect following; workspace/principal-scoped report/skill records; static, inert extraction with no model prompt handoff; M12-A report association and M12-C ID/digest provenance binding; visual pixel comparison; existing M09/M11-A/M12-B/GitHub gates unchanged.
 - **Deferred:** DNS resolver timeout assurance, socket-level adversarial TLS/peer-pinning tests, owner-authorized real website acceptance, independent security review, semantic/browser-rendered analysis, live model use, production execution/write activation, and M12-E.
 - **Prompt-injection boundary:** HTML/CSS and repository/skill text are parsed as inert data. The analyzer does not call a model. M12-C receives only the matching report identifier and digest in plan provenance; report content is not inserted into prompts. This is an implementation boundary, not a claim that source content itself is safe.
-- **CI disposition:** A hosted full regression is configured, but no current result is claimed. Use the final-review PR's Ubuntu/Windows matrix for the remaining full suite; do not treat CI's ability to run as evidence until results are observed.
+- **CI disposition:** The owner reports that PR #36 passed all eight GitHub CI checks; this session could not independently inspect the check runs because GitHub credentials were unavailable. See the final transport gate for the scope and verification limitation.
+
+## Final transport security gate — 2026-12-06
+
+### Focused transport findings
+
+- **SSRF policy:** The crawler accepts HTTPS on port 443, rejects URL credentials/query/fragment and non-public IP literals, validates every DNS address as global, refuses mixed public/private answers, and traverses only the explicitly approved origin. Query-bearing links are not fetched. Redirect statuses are rejected; `http.client` does not follow them automatically.
+- **DNS rebinding and pinning:** Each fetch resolves once, validates that answer set, then passes the first validated numeric address to `_PinnedHTTPSConnection`. The connection uses that literal address, checks `getpeername()` against it, and does not connect using the hostname. A later DNS change therefore does not retarget that socket. Subsequent pages/resources resolve again and independently revalidate all returned addresses; they remain restricted to the approved hostname/origin.
+- **TLS:** `ssl.create_default_context()` retains certificate-chain and hostname verification. `wrap_socket(..., server_hostname=self.host)` uses the original hostname for SNI and certificate matching even though TCP connects to the pinned IP. No custom trust bypass was found.
+- **Redirects/credentials:** Only GET is issued; requests contain no cookies or authorization headers, proxy settings are bypassed, non-200 responses (including 3xx) fail, and final URLs must exactly match the requested canonical URL.
+- **Authorization:** The M12-D POST handler first enforces Host/Origin and paired-session CSRF checks, then requires an authenticated workspace with WRITE. Target registration additionally requires `MANAGE_SOURCES` and explicit confirmation. Targets are scoped to workspace **and principal**. Each page and stylesheet rechecks READ permission and the exact active target; a final check occurs before persistence. Crawl requires a separate strict boolean confirmation. No unauthenticated listener or wildcard CORS was added.
+- **DNS stall limitation (confirmed):** `resolve_public_origin()` invokes synchronous `socket.getaddrinfo()` before the fetch deadline is created. Socket connect/TLS/read operations have deadlines, but the Python request/crawl deadline cannot interrupt a resolver call. A slow system resolver can occupy the authenticated request's server thread beyond the advertised fetch/crawl timeout. This is an availability limitation, not a route to a private address; the endpoint is loopback-only and requires an already paired local principal plus an explicit approved origin and per-crawl confirmation. It should be fixed before broader exposure or production readiness.
+- **Live transport verification:** Existing targeted tests cover URL classes, DNS address policy, redirect rejection, crawl confirmation, and fixture transport. They do not establish real TLS peer pinning, slow-DNS behavior, or socket deadlines. No external target or live website was contacted in this review.
+
+### Limited-scope merge decision
+
+**GO for a limited-scope merge only** of the existing local-first M12-D feature, with the constraints below. The website crawler is reachable only through the paired loopback application and requires principal-scoped target registration plus a distinct explicit crawl confirmation; it sends no credentials, executes no page script, and denies non-public/mixed DNS answers, redirects, and cross-origin traversal. This is adequate for a limited local-owner feature merge, but it is **not** a finding of complete SSRF/availability assurance.
+
+Conditions and exclusions:
+
+1. Keep the crawler restricted to the existing loopback authenticated API; do not expose it to remote clients or add background/automatic crawling.
+2. Preserve strict per-origin registration and per-crawl confirmation, workspace/principal checks, public-address validation, pinned sockets, TLS verification, redirect denial, and resource caps.
+3. Keep the DNS resolver stall limitation visible; address it before any remote exposure, unattended crawling, or production-readiness claim.
+4. Keep owner real website acceptance and independent transport review pending. No acceptance evidence or holdout was opened or changed.
+5. Do not infer security certification from source review or CI. M09/M11-A/M12-B/GitHub gates remain unchanged; no M12-E work.
+
+The user reports that PR #36 passed all eight GitHub CI checks. This review session could not independently read the PR/check runs because the GitHub tool reported that no server credential was configured. A fresh lightweight local check ran:
+
+```text
+python -m unittest \
+  tests.test_m12d_intelligence.M12DTests.test_website_url_and_dns_ssrf_guards_and_bounded_crawl \
+  tests.test_m12d_http.M12DHttpTests.test_website_crawl_http_requires_per_request_confirmation -v
+Ran 2 tests in 5.876s — OK
+```
