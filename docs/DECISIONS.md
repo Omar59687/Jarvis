@@ -514,6 +514,26 @@ security gates. See [M11-A limited-scope closure](M11A_CLOSURE.md).
 
 **Open / preserved limitations:** Live authenticated GitHub browsing through the VS Code extension was not completed (acceptance backend lacked a GitHub App client ID), source-citation click navigation is not yet included, repository Q&A does not establish exhaustive call-site discovery, the UI is an initial functional integration, manual service startup and resource headroom remain usability considerations, production execution remains HTTP 423, and M11-A workflow diagnosis remains HTTP 503. See [M11-B VS Code integration](M11B_VSCODE.md).
 
+### M12-E personal assistant foundation (2026-12-06)
+
+**Confirmed scope:** Build on existing workspace/principal authorization,
+audit, SQLite, authenticated loopback, local voice, and orchestration interfaces.
+All consequential actions require an explicit preview and digest-bound owner
+approval. No unrestricted shell, arbitrary control, credential access,
+continuous monitoring, or automatic consequential action is allowed.
+
+**Implemented:** Schema v24 adds scoped personal tasks/reminders, preferences,
+and action approval records. The service exposes a narrow deterministic voice
+intent router and authenticated task/preference/reminder endpoints. Restart
+recovery interrupts actions marked in progress; it never resumes them.
+
+**Open / not implemented:** Windows process/UI Automation adapters, isolated
+browser-context adapter, approved file mutation integration, notification
+delivery, and complete multi-step mission linkage are unavailable. The
+acceptance runner's real mode denies execution until those adapters exist and
+pass owner acceptance. No new dependency was adopted. M09/M11/M12-B/C/D and
+GitHub restrictions remain unchanged. See [M12-E](M12E_PERSONAL_ASSISTANT.md).
+
 
 ### M12-A Project Intelligence, Persistent State, and Orchestration Foundation (2026-12-02)
 

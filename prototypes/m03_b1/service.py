@@ -87,6 +87,7 @@ from jarvis_core.orchestration import (
     TaskState,
 )
 from jarvis_core.proactivity import ProactivityError, ProactivityService, suggestion_payload
+from jarvis_core.personal_assistant import PersonalAssistantService
 from jarvis_core.missions import MissionService
 from jarvis_core.project_intelligence import (
     ProjectConflictError,
@@ -954,6 +955,7 @@ class LocalChatServer(ThreadingHTTPServer):
             if configured_database else None
         )
         self.proactivity = ProactivityService(configured_database) if configured_database else None
+        self.personal_assistant = PersonalAssistantService(configured_database) if configured_database else None
         if configured_database is not None and configured_actor is not None:
             with configured_database._connection() as connection:
                 recovery_scopes = connection.execute(
@@ -1346,6 +1348,12 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         if path.startswith(f"{API_PREFIX}/developer/repositories"):
             self._developer_get(path, query)
             return
+        if path in {f"{API_PREFIX}/personal/tasks", f"{API_PREFIX}/personal/preferences",
+                    f"{API_PREFIX}/personal/reminders"}:
+            if self._reject_foreign_origin_if_present():
+                return
+            self._personal_assistant_get(path)
+            return
         if path.startswith(f"{API_PREFIX}/m12d/"):
             if self._reject_foreign_origin_if_present():
                 return
@@ -1411,6 +1419,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "not_found"})
                 return
             self._m12d_post(path)
+            return
+        if path.startswith(f"{API_PREFIX}/personal/"):
+            if query:
+                self._discard_bounded_request_body(8192)
+                self._json(404, {"error": "not_found"})
+                return
+            self._personal_assistant_post(path)
             return
         if self._is_task_route(path):
             self._discard_bounded_request_body(post_body_limit)
@@ -3796,6 +3811,68 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "workspace_unavailable"})
         except Exception:
             self._json(503, {"error": "proactivity_unavailable"})
+
+    def _personal_assistant_get(self, path: str) -> None:
+        context = self._authenticated_workspace()
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        try:
+            assistant = self.server.personal_assistant
+            if assistant is None:
+                self._json(503, {"error": "personal_assistant_unavailable"})
+            elif path.endswith("/tasks"):
+                self._json(200, {"tasks": assistant.list_tasks(actor, workspace)})
+            elif path.endswith("/reminders"):
+                self._json(200, {"reminders": assistant.due_reminders(actor, workspace)})
+            else:
+                self._json(200, {"preferences": assistant.get_preferences(actor, workspace)})
+        except AccessDenied:
+            self._json(404, {"error": "workspace_unavailable"})
+        except Exception:
+            self._json(400, {"error": "personal_assistant_request_rejected"})
+
+    def _personal_assistant_post(self, path: str) -> None:
+        context = self._authenticated_workspace(write=True)
+        if context is None:
+            self._discard_bounded_request_body(8192)
+            return
+        _, _, actor, workspace = context
+        value = self._read_json(8192)
+        if value is None:
+            return
+        assistant = self.server.personal_assistant
+        if assistant is None:
+            self._json(503, {"error": "personal_assistant_unavailable"})
+            return
+        try:
+            if path == f"{API_PREFIX}/personal/tasks":
+                if set(value) - {"title", "details", "due_at"} or not isinstance(value.get("title"), str):
+                    raise ValueError("invalid task")
+                result = assistant.create_task(
+                    actor, workspace, value["title"],
+                    details=value.get("details", ""), due_at=value.get("due_at"),
+                )
+                self._json(201, {"task": result})
+                return
+            if path == f"{API_PREFIX}/personal/preferences":
+                if set(value) - {"notifications_enabled", "timezone"}:
+                    raise ValueError("invalid preferences")
+                result = assistant.set_preferences(
+                    actor, workspace,
+                    notifications_enabled=value.get("notifications_enabled", False),
+                    timezone_name=value.get("timezone", "UTC"),
+                )
+                self._json(200, {"preferences": result})
+                return
+            if path == f"{API_PREFIX}/personal/voice-intent":
+                self._json(200, {"intent": assistant.route_voice_intent(value.get("transcript"))})
+                return
+            self._json(404, {"error": "not_found"})
+        except AccessDenied:
+            self._json(404, {"error": "workspace_unavailable"})
+        except (TypeError, ValueError):
+            self._json(400, {"error": "personal_assistant_request_rejected"})
 
     def _proactivity_preferences_update(self) -> None:
         context = self._authenticated_workspace(write=True)

@@ -381,6 +381,19 @@
         <p id="proactivity-status" class="proactivity-status" role="status" aria-live="polite" data-en="Off by default. Select a workspace and explicitly enable suggestions." data-ar="متوقفة افتراضيًا. اختر مساحة عمل وفعّل الاقتراحات صراحةً.">Off by default. Select a workspace and explicitly enable suggestions.</p>
         <div id="proactivity-suggestions" class="proactivity-suggestions" aria-live="polite"></div>
       </section>
+      <section id="personal-assistant-panel" class="proactivity-panel" aria-labelledby="personal-assistant-heading">
+        <div class="memory-heading">
+          <span class="eyebrow" id="personal-assistant-heading" data-en="PERSONAL ASSISTANT" data-ar="المساعد الشخصي">PERSONAL ASSISTANT</span>
+        </div>
+        <form id="personal-task-form">
+          <label class="proactivity-field"><span data-en="Task or reminder" data-ar="مهمة أو تذكير">Task or reminder</span>
+            <input id="personal-task-title" maxlength="200" required autocomplete="off">
+          </label>
+          <button class="small-action" type="submit" data-en="Add" data-ar="إضافة">Add</button>
+        </form>
+        <p id="personal-assistant-status" role="status" aria-live="polite"></p>
+        <div id="personal-assistant-tasks" aria-live="polite"></div>
+      </section>
       <section id="external-delegation-panel" class="proactivity-panel" aria-labelledby="external-delegation-heading">
         <div class="memory-heading">
           <span class="eyebrow" id="external-delegation-heading" data-en="EXTERNAL AGENT DELEGATION (M12-B)" data-ar="تفويض الوكلاء الخارجيين (M12-B)">EXTERNAL AGENT DELEGATION (M12-B)</span>

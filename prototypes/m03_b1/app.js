@@ -130,6 +130,10 @@ const m12dSkillsButton = $("#m12d-skills-refresh");
 const m12dStatus = $("#m12d-status");
 const m12dReport = $("#m12d-report");
 const m12dSkillList = $("#m12d-skill-list");
+const personalTaskForm = $("#personal-task-form");
+const personalTaskTitle = $("#personal-task-title");
+const personalAssistantTasks = $("#personal-assistant-tasks");
+const personalAssistantStatus = $("#personal-assistant-status");
 const engineeringForm = $("#engineering-form");
 const engineeringObjective = $("#engineering-objective");
 const engineeringModel = $("#engineering-model");
@@ -3780,7 +3784,47 @@ async function loadWorkspaces(preferredWorkspaceId = null) {
   }
   if (activeWorkspaceId) await loadConversationMemory();
   if (activeWorkspaceId) await loadProactivity();
+  await loadPersonalAssistantTasks();
 }
+
+async function loadPersonalAssistantTasks() {
+  personalAssistantTasks.replaceChildren();
+  if (!authenticated || !activeWorkspaceId) return;
+  try {
+    const response = await fetch("/api/v1/personal/tasks", {
+      credentials: "same-origin", cache: "no-store"
+    });
+    const value = await responseJson(response);
+    if (!response.ok || !Array.isArray(value.tasks)) throw new Error(value.error || "tasks_unavailable");
+    for (const task of value.tasks) {
+      const item = document.createElement("p");
+      item.textContent = `${task.state === "completed" ? "✓ " : ""}${task.title}${task.due_at ? ` · ${task.due_at}` : ""}`;
+      personalAssistantTasks.append(item);
+    }
+    personalAssistantStatus.textContent = "";
+  } catch (error) {
+    personalAssistantStatus.textContent = error.message || "Personal tasks unavailable";
+  }
+}
+
+personalTaskForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!authenticated || !activeWorkspaceId || !csrfToken || !personalTaskTitle.value.trim()) return;
+  const title = personalTaskTitle.value.trim();
+  try {
+    const response = await fetch("/api/v1/personal/tasks", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
+      body: JSON.stringify({ title }),
+    });
+    const value = await responseJson(response);
+    if (!response.ok) throw new Error(value.error || "task_create_failed");
+    personalTaskTitle.value = "";
+    await loadPersonalAssistantTasks();
+  } catch (error) {
+    personalAssistantStatus.textContent = error.message || "Task could not be saved";
+  }
+});
 
 async function selectWorkspace() {
   if (!authenticated || !csrfToken || (sending && !voiceChatInFlight)) return;

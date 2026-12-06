@@ -223,3 +223,18 @@ only adds registered-repository analysis and approved-skill listing; M13 still
 owns the complete frontend redesign. No third-party runtime dependency is
 introduced. See [M12-D Advanced Intelligence](M12D_ADVANCED_INTELLIGENCE.md)
 for exact limits, acceptance evidence, and deferred real acceptance.
+
+## 15. M12-E Personal Assistant Foundation
+
+M12-E adds additive schema v24 personal tasks/reminders, opt-in notification
+preferences, scoped authenticated task/preference routes, deterministic
+voice-intent classification, and digest-bound action preview/approval records
+in `jarvis_core/personal_assistant.py`. Service authorization uses the existing
+principal/workspace permissions and audit ledger; in-flight actions are marked
+interrupted during service startup and never resumed. This is a foundation,
+not unrestricted Windows automation: platform launch, UI Automation, secure
+browser-context automation, file mutation review, notification delivery, and
+durable action orchestration are unavailable until separately implemented and
+owner-accepted. The real acceptance mode fails closed for those absent adapters.
+Existing production execution/GitHub/provider gates remain unchanged. See
+[M12-E implementation and acceptance](M12E_PERSONAL_ASSISTANT.md).
