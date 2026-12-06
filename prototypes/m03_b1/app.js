@@ -125,6 +125,11 @@ const conversationMemoryTurns = $("#conversation-memory-turns");
 const conversationMemoryDetailClose = $("#conversation-memory-detail-close");
 const developerRepoSelect = $("#developer-repo");
 const developerState = $("#developer-state");
+const m12dAnalyzeButton = $("#m12d-repository-analyze");
+const m12dSkillsButton = $("#m12d-skills-refresh");
+const m12dStatus = $("#m12d-status");
+const m12dReport = $("#m12d-report");
+const m12dSkillList = $("#m12d-skill-list");
 const engineeringForm = $("#engineering-form");
 const engineeringObjective = $("#engineering-objective");
 const engineeringModel = $("#engineering-model");
@@ -470,6 +475,8 @@ function updateDeveloperControls() {
   developerQuestion.disabled = !enabled;
   developerAsk.disabled = !enabled;
   developerRepoSelect.disabled = !authenticated || !activeWorkspaceId || !developerRepositories.length;
+  m12dAnalyzeButton.disabled = !enabled;
+  m12dSkillsButton.disabled = !authenticated || !activeWorkspaceId || developerBusy;
   engineeringObjective.disabled = !enabled;
   engineeringSubmit.disabled = !enabled;
   developerCompareBase.disabled = !enabled || developerCommits.length === 0;
@@ -482,6 +489,7 @@ async function loadDeveloperRepositories() {
   developerLoadGeneration += 1;
   clearDeveloperResults();
   clearDeveloperGraph();
+  clearM12DPanel();
   developerRepositories = [];
   activeDeveloperRepoId = null;
   resetFileChangePanel();
@@ -556,6 +564,71 @@ function selectDeveloperRepository() {
   }
   updateDeveloperControls();
   loadEngineeringJobs();
+}
+
+function clearM12DPanel() {
+  m12dReport.hidden = true;
+  m12dReport.textContent = "";
+  m12dSkillList.replaceChildren();
+  m12dStatus.textContent = "";
+}
+
+async function analyzeM12DRepository() {
+  if (!activeDeveloperRepoId || m12dAnalyzeButton.disabled) return;
+  m12dAnalyzeButton.disabled = true;
+  m12dStatus.textContent = language === "ar" ? "جارٍ تحليل اللقطة المفهرسة…" : "Analyzing indexed snapshot…";
+  try {
+    let projectId;
+    try {
+      const projectState = await engineeringRequest("/api/v1/projects");
+      const linked = Array.isArray(projectState.projects)
+        ? projectState.projects.find((project) => project.repository_id === activeDeveloperRepoId)
+        : null;
+      if (linked && typeof linked.id === "string") projectId = linked.id;
+    } catch (_error) {
+      // Repository analysis remains available when no project is registered.
+    }
+    const value = await engineeringRequest(
+      `/api/v1/m12d/repositories/${encodeURIComponent(activeDeveloperRepoId)}/analyze`,
+      { method: "POST", body: projectId ? { project_id: projectId } : {} },
+    );
+    m12dReport.textContent = JSON.stringify(value.report, null, 2);
+    m12dReport.hidden = false;
+    m12dStatus.textContent = language === "ar"
+      ? (projectId ? "حُفظ التقرير ضمن المشروع؛ سيرتبط بلقطة مهمة M12-C المطابقة." : "تقرير مرتبط بالأدلة؛ المرشحات الساكنة ليست حقائق تشغيلية.")
+      : (projectId ? "Report linked to the matching project; M12-C binds it only for the same repository commit." : "Evidence-linked report; static matches are not runtime facts.");
+  } catch (error) {
+    m12dStatus.textContent = error.message || "M12-D report unavailable";
+  } finally {
+    updateDeveloperControls();
+  }
+}
+
+async function loadM12DSkills() {
+  if (!authenticated || !activeWorkspaceId) return;
+  m12dSkillsButton.disabled = true;
+  m12dSkillList.replaceChildren();
+  try {
+    const response = await fetch("/api/v1/m12d/skills", { credentials: "same-origin", cache: "no-store" });
+    const value = await responseJson(response);
+    if (response.status === 401) {
+      markSessionExpired();
+      return;
+    }
+    if (!response.ok || !Array.isArray(value.skills)) throw new Error(value.error || "skill_registry_unavailable");
+    for (const skill of value.skills) {
+      const item = document.createElement("li");
+      item.textContent = `${skill.name} · ${skill.version} · ${skill.status} · ${skill.content_sha256}`;
+      m12dSkillList.append(item);
+    }
+    m12dStatus.textContent = value.skills.length
+      ? (language === "ar" ? `مهارات معتمدة: ${value.skills.length}` : `Approved reusable skills: ${value.skills.length}`)
+      : (language === "ar" ? "لا توجد مهارات معتمدة." : "No approved skills in this workspace.");
+  } catch (error) {
+    m12dStatus.textContent = error.message || "Skill registry unavailable";
+  } finally {
+    updateDeveloperControls();
+  }
 }
 
 function setEngineeringStatus(en, ar = en, error = false) {
@@ -4253,6 +4326,8 @@ conversationMemoryRefresh.addEventListener("click", loadConversationMemory);
 conversationMemoryEnabled.addEventListener("change", updateConversationMemoryControls);
 conversationMemoryDetailClose.addEventListener("click", () => { conversationMemoryDetail.hidden = true; });
 developerRepoSelect.addEventListener("change", selectDeveloperRepository);
+m12dAnalyzeButton.addEventListener("click", analyzeM12DRepository);
+m12dSkillsButton.addEventListener("click", loadM12DSkills);
 fileChangeModelForm?.addEventListener("submit", submitModelFileChange);
 fileChangeForm.addEventListener("submit", submitFileChange);
 fileChangeApprove.addEventListener("click", () => decideFileChange("approve"));

@@ -539,3 +539,38 @@ security gates. See [M11-A limited-scope closure](M11A_CLOSURE.md).
 **Implemented foundation:** `jarvis_core/autonomous_engineering.py` binds plans to project-task revisions, acceptance criteria, commit snapshots, explicit writable paths, and local-model route metadata. `engineering_jobs.py` persists these bindings in approved plan data, revalidates them on approval/claim/worker authorization, restricts proposals and artifacts to writable paths, and persists a verification packet that does not self-certify completion. `docker_execution.py` stages protected test/verification assets into a separate read-only area; live canary verification is deferred. The dashboard supports local model selection and project-task binding. `jarvis_core/github_delivery.py` implements an exact-plan, one-use approval contract with a mock adapter; production GitHub writes remain disabled/read-only.
 
 **Evidence boundary:** Focused unit tests and a synthetic end-to-end path use deterministic provider/backend fixtures only. No model was loaded, no real Docker job ran, and no GitHub write occurred. See [M12-C Autonomous Engineering](M12C_AUTONOMOUS_ENGINEERING.md) for accepted scope, evidence and deferred gates.
+
+### M12-D Advanced Repository and Website Intelligence (2026-12-05)
+
+**Confirmed for this milestone:** Extend the existing commit-pinned repository
+index with evidence-grounded architecture/dependency/framework/API findings;
+support explicitly authorized website analysis; add persistent, provenance-aware
+engineering skills; provide screenshot comparison; and integrate with M12-A/C
+without beginning M12-E or the M13 frontend redesign.
+
+**Decision:** Reuse `DeveloperRepositoryService` and existing authenticated
+workspace authorization. Schema v23 adds scoped reports, Markdown-only
+versioned skill revisions, and explicit website-origin grants. Analysis is
+local and provider-neutral; no inference is needed to generate deterministic
+reports. Website requests use only explicit HTTPS origins, public-address DNS
+validation with connection pinning, same-origin bounded traversal, no redirects,
+no credentials, and no script execution. Visual verification uses a bounded
+stdlib PNG decoder and deterministic RGBA pixel deltas. No package dependency
+or browser runtime is added.
+
+**Trust and integration:** Model/repository/site/skill/screenshot content is
+untrusted. Reports bind to source digests and may be linked to an M12-A project.
+M12-C plan provenance binds only a report whose project/repository/base commit
+all match; report content is not placed in model context and no approval or
+execution authority is added. Skill approvals are digest-bound and only make
+the skill available as untrusted reference knowledge; they do not install,
+execute, or auto-inject it. Existing M09 HTTP 423, M11-A HTTP 503, M12-B
+default-off delegation, and read-only GitHub gates remain.
+
+**Evidence and limits:** Deterministic acceptance passed 26/26 on Windows
+PowerShell 7 with no live target or inference. The owner-run real acceptance
+command is documented in [M12-D Advanced Intelligence](M12D_ADVANCED_INTELLIGENCE.md)
+and was not run in this implementation session. Static repository parsers and
+website requirement/layout findings are candidates, not runtime truth; PNG
+comparison is pixel-only. Independent security certification and cross-platform
+real-target acceptance remain open.

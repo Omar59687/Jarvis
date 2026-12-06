@@ -189,3 +189,37 @@ verified OS sandbox, unconfirmed cancellation quarantines sessions, and
 `verified_execution` evidence is restricted to the internal
 `TrustedExecutionVerifier` path. See
 [M12-B External Agent Integration](M12B_EXTERNAL_AGENT_INTEGRATION.md).
+
+## 14. M12-D Advanced Repository, Website, Skills, and Visual Evidence
+
+M12-D composes `DeveloperRepositoryService` with
+`RepositoryIntelligenceService` (`jarvis_core/repository_intelligence.py`) for
+commit-bound architecture/dependency/framework/symbol/API candidates and the
+existing bounded cross-file graph. Named dependency manifests are indexed as
+inert text under the existing approved-root, path, size, and secret-filtering
+policy. Reports distinguish indexed facts from static inferences and retain
+path/line/content-digest evidence.
+
+Additive schema `v23` stores permission-scoped M12-D reports, versioned
+Markdown-only engineering skill revisions, and explicit per-principal
+authorized website origins. Skills require digest-bound user approval and
+remain untrusted, non-executable knowledge. Reports can link to M12-A projects.
+`ProjectTaskEngineeringCoordinator` binds a matching M12-D report ID/digest to
+the M12-C approved plan only when project, repository, and exact base commit
+match; the report body is not passed to the model and this adds no authority.
+
+Website access is a separate direct HTTPS adapter. It requires an explicit
+origin grant and per-crawl confirmation, validates public DNS answers, pins the
+connection address while preserving TLS hostname verification, disallows
+proxies/redirects/credentials, restricts traversal to the same origin, and
+enforces page/byte/time budgets. HTML/CSS is parsed as inert untrusted evidence;
+no JavaScript or browser behavior is executed. Static requirement candidates
+remain low-confidence.
+
+Visual comparison consumes two explicitly approved bounded PNGs and reports
+deterministic RGBA pixel deltas and evidence digests; it does not capture
+screenshots or claim semantic visual quality. The minimal M12-D dashboard panel
+only adds registered-repository analysis and approved-skill listing; M13 still
+owns the complete frontend redesign. No third-party runtime dependency is
+introduced. See [M12-D Advanced Intelligence](M12D_ADVANCED_INTELLIGENCE.md)
+for exact limits, acceptance evidence, and deferred real acceptance.

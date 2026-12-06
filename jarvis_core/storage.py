@@ -20,7 +20,7 @@ from typing import Iterator, Protocol, Sequence
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 REQUIRED_BACKUP_COLUMNS = {
     "workspaces": {"id", "name", "kind", "created_at"},
     "workspace_permissions": {
@@ -1604,6 +1604,54 @@ DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
             created_at TEXT NOT NULL
         )""",
         "CREATE INDEX external_agent_session_events_scope ON external_agent_session_events(session_id,id)",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=23,
+    statements=(
+        """CREATE TABLE m12d_reports (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            project_id TEXT,
+            report_type TEXT NOT NULL CHECK(report_type IN ('repository','website','visual')),
+            snapshot_sha256 TEXT NOT NULL CHECK(length(snapshot_sha256)=64),
+            report_json TEXT NOT NULL CHECK(json_valid(report_json) AND json_type(report_json)='object' AND length(report_json)<=1048576),
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(project_id,workspace_id,principal_id)
+                REFERENCES projects(id,workspace_id,principal_id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX m12d_reports_scope ON m12d_reports(workspace_id,principal_id,report_type,created_at DESC)",
+        """CREATE TABLE engineering_skill_revisions (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            skill_key TEXT NOT NULL CHECK(length(trim(skill_key)) BETWEEN 1 AND 100),
+            version TEXT NOT NULL CHECK(length(trim(version)) BETWEEN 1 AND 40),
+            name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 160),
+            summary TEXT NOT NULL CHECK(length(trim(summary)) BETWEEN 1 AND 500),
+            content_markdown TEXT NOT NULL CHECK(length(content_markdown) BETWEEN 1 AND 65536),
+            content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),
+            provenance_json TEXT NOT NULL CHECK(json_valid(provenance_json) AND json_type(provenance_json)='object' AND length(provenance_json)<=8192),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','revoked')),
+            created_at TEXT NOT NULL,
+            approved_at TEXT,
+            revoked_at TEXT,
+            UNIQUE(workspace_id,principal_id,skill_key,version)
+        )""",
+        "CREATE INDEX engineering_skill_scope ON engineering_skill_revisions(workspace_id,principal_id,status,skill_key,version)",
+        """CREATE TABLE m12d_website_targets (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            origin TEXT NOT NULL CHECK(length(origin) BETWEEN 9 AND 255),
+            approved_by TEXT NOT NULL CHECK(length(trim(approved_by)) BETWEEN 1 AND 200),
+            approved_at TEXT NOT NULL,
+            revoked_at TEXT,
+            UNIQUE(workspace_id,principal_id,origin)
+        )""",
+        "CREATE INDEX m12d_website_targets_scope ON m12d_website_targets(workspace_id,principal_id,revoked_at)",
     ),
 ))
 

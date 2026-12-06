@@ -109,6 +109,9 @@ from jarvis_core.external_delegation import (
     ExternalDelegationError,
     ExternalDelegationService,
 )
+from jarvis_core.m12d_intelligence import M12DIntelligenceService
+from jarvis_core.website_intelligence import WebsiteAnalysisError
+from jarvis_core.visual_verification import VisualVerificationError, compare_png_screenshots
 from jarvis_core.storage import (
     AccessDenied,
     ConversationMemoryChanged,
@@ -163,6 +166,7 @@ PAIR_MAX_REQUEST_BYTES = 2048
 WORKSPACE_MAX_REQUEST_BYTES = 2048
 CODING_FILE_CHANGE_MAX_REQUEST_BYTES = 1200 * 1024
 ENGINEERING_REQUEST_MAX_BYTES = 16 * 1024
+M12D_REQUEST_MAX_BYTES = 16 * 1024 * 1024
 VOICE_SYNTHESIZE_MAX_REQUEST_BYTES = 8192
 MAX_MESSAGE_CHARS = 1000
 MAX_REPLY_CHARS = 16000
@@ -827,6 +831,10 @@ class LocalChatServer(ThreadingHTTPServer):
         self.memory_service = MemoryService(configured_database, self.decision_key) if configured_database else None
         self.rag = DocumentRAG(self.search_index, generator) if configured_database else None
         self.developer = DeveloperRepositoryService(configured_database) if configured_database else None
+        self.m12d = (
+            M12DIntelligenceService(configured_database, self.developer)
+            if configured_database and self.developer else None
+        )
         self.github = None
         if configured_database is not None:
             client = github_client or GitHubClient()
@@ -871,7 +879,8 @@ class LocalChatServer(ThreadingHTTPServer):
         )
         self.autonomous_engineering = (
             ProjectTaskEngineeringCoordinator(
-                configured_database, self.projects, self.engineering_jobs
+                configured_database, self.projects, self.engineering_jobs,
+                intelligence_reports=self.m12d,
             )
             if configured_database and self.projects is not None
             and self.engineering_jobs is not None else None
@@ -1251,6 +1260,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             return
         path, query = self._request_path()
         if query and not (path.startswith(f"{API_PREFIX}/developer/repositories")
+                          or path.startswith(f"{API_PREFIX}/m12d/")
                           or path.startswith(f"{API_PREFIX}/github")
                           or path == f"{API_PREFIX}/projects"
                           or path.startswith(f"{API_PREFIX}/projects/")
@@ -1336,6 +1346,11 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         if path.startswith(f"{API_PREFIX}/developer/repositories"):
             self._developer_get(path, query)
             return
+        if path.startswith(f"{API_PREFIX}/m12d/"):
+            if self._reject_foreign_origin_if_present():
+                return
+            self._m12d_get(path, query)
+            return
         if path.startswith(f"{API_PREFIX}/github"):
             self._github_get(path, query)
             return
@@ -1384,11 +1399,19 @@ class LocalChatHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         post_body_limit = max(CHAT_MAX_REQUEST_BYTES, PAIR_MAX_REQUEST_BYTES, 8192,
+                               M12D_REQUEST_MAX_BYTES,
                                CODING_FILE_CHANGE_MAX_REQUEST_BYTES)
         if (self._reject_host(discard_body_limit=post_body_limit)
                 or self._reject_origin(discard_body_limit=post_body_limit)):
             return
         path, query = self._request_path()
+        if path.startswith(f"{API_PREFIX}/m12d/"):
+            if query:
+                self._discard_bounded_request_body(M12D_REQUEST_MAX_BYTES)
+                self._json(404, {"error": "not_found"})
+                return
+            self._m12d_post(path)
+            return
         if self._is_task_route(path):
             self._discard_bounded_request_body(post_body_limit)
             self._json(405, {"error": "method_not_allowed"}, extra_headers={"Allow": "GET"})
@@ -1468,6 +1491,14 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         path, query = self._request_path()
         if self._is_task_route(path):
             self._json(405, {"error": "method_not_allowed"}, extra_headers={"Allow": "GET"})
+            return
+        m12d_report_prefix = f"{API_PREFIX}/m12d/reports/"
+        if not query and path.startswith(m12d_report_prefix):
+            report_id = path[len(m12d_report_prefix):]
+            if re.fullmatch(r"[0-9a-f]{32}", report_id):
+                self._m12d_delete_report(report_id)
+            else:
+                self._json(404, {"error": "not_found"})
             return
         if not query and path.startswith(f"{API_PREFIX}/projects/"):
             self._projects_delete(path)
@@ -2904,6 +2935,221 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(503, {"error": "developer_service_unavailable"})
             return
         self._json(404, {"error": "not_found"})
+
+    def _m12d_get(self, path: str, query: str) -> None:
+        context = self._authenticated_workspace()
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.m12d
+        if service is None:
+            self._json(503, {"error": "m12d_service_unavailable"})
+            return
+        base = f"{API_PREFIX}/m12d"
+        try:
+            if path == f"{base}/reports":
+                params = parse_qs(query, strict_parsing=bool(query), max_num_fields=1)
+                if set(params) - {"project_id"} or len(params.get("project_id", [])) > 1:
+                    self._json(400, {"error": "invalid_query"})
+                    return
+                reports = service.list_reports(actor, workspace, project_id=params.get("project_id", [None])[0])
+                self._json(200, {"reports": reports})
+                return
+            if path == f"{base}/skills":
+                params = parse_qs(query, strict_parsing=bool(query), max_num_fields=1)
+                if set(params) - {"include_pending"}:
+                    self._json(400, {"error": "invalid_query"})
+                    return
+                raw = params.get("include_pending", ["false"])[0].lower()
+                if raw not in {"true", "false"}:
+                    self._json(400, {"error": "invalid_query"})
+                    return
+                self._json(200, {"skills": service.list_skills(actor, workspace, include_pending=raw == "true")})
+                return
+            if path == f"{base}/website-targets" and not query:
+                self._json(200, {"targets": service.list_website_targets(actor, workspace)})
+                return
+            rest = path[len(base) + 1:] if path.startswith(base + "/") else ""
+            parts = rest.split("/")
+            if (len(parts) == 2 and parts[0] == "skills"
+                    and re.fullmatch(r"[0-9a-f]{32}", parts[1]) and not query):
+                self._json(200, {"skill": service.get_skill(actor, workspace, parts[1])})
+                return
+        except AccessDenied:
+            self._json(404, {"error": "m12d_record_unavailable"})
+            return
+        except (ValueError, TypeError):
+            self._json(400, {"error": "invalid_request"})
+            return
+        except Exception:
+            LOGGER.warning("M12-D read failed")
+            self._json(503, {"error": "m12d_service_unavailable"})
+            return
+        self._json(404, {"error": "not_found"})
+
+    def _m12d_post(self, path: str) -> None:
+        context = self._authenticated_workspace(write=True)
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.m12d
+        if service is None:
+            self._discard_bounded_request_body(M12D_REQUEST_MAX_BYTES)
+            self._json(503, {"error": "m12d_service_unavailable"})
+            return
+        value = self._read_json(M12D_REQUEST_MAX_BYTES)
+        if value is None:
+            return
+        if _contains_client_identity(value):
+            self._json(400, {"error": "invalid_request"})
+            return
+        base = f"{API_PREFIX}/m12d"
+        try:
+            if path.startswith(f"{base}/repositories/") and path.endswith("/analyze"):
+                repository_id = path[len(f"{base}/repositories/"):-len("/analyze")]
+                if not re.fullmatch(r"[0-9a-f]{32}", repository_id) or set(value) - {"project_id"}:
+                    raise ValueError("invalid request")
+                report = service.analyze_repository(
+                    actor, workspace, repository_id, project_id=value.get("project_id"), persist=True
+                )
+                self._json(200, {"report": report})
+                return
+            if path == f"{base}/website-targets":
+                if set(value) != {"url", "confirmed"}:
+                    raise ValueError("invalid request")
+                target = service.register_website_target(
+                    actor, workspace, self._strict_str(value, "url", required=True),
+                    confirmed=self._strict_bool(value, "confirmed", required=True),
+                )
+                self._json(201, {"target": target})
+                return
+            if path == f"{base}/website/analyze":
+                allowed = {"url", "html", "stylesheets", "project_id"}
+                if set(value) - allowed or not {"url", "html"} <= set(value):
+                    raise ValueError("invalid request")
+                raw_css = value.get("stylesheets", [])
+                if (not isinstance(raw_css, list) or len(raw_css) > 20
+                        or any(not isinstance(item, str) for item in raw_css)):
+                    raise ValueError("invalid request")
+                report = service.analyze_website_snapshot(
+                    actor, workspace, value["url"], value["html"], tuple(raw_css),
+                    project_id=value.get("project_id"), persist=True,
+                )
+                self._json(200, {"report": report})
+                return
+            if path == f"{base}/website/crawl":
+                if set(value) - {"start_url", "confirmed", "project_id"} or not {"start_url", "confirmed"} <= set(value):
+                    raise ValueError("invalid request")
+                report = service.crawl_website(
+                    actor, workspace, self._strict_str(value, "start_url", required=True),
+                    confirmed=self._strict_bool(value, "confirmed", required=True),
+                    project_id=value.get("project_id"),
+                )
+                self._json(200, {"report": report})
+                return
+            if path == f"{base}/skills":
+                expected = {"skill_key", "version", "name", "summary", "content_markdown", "provenance"}
+                if set(value) != expected or not isinstance(value.get("provenance"), dict):
+                    raise ValueError("invalid request")
+                skill = service.register_skill(
+                    actor, workspace, skill_key=value["skill_key"], version=value["version"],
+                    name=value["name"], summary=value["summary"], content_markdown=value["content_markdown"],
+                    provenance=value["provenance"],
+                )
+                self._json(201, {"skill": skill})
+                return
+            if path == f"{base}/visual/compare":
+                expected = {"before_png_base64", "after_png_base64", "before_ref", "after_ref", "confirmed"}
+                if set(value) - (expected | {"project_id"}) or not expected <= set(value):
+                    raise ValueError("invalid request")
+                if self._strict_bool(value, "confirmed", required=True) is not True:
+                    raise VisualVerificationError("explicit_screenshot_approval_required")
+                if (not isinstance(value["before_png_base64"], str)
+                        or not isinstance(value["after_png_base64"], str)
+                        or len(value["before_png_base64"]) > 7 * 1024 * 1024
+                        or len(value["after_png_base64"]) > 7 * 1024 * 1024):
+                    raise VisualVerificationError("screenshot_size_limit")
+                before = base64.b64decode(value["before_png_base64"], validate=True)
+                after = base64.b64decode(value["after_png_base64"], validate=True)
+                if len(before) > 5 * 1024 * 1024 or len(after) > 5 * 1024 * 1024:
+                    raise VisualVerificationError("screenshot_size_limit")
+                report = compare_png_screenshots(
+                    before, after, before_ref=value["before_ref"], after_ref=value["after_ref"],
+                    approved_before=True, approved_after=True,
+                )
+                report_id = service.save_report(
+                    actor, workspace, "visual", report,
+                    report["after"]["sha256"], project_id=value.get("project_id"),
+                )
+                report["report_id"] = report_id
+                self._json(200, {"report": report})
+                return
+            parts = path[len(base) + 1:].split("/") if path.startswith(base + "/") else []
+            if (len(parts) == 3 and parts[0] == "skills"
+                    and re.fullmatch(r"[0-9a-f]{32}", parts[1]) and parts[2] in {"approve", "revoke"}):
+                skill_id = parts[1]
+                if parts[2] == "approve":
+                    if set(value) != {"expected_sha256", "confirmed"}:
+                        raise ValueError("invalid request")
+                    result = service.approve_skill(
+                        actor, workspace, skill_id, expected_sha256=value["expected_sha256"],
+                        confirmed=self._strict_bool(value, "confirmed", required=True),
+                    )
+                    self._json(200, {"skill": result})
+                else:
+                    if value:
+                        raise ValueError("invalid request")
+                    service.revoke_skill(actor, workspace, skill_id)
+                    self._json(200, {"revoked": True})
+                return
+            if (len(parts) == 2 and parts[0] == "website-targets"
+                    and re.fullmatch(r"[0-9a-f]{32}", parts[1])):
+                if value:
+                    raise ValueError("invalid request")
+                service.revoke_website_target(actor, workspace, parts[1])
+                self._json(200, {"revoked": True})
+                return
+        except AccessDenied:
+            self._json(404, {"error": "m12d_record_unavailable"})
+            return
+        except WebsiteAnalysisError as exc:
+            status = 403 if exc.code in {"explicit_target_approval_required", "non_public_address"} else 400
+            self._json(status, {"error": exc.code})
+            return
+        except VisualVerificationError as exc:
+            self._json(400, {"error": str(exc)})
+            return
+        except (ValueError, TypeError, KeyError):
+            self._json(400, {"error": "invalid_request"})
+            return
+        except StaleRepository:
+            self._json(409, {"error": "repository_index_stale"})
+            return
+        except Exception:
+            LOGGER.warning("M12-D operation failed")
+            self._json(503, {"error": "m12d_service_unavailable"})
+            return
+        self._json(404, {"error": "not_found"})
+
+    def _m12d_delete_report(self, report_id: str) -> None:
+        context = self._authenticated_workspace(write=True)
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        service = self.server.m12d
+        if service is None:
+            self._json(503, {"error": "m12d_service_unavailable"})
+            return
+        try:
+            service.delete_report(actor, workspace, report_id)
+            self._json(200, {"deleted": True})
+        except AccessDenied:
+            self._json(404, {"error": "m12d_record_unavailable"})
+        except ValueError:
+            self._json(400, {"error": "invalid_request"})
+        except Exception:
+            LOGGER.warning("M12-D report deletion failed")
+            self._json(503, {"error": "m12d_service_unavailable"})
 
     def _require_task_manager_access(self, session_id: str, actor_id: str, workspace_id: str) -> bool:
         try:

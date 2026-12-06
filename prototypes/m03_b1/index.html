@@ -113,6 +113,15 @@
           <ul id="developer-graph-list" class="developer-graph-list" aria-label="Graph nodes" data-en-aria-label="Graph nodes" data-ar-aria-label="عقد الرسم"></ul>
           <p id="developer-node-detail" class="hint" aria-live="polite"></p>
         </div>
+        <section class="developer-changes" aria-labelledby="m12d-heading">
+          <h3 id="m12d-heading" class="eyebrow" data-en="M12-D EVIDENCE REPORTS" data-ar="تقارير الأدلة M12-D">M12-D EVIDENCE REPORTS</h3>
+          <p class="hint" data-en="Analyze the selected commit-pinned repository. Static matches are candidates, never runtime facts." data-ar="حلّل المستودع المحدد المرتبط بلقطة ثابتة. المطابقات الساكنة مرشحات وليست حقائق وقت التشغيل.">Analyze the selected commit-pinned repository. Static matches are candidates, never runtime facts.</p>
+          <button id="m12d-repository-analyze" type="button" class="small-action" disabled data-en="Analyze repository architecture" data-ar="حلّل بنية المستودع">Analyze repository architecture</button>
+          <button id="m12d-skills-refresh" type="button" class="small-action" disabled data-en="Review reusable skills" data-ar="راجع المهارات القابلة لإعادة الاستخدام">Review reusable skills</button>
+          <p id="m12d-status" class="hint" role="status" aria-live="polite"></p>
+          <pre id="m12d-report" class="file-change-diff" dir="auto" hidden></pre>
+          <ul id="m12d-skill-list" class="developer-results" aria-live="polite"></ul>
+        </section>
         <div class="developer-changes">
           <h3 class="eyebrow" data-en="GIT CHANGES" data-ar="تغييرات Git">GIT CHANGES</h3>
           <label class="hint" for="developer-compare-base" data-en="Base commit" data-ar="الالتزام الأساسي">Base commit</label>
