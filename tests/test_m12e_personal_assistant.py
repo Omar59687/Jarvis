@@ -240,14 +240,28 @@ class PersonalAssistantServiceTests(unittest.TestCase):
         self.assertEqual(process_id, 408)
 
     def test_windows_application_rejects_unc_and_device_paths_without_masking_code(self):
-        for path in (Path(r"\\server\share\editor.exe"),
-                     Path(r"\\?\UNC\server\share\editor.exe"),
-                     Path(r"\\.\GLOBALROOT\Device\HarddiskVolume1\editor.exe")):
-            adapter = WindowsApplicationAdapter(
-                {"fixture": ApplicationGrant("fixture", path)},
-                windows_platform=True,
-            )
-            with self.subTest(path=str(path)):
+        paths = (
+            r"\\server\share\editor.exe",
+            r"\\?\UNC\server\share\editor.exe",
+            r"\\.\GLOBALROOT\Device\HarddiskVolume1\editor.exe",
+        )
+        for raw_path in paths:
+            path = Path(raw_path)
+            with self.subTest(path=raw_path):
+                if os.name != "nt":
+                    # POSIX Path does not parse Windows UNC/device syntax as
+                    # absolute. Verify the native registration boundary rejects
+                    # it before the Windows-specific launch checks.
+                    with self.assertRaises(ValueError):
+                        WindowsApplicationAdapter(
+                            {"fixture": ApplicationGrant("fixture", path)},
+                            windows_platform=True,
+                        )
+                    continue
+                adapter = WindowsApplicationAdapter(
+                    {"fixture": ApplicationGrant("fixture", path)},
+                    windows_platform=True,
+                )
                 with self.assertRaises(WindowsAutomationError) as raised:
                     adapter.launch("fixture", owner_confirmed=True)
                 self.assertEqual(str(raised.exception), "application_path_rejected")
