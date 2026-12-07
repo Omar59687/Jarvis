@@ -141,7 +141,7 @@ class WindowsApplicationAdapter:
         if process is None:
             raise WindowsAutomationError("application_process_unavailable")
         if process.poll() is not None:
-            return True
+            return False
         try:
             closed = bool(self._close_request(process))
         except OSError:
@@ -225,8 +225,12 @@ class WindowsUIAutomationAdapter:
             "Add-Type -AssemblyName UIAutomationClient; "
             "$r=[Console]::In.ReadToEnd() | ConvertFrom-Json; "
             "$root=[System.Windows.Automation.AutomationElement]::RootElement; "
-            "$cond=New-Object System.Windows.Automation.PropertyCondition("
-            "[System.Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$r.pid); "
+            "$cond=New-Object System.Windows.Automation.AndCondition("
+            "(New-Object System.Windows.Automation.PropertyCondition("
+            "[System.Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$r.pid)),"
+            "(New-Object System.Windows.Automation.PropertyCondition("
+            "[System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
+            "[System.Windows.Automation.ControlType]::Window))); "
             "$wins=$root.FindAll([System.Windows.Automation.TreeScope]::Children,$cond); "
             "if($wins.Count -ne 1){throw 'target_window_not_unique'}; "
             "$c=New-Object System.Windows.Automation.PropertyCondition("

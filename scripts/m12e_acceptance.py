@@ -86,6 +86,18 @@ def _default_admission(_scenario: str) -> dict[str, object]:
     }
 
 
+def _safe_error_code(error: Exception) -> str:
+    detail = str(error)
+    return detail if re.fullmatch(r"[a-zA-Z0-9_]{1,80}", detail) else type(error).__name__
+
+
+def _stage_failure(stage: str, error: Exception) -> RuntimeError:
+    code = _safe_error_code(error)
+    if code.startswith(f"{stage}_"):
+        return RuntimeError(code[:80])
+    return RuntimeError(f"{stage}_{code}"[:80])
+
+
 def _scenario_digest(name: str, binding: object = None) -> str:
     return hashlib.sha256(
         json.dumps(
@@ -133,24 +145,36 @@ def run_scenarios(
     for name, handler in scenarios.items():
         digest = _scenario_digest(name, bindings.get(name))
         previous = states.get(name)
-        if isinstance(previous, dict) and previous.get("approval_sha256") not in (None, digest):
-            raise RuntimeError("acceptance_resume_scope_mismatch")
-        if isinstance(previous, dict) and previous.get("result") == "PASS":
-            continue
+        prior_attempts: list[dict[str, object]] = []
+        if isinstance(previous, dict):
+            existing_history = previous.get("prior_attempts")
+            if isinstance(existing_history, list):
+                prior_attempts.extend(item for item in existing_history if isinstance(item, dict))
+            if previous.get("result") == "PASS":
+                if previous.get("approval_sha256") not in (None, digest):
+                    raise RuntimeError("acceptance_resume_scope_mismatch")
+                continue
+            if previous.get("approval_sha256") not in (None, digest):
+                if previous.get("result") != "FAIL":
+                    raise RuntimeError("acceptance_resume_scope_mismatch")
+                archived = {k: v for k, v in previous.items() if k != "prior_attempts"}
+                archived["replaced_at_utc"] = datetime.now(timezone.utc).isoformat()
+                prior_attempts.append(archived)
+        history_fields = {"prior_attempts": prior_attempts} if prior_attempts else {}
         admission = resource_admission(name)
         if not isinstance(admission, dict) or admission.get("admitted") is not True:
-            states[name] = {"result": "BLOCKED", "resource_admission": admission}
+            states[name] = {"result": "BLOCKED", "resource_admission": admission, **history_fields}
             report.update(result="BLOCKED", blocked_scenario=name)
             _write_evidence(evidence_path, report)
             return report
         if approval_callback(name, digest) is not True:
-            states[name] = {"result": "DECLINED", "resource_admission": admission}
+            states[name] = {"result": "DECLINED", "resource_admission": admission, **history_fields}
             report.update(result="DECLINED", declined_scenario=name)
             _write_evidence(evidence_path, report)
             return report
         states[name] = {
             "result": "RUNNING", "resource_admission": admission,
-            "approval_sha256": digest,
+            "approval_sha256": digest, **history_fields,
         }
         _write_evidence(evidence_path, report)
         try:
@@ -162,8 +186,7 @@ def run_scenarios(
                 "completed_at_utc": datetime.now(timezone.utc).isoformat(),
             }
         except Exception as error:
-            detail = str(error)
-            safe_code = detail if re.fullmatch(r"[a-zA-Z0-9_]{1,80}", detail) else type(error).__name__
+            safe_code = _safe_error_code(error)
             print(f"Scenario {name} failed closed ({safe_code}).", file=sys.stderr)
             states[name] = {
                 **states[name], "result": "FAIL",
@@ -262,12 +285,19 @@ def _run_windows_app(executable_text: str) -> dict[str, object]:
     dispatcher = PersonalActionDispatcher(applications, ui)
     with tempfile.TemporaryDirectory(prefix="jarvis-m12e-app-") as temporary:
         _, assistant, _ = _temporary_services(Path(temporary))
-        launch = _approve_and_apply(
-            assistant, dispatcher, "application",
-            {"application_id": app_id, "operation": "launch"},
-        )
+        try:
+            launch = _approve_and_apply(
+                assistant, dispatcher, "application",
+                {"application_id": app_id, "operation": "launch"},
+            )
+        except Exception as error:
+            raise _stage_failure("windows_app_launch", error) from None
         process_id = int(launch["process_id"])
         closed = False
+        operation = ""
+        primary_error: Exception | None = None
+        if applications.status(app_id, process_id) != "running":
+            raise RuntimeError("windows_app_launch_process_exited")
         try:
             print("Interact with the launched application; confirm its UI is ready.")
             automation_id = input("Unique UI AutomationId to invoke or toggle: ").strip()
@@ -276,17 +306,28 @@ def _run_windows_app(executable_text: str) -> dict[str, object]:
                 "application_id": app_id, "operation": operation,
                 "process_id": process_id, "automation_id": automation_id,
             })
+        except Exception as error:
+            primary_error = _stage_failure("windows_app_ui", error)
         finally:
-            close_result = _approve_and_apply(assistant, dispatcher, "application", {
-                "application_id": app_id, "operation": "close", "process_id": process_id,
-            })
-            closed = close_result.get("close_requested") is True
-            deadline = time.monotonic() + 5
-            while closed and applications.status(app_id, process_id) == "running" and time.monotonic() < deadline:
-                time.sleep(0.1)
-            closed = closed and applications.status(app_id, process_id) == "stopped"
+            if applications.status(app_id, process_id) == "running":
+                try:
+                    close_result = _approve_and_apply(assistant, dispatcher, "application", {
+                        "application_id": app_id, "operation": "close", "process_id": process_id,
+                    })
+                    closed = close_result.get("close_requested") is True
+                    deadline = time.monotonic() + 5
+                    while closed and applications.status(app_id, process_id) == "running" and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    closed = closed and applications.status(app_id, process_id) == "stopped"
+                except Exception as close_error:
+                    if primary_error is None:
+                        primary_error = _stage_failure("windows_app_close", close_error)
+            elif primary_error is None:
+                primary_error = RuntimeError("windows_app_close_process_already_exited")
+        if primary_error is not None:
+            raise primary_error
         if not closed:
-            raise RuntimeError("application_close_not_observed")
+            raise RuntimeError("windows_app_close_not_observed")
     return {"result": "PASS", "application_id": app_id, "ui_interaction": operation,
             "close_requested": closed, "real_actions_performed": True}
 

@@ -540,6 +540,22 @@ limited to small UTF-8 files and single-level empty directories. App grants are
 server-construction-only and default empty. Existing M09/M11/M12-B/C/D and
 GitHub restrictions remain unchanged. See [M12-E](M12E_PERSONAL_ASSISTANT.md).
 
+### M12-E Windows application direct-child ownership and packaged-app deferral (2026-12-07)
+
+**Confirmed / Implemented:** `WindowsApplicationAdapter` strictly tracks only the
+direct child PID spawned by `subprocess.Popen` and sends `WM_CLOSE` only to visible
+top-level windows owned by that PID. Heuristic PID adoption and MSIX /
+AppExecutionAlias process-handoff tracking are explicitly rejected because
+stub-handoff and shared-host / single-instance applications (such as Windows 11
+`Microsoft.WindowsNotepad` via `C:\Windows\System32\notepad.exe`) reuse a host
+process across tabs/windows and could close pre-existing user documents.
+
+**Unsupported / Deferred:** Stub-handoff, shared-host, and packaged (MSIX/UWP)
+application lifecycles are unsupported in V1 and deferred until after V1. On
+`-Resume`, a **failed** scenario's binding may be safely replaced with fresh
+digest-bound owner approval while preserving historical `prior_attempts` evidence;
+passed scenario bindings remain immutable.
+
 
 ### M12-A Project Intelligence, Persistent State, and Orchestration Foundation (2026-12-02)
 

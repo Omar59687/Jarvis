@@ -220,6 +220,28 @@ class PersonalAssistantServiceTests(unittest.TestCase):
         self.assertEqual(adapter.status("editor", process_id), "running")
         self.assertTrue(adapter.close("editor", process_id, owner_confirmed=True))
 
+    def test_close_returns_false_when_process_already_exited_without_sending_close(self):
+        executable = Path(self.temp.name) / "stub.exe"
+        executable.write_bytes(b"fixture")
+        close_calls = []
+
+        class ExitedProcess:
+            pid = 402
+
+            def poll(self):
+                return 0
+
+        adapter = WindowsApplicationAdapter(
+            {"stub": ApplicationGrant("stub", executable)},
+            process_factory=lambda *args, **kwargs: ExitedProcess(),
+            close_request=lambda process: close_calls.append(process) or True,
+            windows_platform=True,
+        )
+        process_id = adapter.launch("stub", owner_confirmed=True)
+        self.assertEqual(adapter.status("stub", process_id), "stopped")
+        self.assertFalse(adapter.close("stub", process_id, owner_confirmed=True))
+        self.assertEqual(close_calls, [])
+
     def test_windows_application_availability_does_not_depend_on_resolve_canonicalization(self):
         executable = Path(self.temp.name) / "canonicalization.exe"
         executable.write_bytes(b"synthetic executable")

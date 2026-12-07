@@ -146,8 +146,16 @@ HTTPS target, an authorized executable, local STT model directory, and a
 separate exact digest-bound approval for every scenario and action. It runs
 scenarios sequentially, performs an admission check before each, saves evidence
 after each state transition, and resumes by skipping successful scenarios.
-Target/model bindings are digest-bound to prevent resuming against changed
-targets. The voice scenario requires an already-installed faster-whisper runtime
+Target/model bindings are digest-bound to prevent resuming passed scenarios against
+changed targets; a failed scenario binding may be replaced on `-Resume` only with
+fresh digest-bound owner approval and preserved `prior_attempts` history. The
+Windows application scenario requires a direct-process Win32 executable that stays
+in its spawned PID, owns a unique `ControlType.Window`, exposes a unique
+`AutomationId` supporting `InvokePattern` or `TogglePattern`, and exits on
+`WM_CLOSE`. Stub-handoff, shared-host, and packaged (MSIX/UWP) application
+lifecycles (such as Windows 11 Notepad via `C:\Windows\System32\notepad.exe`) are
+unsupported and deferred until after V1 to prevent interacting with or closing
+pre-existing user instances. The voice scenario requires an already-installed faster-whisper runtime
 and an owner-provided 16 kHz mono WAV recording; audio and transcripts are not
 written to evidence or SQLite. No scenario was run in this change.
 
