@@ -26,14 +26,21 @@ class FakeLocator:
         return None
 
 
+class FakeFrame:
+    def __init__(self, url="about:blank"):
+        self.url = url
+
+
 class FakePage:
     def __init__(self):
         self.locator_value = FakeLocator()
         self.goto_url = None
         self.url = "about:blank"
+        self.main_frame = FakeFrame("about:blank")
         self.default_timeout = None
         self.navigation_timeout = None
         self.handlers = {}
+        self.closed = False
 
     def set_default_timeout(self, value):
         self.default_timeout = value
@@ -44,9 +51,13 @@ class FakePage:
     def on(self, event, callback):
         self.handlers[event] = callback
 
+    def close(self):
+        self.closed = True
+
     def goto(self, url, **kwargs):
         self.goto_url = url
         self.url = url
+        self.main_frame.url = url
 
     def get_by_role(self, role, *, name, exact):
         self.asserted_role = (role, name, exact)
@@ -269,6 +280,89 @@ class PlaywrightBrowserAdapterTests(unittest.TestCase):
         with self.assertRaises(PersonalBrowserError):
             adapter.execute("owner", "ws", self.request(), approval_verified=True)
         self.assertEqual(calls, [])
+
+    def test_frame_navigation_guard_allows_inert_subframes_and_blocks_unauthorized_frames(self):
+        self.adapter.execute("owner", "ws", self.request(), approval_verified=True)
+        guard = self.context.page.handlers["framenavigated"]
+
+        # Blocked cross-origin iframe error page and srcdoc subframe must not close the main page.
+        guard(FakeFrame("chrome-error://chromewebdata/"))
+        self.assertFalse(self.context.page.closed)
+        guard(FakeFrame("about:srcdoc"))
+        self.assertFalse(self.context.page.closed)
+        guard(FakeFrame("https://example.com/subframe"))
+        self.assertFalse(self.context.page.closed)
+
+        # Active unauthorized subframe navigation must still close the page.
+        guard(FakeFrame("https://evil.example/embed"))
+        self.assertTrue(self.context.page.closed)
+
+        # Data-URL subframe navigation must still close the page.
+        self.context.page.closed = False
+        guard(FakeFrame("data:text/html,<p>untrusted</p>"))
+        self.assertTrue(self.context.page.closed)
+
+        # Unauthorized main-frame navigations (including inert URLs) must close the page.
+        for bad_main_url in (
+            "https://evil.example/phish",
+            "chrome-error://chromewebdata/",
+            "about:srcdoc",
+        ):
+            self.context.page.closed = False
+            self.context.page.main_frame.url = bad_main_url
+            guard(self.context.page.main_frame)
+            self.assertTrue(self.context.page.closed, f"main frame {bad_main_url} should close page")
+
+    def test_stage_specific_sanitized_error_codes_replace_generic_workflow_failure(self):
+        class TargetClosedError(Exception):
+            pass
+
+        class PlaywrightTimeoutError(Exception):
+            pass
+
+        PlaywrightTimeoutError.__name__ = "TimeoutError"
+
+        cases = [
+            ("launch", lambda: RuntimeError("sensitive launch stderr"), "browser_launch_failed"),
+            ("launch", lambda: PlaywrightTimeoutError("15000ms exceeded"), "browser_launch_timeout"),
+            ("navigation", lambda: PlaywrightTimeoutError("goto timeout https://secret"), "browser_navigation_timeout"),
+            ("navigation", lambda: TargetClosedError("Target page closed"), "browser_navigation_target_closed"),
+            ("navigation", lambda: RuntimeError("net::ERR_CONNECTION_REFUSED"), "browser_navigation_failed"),
+            ("action", lambda: PlaywrightTimeoutError("click timeout"), "browser_action_timeout"),
+            ("action", lambda: TargetClosedError("Target page closed"), "browser_action_target_closed"),
+            ("snapshot", lambda: TargetClosedError("Locator.evaluate closed"), "browser_snapshot_target_closed"),
+            ("snapshot", lambda: PlaywrightTimeoutError("evaluate timeout"), "browser_snapshot_timeout"),
+        ]
+
+        for stage, error_factory, expected_code in cases:
+            with self.subTest(stage=stage, expected_code=expected_code):
+                context = FakeContext()
+                browser = FakeBrowser(context)
+                chromium = FakeChromium(browser)
+                runtime = FakeRuntime(chromium)
+                adapter = PlaywrightBrowserAdapter(
+                    self.db,
+                    runtime_factory=lambda r=runtime: r,
+                    resolver=self.adapter._resolver,
+                    available_memory_provider=lambda: 2_500 * 1024 * 1024,
+                    windows_platform=True,
+                )
+
+                def _raise(*_args, _factory=error_factory, **_kwargs):
+                    raise _factory()
+
+                if stage == "launch":
+                    chromium.launch = _raise
+                elif stage == "navigation":
+                    context.page.goto = _raise
+                elif stage == "action":
+                    context.page.locator_value.click = _raise
+                elif stage == "snapshot":
+                    context.page.evaluate = _raise
+
+                with self.assertRaises(PersonalBrowserError) as raised:
+                    adapter.execute("owner", "ws", self.request(), approval_verified=True)
+                self.assertEqual(str(raised.exception), expected_code)
 
 
 if __name__ == "__main__":

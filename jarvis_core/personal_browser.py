@@ -41,6 +41,11 @@ _ROLE_ACTIONS = {
 }
 _KEYS = frozenset({"Enter", "Escape", "Tab", "Space", "ArrowDown", "ArrowUp", "Home", "End"})
 _ALLOWED_RESOURCES = frozenset({"document", "script", "stylesheet", "xhr", "fetch"})
+_ALLOWED_INERT_SUBFRAME_URLS = frozenset({
+    "about:blank",
+    "about:srcdoc",
+    "chrome-error://chromewebdata/",
+})
 _SENSITIVE_CONTROL_NAME = re.compile(
     r"(?:password|passcode|one[\s-]?time code|secret|security code|credential)", re.I,
 )
@@ -48,6 +53,25 @@ _SENSITIVE_CONTROL_NAME = re.compile(
 
 class PersonalBrowserError(RuntimeError):
     """Safe browser workflow error code; never includes page content."""
+
+
+def _classify_browser_exception(stage: str, exc: Exception) -> str:
+    if isinstance(exc, WebsiteAnalysisError):
+        return exc.code
+    if isinstance(exc, AccessDenied):
+        return "browser_origin_not_approved"
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    is_timeout = isinstance(exc, TimeoutError) or "TimeoutError" in names
+    is_closed = "TargetClosedError" in names
+    if stage == "launch":
+        return "browser_launch_timeout" if is_timeout else "browser_launch_failed"
+    if stage in {"navigation", "action", "snapshot"}:
+        if is_timeout:
+            return f"browser_{stage}_timeout"
+        if is_closed:
+            return f"browser_{stage}_target_closed"
+        return f"browser_{stage}_failed"
+    return "browser_workflow_failed"
 
 
 def _canonical_browser_url(value: object, expected_origin: str) -> str:
@@ -239,6 +263,7 @@ class PlaywrightBrowserAdapter:
         deadline = started + BROWSER_TOTAL_TIMEOUT_SECONDS
         browser = context = None
         count = 0
+        stage = "dns"
         try:
             # Resolve and validate every answer, then pin Chromium to one of them
             # to avoid a second DNS lookup at the connection point.
@@ -261,6 +286,7 @@ class PlaywrightBrowserAdapter:
                 "--renderer-process-limit=2",
                 "--js-flags=--max-old-space-size=512",
             ]
+            stage = "launch"
             with self._runtime() as playwright:
                 browser = playwright.chromium.launch(
                     headless=True, chromium_sandbox=True, args=args,
@@ -309,6 +335,8 @@ class PlaywrightBrowserAdapter:
                     frame_url = frame.url
                     if frame_url == "about:blank":
                         return
+                    if frame is not page.main_frame and frame_url in _ALLOWED_INERT_SUBFRAME_URLS:
+                        return
                     if self._origin_from_request_url(frame_url) != origin:
                         page.close()
 
@@ -316,11 +344,13 @@ class PlaywrightBrowserAdapter:
                 page.set_default_timeout(BROWSER_ACTION_TIMEOUT_MS)
                 page.set_default_navigation_timeout(BROWSER_NAVIGATION_TIMEOUT_MS)
                 page.on("dialog", lambda dialog: dialog.dismiss())
+                stage = "navigation"
                 remaining_ms = max(1, int((deadline - self._clock()) * 1000))
                 page.goto(start_url, wait_until="domcontentloaded",
                           timeout=min(BROWSER_NAVIGATION_TIMEOUT_MS, remaining_ms))
                 if self._origin_from_request_url(page.url) != origin:
                     raise PersonalBrowserError("browser_navigation_origin_denied")
+                stage = "action"
                 for step in steps:
                     remaining_ms = int((deadline - self._clock()) * 1000)
                     if remaining_ms <= 0:
@@ -348,6 +378,7 @@ class PlaywrightBrowserAdapter:
                         locator.press(step["key"], timeout=BROWSER_ACTION_TIMEOUT_MS)
                     if self._origin_from_request_url(page.url) != origin:
                         raise PersonalBrowserError("browser_navigation_origin_denied")
+                stage = "snapshot"
                 self._require_origin(actor_id, workspace_id, origin)
                 title = "".join(
                     char for char in page.title()
@@ -378,8 +409,8 @@ class PlaywrightBrowserAdapter:
                 }
         except PersonalBrowserError:
             raise
-        except Exception:
-            raise PersonalBrowserError("browser_workflow_failed") from None
+        except Exception as exc:
+            raise PersonalBrowserError(_classify_browser_exception(stage, exc)) from None
         finally:
             if context is not None:
                 with suppress(Exception):
