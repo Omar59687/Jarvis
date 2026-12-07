@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from jarvis_core.personal_assistant import PersonalAssistantService
 from jarvis_core.mission_planning import MissionPlanningService
@@ -216,6 +217,25 @@ class PersonalAssistantServiceTests(unittest.TestCase):
         self.assertFalse(launched[0][1]["shell"])
         self.assertEqual(adapter.status("editor", process_id), "running")
         self.assertTrue(adapter.close("editor", process_id, owner_confirmed=True))
+
+    def test_windows_application_availability_does_not_depend_on_resolve_canonicalization(self):
+        executable = Path(self.temp.name) / "canonicalization.exe"
+        executable.write_bytes(b"synthetic executable")
+
+        class Process:
+            pid = 408
+
+            def poll(self):
+                return None
+
+        adapter = WindowsApplicationAdapter(
+            {"fixture": ApplicationGrant("fixture", executable)},
+            process_factory=lambda *args, **kwargs: Process(),
+            windows_platform=True,
+        )
+        with patch.object(Path, "resolve", side_effect=OSError("canonical path lookup unsupported")):
+            process_id = adapter.launch("fixture", owner_confirmed=True)
+        self.assertEqual(process_id, 408)
 
     def test_approved_action_dispatcher_routes_only_fixed_registered_app_operations(self):
         executable = Path(self.temp.name) / "editor.exe"

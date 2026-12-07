@@ -11,6 +11,8 @@ from pathlib import Path
 import subprocess
 from typing import Callable, Mapping, Any
 
+from .developer import _path_has_link_component
+
 
 class WindowsAutomationError(RuntimeError):
     """A requested Windows operation could not be authorized or completed."""
@@ -61,14 +63,15 @@ class WindowsApplicationAdapter:
             raise WindowsAutomationError("application_not_authorized")
         path = grant.executable
         try:
-            resolved = path.resolve(strict=True)
             if (path.suffix.lower() != ".exe" or str(path).startswith("\\\\")
-                    or not resolved.is_file()
-                    or path.is_symlink() or resolved != path.absolute()):
+                    or any(part in {".", ".."} for part in path.parts)
+                    or _path_has_link_component(path, Path(path.anchor))):
                 raise WindowsAutomationError("application_path_rejected")
+            if not path.is_file():
+                raise WindowsAutomationError("application_unavailable")
         except (OSError, RuntimeError):
             raise WindowsAutomationError("application_unavailable") from None
-        return grant, resolved
+        return grant, path
 
     def launch(self, application_id: str, *, owner_confirmed: bool) -> int:
         if owner_confirmed is not True:

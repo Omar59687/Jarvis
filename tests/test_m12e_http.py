@@ -154,6 +154,17 @@ class M12EHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["task"]["state"], "completed")
 
+    def test_default_personal_notification_adapter_server_initialization(self):
+        server = LocalChatServer(
+            0, generator=None, model=None, provider_name="test", pairing_code="654321",
+            database=self.db, actor_id="alice",
+        )
+        try:
+            self.assertIsNotNone(server.personal_assistant)
+            self.assertIsNotNone(server.personal_action_dispatcher)
+        finally:
+            server.server_close()
+
     def test_personal_reminder_delivery_is_opt_in_and_acknowledgement_is_scoped(self):
         status, data, _ = self.request(
             "POST", "/api/v1/personal/tasks",
