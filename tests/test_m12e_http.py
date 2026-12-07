@@ -17,6 +17,7 @@ from jarvis_core.windows_automation import (
     WindowsUIAutomationAdapter,
 )
 from jarvis_core.personal_files import ApprovedFolderMutationAdapter
+from jarvis_core.personal_browser import PersonalBrowserError
 from jarvis_core.voice import TranscriptionResult, VoiceService
 from prototypes.m03_b1.service import LocalChatServer
 
@@ -55,6 +56,8 @@ class M12EHttpTests(unittest.TestCase):
                     raise ValueError("origin rejected")
 
             def execute(self, actor_id, workspace_id, request, *, approval_verified):
+                if getattr(self, "reject_execution", False):
+                    raise PersonalBrowserError("browser_workflow_rejected")
                 return {"steps_completed": len(request["steps"]), "session_closed": True}
 
             def inspect(self, actor_id, workspace_id, origin, url, *, confirmed):
@@ -66,6 +69,7 @@ class M12EHttpTests(unittest.TestCase):
 
         browser = FakeBrowser()
         browser.workspace_id = self.workspace.id
+        self.browser = browser
         class FakeSTT:
             transcript = ""
             backend_name = "deterministic-fixture"
@@ -305,6 +309,53 @@ class M12EHttpTests(unittest.TestCase):
             auth=True,
         )
         self.assertEqual(status, 409)
+
+    def test_voice_confirmation_preserves_http_conflict_for_rejected_action(self):
+        status, preview_data, _ = self.request(
+            "POST", "/api/v1/personal/actions/preview",
+            {"action_kind": "browser",
+             "request": {
+                 "origin": "https://approved.example", "url": "https://approved.example/",
+                 "steps": [{"action": "click", "role": "button", "name": "Continue"}],
+             }},
+            auth=True,
+        )
+        self.assertEqual(status, 201)
+        preview = preview_data["preview"]
+        self.stt.transcript = preview["voice_confirmation_phrase"]
+        self.browser.reject_execution = True
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(16000)
+            wav_file.writeframes(b"\x00\x00" * 3200)
+        status, result, _ = self.request(
+            "POST", f"/api/v1/personal/actions/{preview['id']}/voice-confirm",
+            buffer.getvalue(), auth=True,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(result, {"error": "voice_confirmation_or_action_rejected"})
+
+    def test_click_confirmation_preserves_http_conflict_for_rejected_action(self):
+        status, preview_data, _ = self.request(
+            "POST", "/api/v1/personal/actions/preview",
+            {"action_kind": "browser",
+             "request": {
+                 "origin": "https://approved.example", "url": "https://approved.example/",
+                 "steps": [{"action": "click", "role": "button", "name": "Continue"}],
+             }},
+            auth=True,
+        )
+        self.assertEqual(status, 201)
+        preview = preview_data["preview"]
+        self.browser.reject_execution = True
+        status, result, _ = self.request(
+            "POST", f"/api/v1/personal/actions/{preview['id']}/confirm",
+            {"sha256": preview["sha256"], "confirmed": True}, auth=True,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(result, {"error": "personal_action_stale_or_rejected"})
 
     def test_approved_folder_file_preview_confirmation_and_recovery_inventory(self):
         target = self.approved_files / "notes.txt"

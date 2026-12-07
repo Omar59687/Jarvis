@@ -63,12 +63,24 @@ class WindowsApplicationAdapter:
             raise WindowsAutomationError("application_not_authorized")
         path = grant.executable
         try:
-            if (path.suffix.lower() != ".exe" or str(path).startswith("\\\\")
+            raw_path = str(path)
+            extended_local = raw_path.startswith("\\\\?\\")
+            if extended_local:
+                drive_path = raw_path[4:]
+                if (not self._windows_platform or len(drive_path) < 3
+                        or not drive_path[0].isascii() or not drive_path[0].isalpha()
+                        or drive_path[1:3] != ":\\"):
+                    raise WindowsAutomationError("application_path_rejected")
+            elif raw_path.startswith("\\\\"):
+                raise WindowsAutomationError("application_path_rejected")
+            if (path.suffix.lower() != ".exe"
                     or any(part in {".", ".."} for part in path.parts)
                     or _path_has_link_component(path, Path(path.anchor))):
                 raise WindowsAutomationError("application_path_rejected")
             if not path.is_file():
                 raise WindowsAutomationError("application_unavailable")
+        except WindowsAutomationError:
+            raise
         except (OSError, RuntimeError):
             raise WindowsAutomationError("application_unavailable") from None
         return grant, path

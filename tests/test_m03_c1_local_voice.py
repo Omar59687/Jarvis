@@ -837,7 +837,11 @@ class LocalVoiceServiceTests(unittest.TestCase):
 
         # Required endpoints, cleanup hooks, and controls present
         self.assertIn('fetch("/api/v1/voice/status"', app_js)
-        self.assertIn('fetch("/api/v1/voice/transcribe"', app_js)
+        self.assertIn('const target = confirmActionId', app_js)
+        self.assertIn('"/api/v1/voice/transcribe";', app_js)
+        self.assertIn('`/api/v1/personal/actions/${encodeURIComponent(confirmActionId)}/voice-confirm`', app_js)
+        self.assertIn("fetch(target, {", app_js)
+        self.assertNotIn('fetch("/api/v1/voice/transcribe"', app_js)
         self.assertIn('fetch("/api/v1/voice/synthesize"', app_js)
         self.assertIn("navigator.mediaDevices.getUserMedia", app_js)
         self.assertIn("if (voiceMicAcquisitionPending) return;", app_js)

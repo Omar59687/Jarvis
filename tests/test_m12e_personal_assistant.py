@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -213,7 +214,8 @@ class PersonalAssistantServiceTests(unittest.TestCase):
             adapter.launch("editor", owner_confirmed=False)
         process_id = adapter.launch("editor", owner_confirmed=True)
         self.assertEqual(process_id, 401)
-        self.assertEqual(launched[0][0], [str(executable.resolve()), "--safe-mode"])
+        self.assertTrue(Path(launched[0][0][0]).samefile(executable))
+        self.assertEqual(launched[0][0][1:], ["--safe-mode"])
         self.assertFalse(launched[0][1]["shell"])
         self.assertEqual(adapter.status("editor", process_id), "running")
         self.assertTrue(adapter.close("editor", process_id, owner_confirmed=True))
@@ -236,6 +238,50 @@ class PersonalAssistantServiceTests(unittest.TestCase):
         with patch.object(Path, "resolve", side_effect=OSError("canonical path lookup unsupported")):
             process_id = adapter.launch("fixture", owner_confirmed=True)
         self.assertEqual(process_id, 408)
+
+    def test_windows_application_rejects_unc_and_device_paths_without_masking_code(self):
+        for path in (Path(r"\\server\share\editor.exe"),
+                     Path(r"\\?\UNC\server\share\editor.exe"),
+                     Path(r"\\.\GLOBALROOT\Device\HarddiskVolume1\editor.exe")):
+            adapter = WindowsApplicationAdapter(
+                {"fixture": ApplicationGrant("fixture", path)},
+                windows_platform=True,
+            )
+            with self.subTest(path=str(path)):
+                with self.assertRaises(WindowsAutomationError) as raised:
+                    adapter.launch("fixture", owner_confirmed=True)
+                self.assertEqual(str(raised.exception), "application_path_rejected")
+
+    def test_windows_application_rejects_symlink_executable(self):
+        executable = Path(self.temp.name) / "real.exe"
+        executable.write_bytes(b"synthetic executable")
+        linked_executable = Path(self.temp.name) / "linked.exe"
+        try:
+            linked_executable.symlink_to(executable)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation is unavailable on this host")
+        adapter = WindowsApplicationAdapter(
+            {"fixture": ApplicationGrant("fixture", linked_executable)},
+            windows_platform=True,
+        )
+        with self.assertRaises(WindowsAutomationError) as raised:
+            adapter.launch("fixture", owner_confirmed=True)
+        self.assertEqual(str(raised.exception), "application_path_rejected")
+
+    @unittest.skipUnless(os.name == "nt", "extended local paths are Windows-only")
+    def test_windows_application_accepts_extended_local_path_and_preserves_identity(self):
+        executable = Path(self.temp.name) / "extended.exe"
+        executable.write_bytes(b"synthetic executable")
+        extended_executable = Path("\\\\?\\" + str(executable))
+        launched = []
+        process = type("Process", (), {"pid": 409, "poll": lambda self: None})()
+        adapter = WindowsApplicationAdapter(
+            {"fixture": ApplicationGrant("fixture", extended_executable)},
+            process_factory=lambda argv, **kwargs: (launched.append(argv) or process),
+            windows_platform=True,
+        )
+        self.assertEqual(adapter.launch("fixture", owner_confirmed=True), 409)
+        self.assertTrue(Path(launched[0][0]).samefile(executable))
 
     def test_approved_action_dispatcher_routes_only_fixed_registered_app_operations(self):
         executable = Path(self.temp.name) / "editor.exe"
