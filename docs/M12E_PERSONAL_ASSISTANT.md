@@ -1,9 +1,14 @@
 # M12-E — Personal Assistant
 
-**Status:** Remaining M12-E implementation is present. Deterministic tests cover
-the new browser/file/voice/native-notification contracts. No live browser,
-Windows UI, or toast was launched in this task, so real platform acceptance
-remains unverified.
+**Status:** The real acceptance runner now sequences independent Chromium,
+Windows application/UI, approved-folder, native reminder, and authenticated
+local voice scenarios with digest-bound owner approvals, resource admission,
+per-scenario evidence, and resume support. No real scenario was launched during
+this change. Current Python is 3.14 and does not have `faster-whisper`; the
+documented model files exist at `C:\AI Models\whisper\faster-whisper-small`,
+but the prior Python 3.12 `.venv-voice` is absent. Real local voice acceptance
+therefore remains blocked pending locating the already-installed runtime; no
+dependency was installed.
 
 ## Confirmed scope and implemented behavior
 
@@ -136,10 +141,15 @@ the dispatcher. Existing M09 HTTP 423,
 M11-A HTTP 503, M12-B default-off, M12-C production restrictions, M12-D real-use
 restrictions, and read-only GitHub policy remain unchanged.
 
-The acceptance runner's real mode requires an exact owner authorization phrase,
-target selection, and action-specific confirmation. It was not run here.
-Deterministic tests use fake Playwright/platform runtimes and synthetic folders;
-they do not launch Chromium or a real Windows UI or notification.
+The real runner requires an initial exact authorization, previously approved
+HTTPS target, an authorized executable, local STT model directory, and a
+separate exact digest-bound approval for every scenario and action. It runs
+scenarios sequentially, performs an admission check before each, saves evidence
+after each state transition, and resumes by skipping successful scenarios.
+Target/model bindings are digest-bound to prevent resuming against changed
+targets. The voice scenario requires an already-installed faster-whisper runtime
+and an owner-provided 16 kHz mono WAV recording; audio and transcripts are not
+written to evidence or SQLite. No scenario was run in this change.
 
 ## Deterministic verification
 
@@ -152,10 +162,23 @@ From the repository root:
 It runs focused tests using synthetic SQLite data and does not launch a model,
 Docker, desktop automation, Chromium, or external service. Browser and native
 platform tests use deterministic injected drivers. Evidence is written
-under ignored `eval/.m12e-acceptance/`. The real-mode command is
-`.\scripts\run_m12e_acceptance.ps1 -Mode real`; it will request the exact
-authorization phrase, exact authorized origin, and exact action confirmation
-before any live browser/Windows operation. Do not run it unattended.
+under ignored `eval/.m12e-acceptance-m12e-complete/`.
+
+The real owner-run command is:
+
+```powershell
+pwsh -NoProfile -File scripts/run_m12e_acceptance.ps1 -Mode real
+```
+
+It asks for global authorization, exact previously authorized M12-D origin and
+URL, an authorized application executable, and the installed local STT model
+directory. At each scenario the owner must type the exact printed scenario
+digest approval. The owner also reviews and digest-approves each browser, app,
+UI, and file action; interacts with the launched application; observes and
+confirms the native reminder; and records the displayed one-use voice phrase
+into a local WAV file. On interruption, rerun the command with `-Resume`;
+successful scenarios are not repeated, and changed target bindings are denied.
+Do not run unattended.
 
 ## Consolidated M12 acceptance checklist
 
@@ -170,8 +193,10 @@ before any live browser/Windows operation. Do not run it unattended.
 ## Focused tests
 
 - `pwsh -NoProfile -File scripts/run_m12e_acceptance.ps1 -Mode deterministic`
+- `python -m unittest tests.test_m12e_acceptance_runner -v`
 - Focused modules: `tests.test_m12e_browser`, `tests.test_m12e_personal_files`,
-  `tests.test_m12e_personal_assistant`, `tests.test_m12e_http`
+  `tests.test_m12e_personal_assistant`, `tests.test_m12e_http`,
+  `tests.test_m12e_acceptance_runner`
 
 These tests establish only the stated deterministic service and HTTP contracts.
 They are not OS isolation, browser, owner acceptance, or independent security
@@ -183,4 +208,7 @@ skip, 0 failures**. The storage migration suite separately ran **23 tests, 21 pa
 2 symlink-availability skips**. `node --check prototypes/m03_b1/app.js` and
 `python -m py_compile` on changed Python modules passed. No real app launch,
 UI Automation, browser session, voice model, or system notification was
-performed.
+performed. The earlier real preflight identified that the runner covered only
+Chromium. This change adds the other owner-run scenarios but does not claim that
+they passed. Multi-step workflow execution remains simulation-only and is an
+outstanding capability.
