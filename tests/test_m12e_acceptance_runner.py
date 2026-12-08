@@ -184,6 +184,29 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
             "voice_preview_http_502_unclassified",
         )
 
+    def test_voice_confirmation_failure_reports_status_and_sanitized_classification(self):
+        with self.assertRaises(RuntimeError) as raised:
+            m12e_acceptance._require_voice_confirmation(
+                409, {
+                    "error": "voice_confirmation_or_action_rejected",
+                    "detail": "must not enter the sanitized code",
+                },
+            )
+        self.assertEqual(
+            str(raised.exception),
+            "voice_confirmation_http_409_voice_confirmation_or_action_rejected",
+        )
+        self.assertEqual(
+            m12e_acceptance._safe_error_code(raised.exception),
+            "voice_confirmation_http_409_voice_confirmation_or_action_rejected",
+        )
+        self.assertEqual(
+            m12e_acceptance._voice_confirmation_failure_code(
+                504, {"error": "raw body contains private data"},
+            ),
+            "voice_confirmation_http_504_unclassified",
+        )
+
     def test_fixture_ui_invocation_verifies_counter_then_gracefully_closes_owned_child(self):
         registration = m12e_acceptance._windows_fixture_registration()
         ui_states = iter((

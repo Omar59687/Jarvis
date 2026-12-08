@@ -646,6 +646,21 @@ def _require_voice_action_preview(status: object, response: object) -> dict[str,
     return preview
 
 
+def _voice_confirmation_failure_code(status: object, response: object) -> str:
+    """Expose only a valid HTTP status and sanitized response error token."""
+    status_code = str(status) if type(status) is int and 100 <= status <= 599 else "unknown"
+    error = response.get("error") if isinstance(response, dict) else None
+    if not isinstance(error, str) or re.fullmatch(r"[A-Za-z0-9_]{1,48}", error) is None:
+        error = "unclassified"
+    return f"voice_confirmation_http_{status_code}_{error}"
+
+
+def _require_voice_confirmation(status: object, response: object) -> None:
+    if (status != 200 or not isinstance(response, dict)
+            or response.get("confirmed_by_voice") is not True):
+        raise RuntimeError(_voice_confirmation_failure_code(status, response))
+
+
 def _run_voice_confirmation(model_path: str) -> dict[str, object]:
     from jarvis_core.voice import FasterWhisperSTTAdapter, VoiceService
     from prototypes.m03_b1.service import LocalChatServer
@@ -712,6 +727,7 @@ def _run_voice_confirmation(model_path: str) -> dict[str, object]:
                 request, root_id, cookie=cookie, csrf=csrf,
             )
             preview = _require_voice_action_preview(status, preview_data)
+            preview_received = time.monotonic()
             print("Speak this exact one-use phrase into a local WAV recording:")
             print(preview["voice_confirmation_phrase"])
             wav_path = Path(input("Path to the WAV recording (read in memory only): ").strip())
@@ -719,12 +735,17 @@ def _run_voice_confirmation(model_path: str) -> dict[str, object]:
             with wave.open(__import__("io").BytesIO(audio_bytes), "rb") as recording:
                 if recording.getnchannels() != 1 or recording.getframerate() != 16000:
                     raise RuntimeError("voice_fixture_must_be_16khz_mono_wav")
+            confirmation_started = time.monotonic()
             status, confirmed, _ = request(
                 "POST", f"/api/v1/personal/actions/{preview['id']}/voice-confirm",
                 audio_bytes, auth=True, audio=True, cookie=cookie, csrf=csrf,
             )
-            if status != 200 or confirmed.get("confirmed_by_voice") is not True:
-                raise RuntimeError("authenticated_local_voice_confirmation_failed")
+            confirmation_elapsed = time.monotonic() - confirmation_started
+            preview_elapsed = confirmation_started - preview_received
+            print("Voice confirmation HTTP status:", status)
+            print(f"Elapsed from preview response to confirmation request: {preview_elapsed:.3f}s")
+            print(f"Voice confirmation HTTP round-trip: {confirmation_elapsed:.3f}s")
+            _require_voice_confirmation(status, confirmed)
             if not (root / "voice-confirmed.txt").is_file():
                 raise RuntimeError("voice_confirmed_action_not_applied")
             return {
