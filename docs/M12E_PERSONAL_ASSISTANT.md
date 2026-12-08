@@ -67,6 +67,8 @@ dependency was installed.
   runner. UI Automation targets only process IDs owned by the registered
   application adapter and supports `invoke` and `toggle` by unique
   `AutomationId`.
+- The dedicated standalone WinForms acceptance target and reproducible source
+  and launch instructions are documented in [M12-E Windows acceptance fixture](M12E_WINDOWS_ACCEPTANCE_FIXTURE.md).
 - `jarvis_core/personal_files.py` supports bounded UTF-8 write/delete and
   one-level empty-folder create/remove under currently approved roots. It rejects
   traversal, reparse components, secret-like paths/content, and oversized files;
@@ -196,7 +198,7 @@ Do not run unattended.
 | M12-B | Foundation implemented; authenticated live provider execution, safe owner auth, cancellation/isolation verification, and independent security review remain outstanding. See [M12-B](M12B_EXTERNAL_AGENT_INTEGRATION.md). |
 | M12-C | Scoped synthetic real local acceptance passed; production execution remains disabled and all M09 gates apply. See [M12-C](M12C_AUTONOMOUS_ENGINEERING.md). |
 | M12-D | Deterministic acceptance 27/27 passed; owner real website acceptance and independent transport security review remain outstanding; synchronous DNS availability limitation remains. See [M12-D](M12D_ADVANCED_INTELLIGENCE.md) and [M12-D security review](M12D_SECURITY_REVIEW.md). |
-| M12-E | Deterministic implementation includes Playwright/Chromium, authenticated browser/file/app review, voice-bound approval, approved-root operations, native Windows notifications, and MissionService plan proposals. Real target/OS acceptance remains owner-only and was not run. |
+| M12-E | Deterministic implementation includes Playwright/Chromium, authenticated browser/file/app review, voice-bound approval, approved-root operations, native Windows notifications, and MissionService plan proposals. Dedicated isolated Windows fixture lifecycle/UI acceptance is verified; other real targets/OS scenarios and full M12-E acceptance were not run. See [M12-E Windows acceptance fixture](M12E_WINDOWS_ACCEPTANCE_FIXTURE.md). |
 
 ## Focused tests
 
@@ -214,9 +216,9 @@ review. The focused differential findings are in
 Latest deterministic acceptance (2026-12-07): **37 tests, 36 passed, 1 platform
 skip, 0 failures**. The storage migration suite separately ran **23 tests, 21 passed,
 2 symlink-availability skips**. `node --check prototypes/m03_b1/app.js` and
-`python -m py_compile` on changed Python modules passed. No real app launch,
-UI Automation, browser session, voice model, or system notification was
-performed. The earlier real preflight identified that the runner covered only
-Chromium. This change adds the other owner-run scenarios but does not claim that
-they passed. Multi-step workflow execution remains simulation-only and is an
+`python -m py_compile` on changed Python modules passed. A dedicated isolated
+Windows fixture lifecycle/UI operation was subsequently verified as recorded in
+[the fixture report](M12E_WINDOWS_ACCEPTANCE_FIXTURE.md). No Chromium session,
+voice model, system notification, other real app, or full M12-E acceptance was
+run. Multi-step workflow execution remains simulation-only and is an
 outstanding capability.

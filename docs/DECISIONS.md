@@ -556,6 +556,20 @@ application lifecycles are unsupported in V1 and deferred until after V1. On
 digest-bound owner approval while preserving historical `prior_attempts` evidence;
 passed scenario bindings remain immutable.
 
+### M12-E dedicated Windows UI Automation acceptance fixture (2026-12-08)
+
+**Confirmed:** Do not use Character Map or personal/inbox Windows applications
+as M12-E UI Automation targets when required patterns are unavailable. Use the
+reproducible standalone fixture in
+[M12E_WINDOWS_ACCEPTANCE_FIXTURE.md](M12E_WINDOWS_ACCEPTANCE_FIXTURE.md),
+launched as one explicitly registered direct-child Windows PowerShell process.
+The fixture presents one WinForms top-level window and a WPF-hosted button with
+a stable `AutomationId` and `InvokePattern`, plus a visible invocation counter.
+The existing adapter's exact-PID ownership, unique-window/control, owner
+confirmation, operation allowlist, and graceful `WM_CLOSE` behavior remain
+unchanged. The local fixture invocation and clean-exit evidence is recorded in
+the fixture report; Chromium and full M12-E acceptance were not rerun.
+
 
 ### M12-A Project Intelligence, Persistent State, and Orchestration Foundation (2026-12-02)
 
