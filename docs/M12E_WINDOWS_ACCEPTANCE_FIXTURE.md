@@ -30,6 +30,14 @@ click increments the visible `Invocation count` label. The fixture performs no
 network, personal-file, credential, privilege, or shared-process operations.
 Normal `WM_CLOSE` exits the directly launched process.
 
+The real acceptance runner constructs only this registration. It includes the
+canonical fixture path, exact argument vector, source SHA-256, button/counter
+AutomationIds, and `invoke` operation in the owner-approved `windows_app`
+scenario digest. It rechecks the fixture binding after launch authorization and
+before UI inspection. The fixed inspection command reads UIA data from stdin
+scoped to the adapter-returned PID; it does not accept a command, script, target
+path, or arguments from the caller.
+
 ## Acceptance procedure
 
 1. Register the inbox Windows PowerShell executable with the fixed fixture
@@ -52,13 +60,17 @@ acceptance evidence are not committed.
 ## Local run record
 
 **Verified locally (2026-12-08):** executable
-`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`; fixture source
-`acceptance\windows\M12EAcceptanceFixture.ps1`; direct-child PID `20288`; one
-visible top-level window; button AutomationId `JarvisM12EInvokeButton`,
-`ControlType.Button`; operation `invoke` through
+`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`; fixed arguments
+`-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy RemoteSigned -File
+<fixture path>`; fixture source
+`acceptance\windows\M12EAcceptanceFixture.ps1`; source SHA-256
+`bb32606e86547ce1c3dc2a08c916c9ac7fbee91bc0d19799e1773de480204c9c`; direct-child
+PID `30040`; one visible top-level window; button AutomationId
+`JarvisM12EInvokeButton`, `ControlType.Button`; operation `invoke` through
 `WindowsUIAutomationAdapter`; counter changed from `Invocation count: 0` to
 `Invocation count: 1`; owner-confirmed `WM_CLOSE` accepted; child exit code `0`;
-cleanup confirmed (no forced termination).
+cleanup confirmed (no forced termination). This is isolated fixture evidence,
+not a full real-acceptance scenario.
 
 A successful adapter response alone is not proof of invocation; the visible
 counter change is required. This check is limited to the fixture and does not

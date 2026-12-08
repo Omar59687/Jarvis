@@ -31,7 +31,6 @@ if ($Mode -eq "real") {
     }
     $Origin = Read-Host "Enter the exact previously owner-authorized M12-D HTTPS origin (no path/query)"
     $StartUrl = Read-Host "Enter the exact HTTPS URL on that origin"
-    $ApplicationExecutable = Read-Host "Enter the exact authorized Windows application executable path"
     $SttModelPath = Read-Host "Enter the previously installed local faster-whisper model directory"
     if ([string]::IsNullOrWhiteSpace($Origin) -or [string]::IsNullOrWhiteSpace($StartUrl)) {
         throw "Real acceptance cancelled; no scenario was started."
@@ -42,7 +41,6 @@ if ($Mode -eq "real") {
     $RunnerArgs = @(
         "-m", "scripts.m12e_acceptance", "--mode", "real",
         "--origin", $Origin, "--url", $StartUrl,
-        "--application-executable", $ApplicationExecutable,
         "--stt-model-path", $SttModelPath, "--output", $EvidencePath
     )
     if ($Resume) { $RunnerArgs += "--resume" }

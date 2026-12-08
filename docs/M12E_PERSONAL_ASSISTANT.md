@@ -144,22 +144,27 @@ M11-A HTTP 503, M12-B default-off, M12-C production restrictions, M12-D real-use
 restrictions, and read-only GitHub policy remain unchanged.
 
 The real runner requires an initial exact authorization, previously approved
-HTTPS target, an authorized executable, local STT model directory, and a
-separate exact digest-bound approval for every scenario and action. It runs
+HTTPS target, local STT model directory, and a separate exact digest-bound
+approval for every scenario and action. Its Windows application scenario uses
+only the fixed Windows PowerShell executable, fixed fixture arguments, and
+fixture source SHA-256 shown by the runner; arbitrary executable paths and
+arguments are not accepted. The source path, fixed argument vector, source
+digest, AutomationIds, and Invoke operation are included in the scenario
+approval binding. It runs
 scenarios sequentially, performs an admission check before each, saves evidence
 after each state transition, and resumes by skipping successful scenarios.
 Target/model bindings are digest-bound to prevent resuming passed scenarios against
 changed targets; a failed scenario binding may be replaced on `-Resume` only with
 fresh digest-bound owner approval and preserved `prior_attempts` history. The
-Windows application scenario requires a direct-process Win32 executable that stays
-in its spawned PID, owns a unique `ControlType.Window`, exposes a unique
-`AutomationId` supporting `InvokePattern` or `TogglePattern`, and exits on
+Windows fixture must stay in its directly spawned PID, own exactly one visible
+`ControlType.Window`, expose the unique `JarvisM12EInvokeButton` `InvokePattern`,
+change its UIA counter from zero to one, and exit after adapter-requested
 `WM_CLOSE`. Stub-handoff, shared-host, and packaged (MSIX/UWP) application
-lifecycles (such as Windows 11 Notepad via `C:\Windows\System32\notepad.exe`) are
-unsupported and deferred until after V1 to prevent interacting with or closing
-pre-existing user instances. The voice scenario requires an already-installed faster-whisper runtime
+lifecycles remain unsupported and deferred until after V1. The voice scenario
+requires an already-installed faster-whisper runtime
 and an owner-provided 16 kHz mono WAV recording; audio and transcripts are not
-written to evidence or SQLite. No scenario was run in this change.
+written to evidence or SQLite. No full real-acceptance scenario was run during
+this fixture-integration change.
 
 ## Deterministic verification
 
@@ -180,15 +185,27 @@ The real owner-run command is:
 pwsh -NoProfile -File scripts/run_m12e_acceptance.ps1 -Mode real
 ```
 
-It asks for global authorization, exact previously authorized M12-D origin and
-URL, an authorized application executable, and the installed local STT model
-directory. At each scenario the owner must type the exact printed scenario
-digest approval. The owner also reviews and digest-approves each browser, app,
-UI, and file action; interacts with the launched application; observes and
-confirms the native reminder; and records the displayed one-use voice phrase
-into a local WAV file. On interruption, rerun the command with `-Resume`;
-successful scenarios are not repeated, and changed target bindings are denied.
-Do not run unattended.
+Resume the existing real acceptance with:
+
+```powershell
+pwsh -NoProfile -File scripts/run_m12e_acceptance.ps1 -Mode real -Resume
+```
+
+Resume requires the existing evidence file at
+`eval/.m12e-acceptance-m12e-complete/real-scenarios.json`, the exact global
+authorization phrase, the same previously approved M12-D origin and URL (so a
+Chromium PASS binding remains unchanged), and the same local STT model directory
+if the voice scenario was already passed. The Windows fixture path, fixed
+argument vector, and source digest are displayed and bound into its scenario
+approval; no application path or PowerShell command/argument is requested from
+the caller. The owner must still approve each incomplete scenario and each
+digest-bound action, including fixture launch, Invoke, and graceful close.
+Existing Chromium PASS evidence is skipped, not rewritten. A previously failed
+Windows application binding may be replaced by the fixture only through fresh
+scenario approval, with the old attempt preserved in `prior_attempts`; a
+previously passed binding is immutable. Later incomplete folder, reminder, or
+voice scenarios still require their respective owner observations/inputs. Do
+not run unattended.
 
 ## Consolidated M12 acceptance checklist
 

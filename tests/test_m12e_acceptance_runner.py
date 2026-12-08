@@ -1,6 +1,8 @@
 """Focused tests for resumable M12-E real acceptance orchestration."""
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 from pathlib import Path
 import tempfile
@@ -12,6 +14,255 @@ from scripts import m12e_acceptance
 
 
 class M12EAcceptanceCoordinatorTests(unittest.TestCase):
+    def test_fixture_registration_is_fixed_and_source_digest_bound(self):
+        registration = m12e_acceptance._windows_fixture_registration()
+        expected_source = (
+            Path(m12e_acceptance.__file__).resolve().parent.parent
+            / "acceptance" / "windows" / "M12EAcceptanceFixture.ps1"
+        ).resolve(strict=True)
+        expected_arguments = (
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
+            "-ExecutionPolicy", "RemoteSigned", "-File", str(expected_source),
+        )
+        self.assertEqual(registration["source"], expected_source)
+        self.assertEqual(registration["executable"].parts[-4:], (
+            "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+        ))
+        if m12e_acceptance.os.name == "nt":
+            self.assertTrue(registration["executable"].is_absolute())
+        self.assertEqual(registration["arguments"], expected_arguments)
+        self.assertEqual(
+            registration["source_sha256"],
+            hashlib.sha256(expected_source.read_bytes()).hexdigest(),
+        )
+        binding = m12e_acceptance._fixture_scenario_binding(registration)
+        self.assertEqual(binding["fixture_path"], str(expected_source))
+        self.assertEqual(binding["arguments"], list(expected_arguments))
+        self.assertEqual(binding["source_sha256"], registration["source_sha256"])
+
+    def test_real_runner_binds_fixture_registration_without_user_executable_input(self):
+        registration = {
+            "executable": Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "arguments": ("-NoLogo", "-NoProfile", "-File", r"C:\repo\fixture.ps1"),
+            "source": Path(r"C:\repo\fixture.ps1"),
+            "source_sha256": "a" * 64,
+        }
+        captured = {}
+
+        def capture(_evidence, _handlers, **kwargs):
+            captured.update(kwargs)
+            return {"result": "PASS"}
+
+        with (
+            patch.object(m12e_acceptance, "_windows_fixture_registration",
+                         return_value=registration),
+            patch.object(m12e_acceptance, "run_scenarios", side_effect=capture),
+        ):
+            self.assertEqual(m12e_acceptance.run_real(
+                "https://example.test", "https://example.test/start",
+                Path("unused.json"),
+            ), 0)
+        bindings = captured["bindings"]
+        self.assertEqual(
+            bindings["windows_app"],
+            m12e_acceptance._fixture_scenario_binding(registration),
+        )
+        self.assertEqual(bindings["chromium"], {
+            "origin": "https://example.test",
+            "url": "https://example.test/start",
+        })
+        self.assertNotIn("application_executable", inspect.signature(
+            m12e_acceptance.run_real,
+        ).parameters)
+
+    def test_fixture_source_change_after_approval_binding_fails_before_launch(self):
+        registration = m12e_acceptance._windows_fixture_registration()
+        changed = dict(registration, source_sha256="f" * 64)
+        with patch.object(m12e_acceptance, "_windows_fixture_registration",
+                          return_value=registration):
+            with self.assertRaisesRegex(
+                RuntimeError, "^windows_app_fixture_binding_changed$",
+            ):
+                m12e_acceptance._verify_fixture_registration(changed)
+
+    def test_counter_reader_uses_fixed_powershell_command_and_pid_only_input(self):
+        registration = m12e_acceptance._windows_fixture_registration()
+        completed = type("Completed", (), {
+            "returncode": 0,
+            "stdout": json.dumps({
+                "window_count": 1, "button_count": 1, "counter_count": 1,
+                "counter_text": "Invocation count: 0",
+            }),
+        })()
+        with (
+            patch.object(m12e_acceptance, "_verify_fixture_registration"),
+            patch.object(m12e_acceptance, "_windows_fixture_registration",
+                         return_value=registration),
+            patch.object(m12e_acceptance.subprocess, "run", return_value=completed) as run,
+        ):
+            state = m12e_acceptance._read_fixture_ui_state(2468, registration)
+        self.assertEqual(state["counter_text"], "Invocation count: 0")
+        command = run.call_args.args[0]
+        self.assertEqual(command[0], str(registration["executable"]))
+        self.assertEqual(command[-2:], [
+            "-Command", m12e_acceptance._FIXTURE_UIA_INSPECTION_SCRIPT,
+        ])
+        self.assertEqual(run.call_args.kwargs["input"], '{"pid":2468}')
+        self.assertIs(run.call_args.kwargs["shell"], False)
+        self.assertEqual(command[-1], m12e_acceptance._FIXTURE_UIA_INSPECTION_SCRIPT)
+        self.assertNotIn("2468", m12e_acceptance._FIXTURE_UIA_INSPECTION_SCRIPT)
+
+    def test_fixture_registration_is_revalidated_after_action_approval_before_dispatch(self):
+        events = []
+
+        class FakeAssistant:
+            def preview_action(self, _actor, _workspace, _kind, _request):
+                return {"id": "action-1", "sha256": "b" * 64}
+
+            def approve_action(self, *_args):
+                events.append("action-approved")
+
+            def apply_action(self, _actor, _workspace, _action_id, _digest, dispatch):
+                return dispatch("application", {
+                    "application_id": "m12e-acceptance-fixture",
+                    "operation": "launch",
+                })
+
+        class FakeDispatcher:
+            def dispatch(self, *_args, **_kwargs):
+                events.append("launch-dispatched")
+                return {"process_id": 4321}
+
+        def verify(action_kind, request):
+            self.assertEqual(action_kind, "application")
+            self.assertEqual(request["operation"], "launch")
+            events.append("fixture-digest-rechecked")
+
+        with patch("builtins.input", return_value=(
+            "AUTHORIZE EXACT M12E ACTION " + "b" * 64
+        )):
+            result = m12e_acceptance._approve_and_apply(
+                FakeAssistant(), FakeDispatcher(), "application",
+                {"application_id": "m12e-acceptance-fixture", "operation": "launch"},
+                before_dispatch=verify,
+            )
+        self.assertEqual(result["process_id"], 4321)
+        self.assertEqual(events, [
+            "action-approved", "fixture-digest-rechecked", "launch-dispatched",
+        ])
+
+    def test_legacy_arbitrary_application_argument_is_rejected(self):
+        with patch("sys.argv", [
+            "m12e_acceptance", "--mode", "real", "--origin", "https://example.test",
+            "--url", "https://example.test", "--output", "out.json",
+            "--application-executable", "anything.exe",
+        ]):
+            with self.assertRaises(SystemExit) as raised:
+                m12e_acceptance.main()
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_fixture_ui_invocation_verifies_counter_then_gracefully_closes_owned_child(self):
+        registration = m12e_acceptance._windows_fixture_registration()
+        ui_states = iter((
+            {"window_count": 1, "button_count": 1, "counter_count": 1,
+             "counter_text": "Invocation count: 0"},
+            {"window_count": 1, "button_count": 1, "counter_count": 1,
+             "counter_text": "Invocation count: 1"},
+        ))
+        dispatched = []
+        inspected_pids = []
+
+        class FakeApps:
+            seen_grants = None
+
+            def __init__(self, grants):
+                self.__class__.seen_grants = grants
+                self.grants = grants
+                self._statuses = iter(("running", "running", "stopped", "stopped"))
+
+            def status(self, _app_id, _pid):
+                return next(self._statuses)
+
+        def approve(_assistant, _dispatcher, kind, request, **_kwargs):
+            dispatched.append((kind, request))
+            if kind == "application" and request["operation"] == "launch":
+                _kwargs["before_dispatch"]("application", request)
+                return {"process_id": 4321}
+            if kind == "ui":
+                return {"result": {"ok": True}}
+            if kind == "application" and request["operation"] == "close":
+                return {"close_requested": True}
+            raise AssertionError((kind, request))
+
+        with (
+            patch.object(m12e_acceptance, "_verify_fixture_registration"),
+            patch.object(m12e_acceptance, "_read_fixture_ui_state",
+                         side_effect=lambda pid, _registration: (
+                             inspected_pids.append(pid) or next(ui_states)
+                         )),
+            patch.object(m12e_acceptance, "WindowsApplicationAdapter", side_effect=FakeApps),
+            patch.object(m12e_acceptance, "WindowsUIAutomationAdapter", return_value=object()),
+            patch.object(m12e_acceptance, "PersonalActionDispatcher", return_value=object()),
+            patch.object(m12e_acceptance, "_approve_and_apply", side_effect=approve),
+            patch("builtins.input", side_effect=AssertionError("fixture flow must not prompt for target/operation")),
+        ):
+            outcome = m12e_acceptance._run_windows_app(registration)
+
+        self.assertEqual(outcome["result"], "PASS")
+        self.assertEqual(outcome["counter_before"], "Invocation count: 0")
+        self.assertEqual(outcome["counter_after"], "Invocation count: 1")
+        self.assertEqual(outcome["automation_id"], "JarvisM12EInvokeButton")
+        self.assertTrue(outcome["close_requested"])
+        self.assertEqual(inspected_pids, [4321, 4321])
+        self.assertEqual([item[1]["operation"] for item in dispatched], [
+            "launch", "invoke", "close",
+        ])
+        grant = FakeApps.seen_grants["m12e-acceptance-fixture"]
+        self.assertEqual(grant.executable, registration["executable"])
+        self.assertEqual(grant.arguments, registration["arguments"])
+
+    def test_counter_mismatch_fails_and_still_requests_graceful_close(self):
+        registration = m12e_acceptance._windows_fixture_registration()
+        states = iter((
+            {"window_count": 1, "button_count": 1, "counter_count": 1,
+             "counter_text": "Invocation count: 0"},
+            {"window_count": 1, "button_count": 1, "counter_count": 1,
+             "counter_text": "Invocation count: 2"},
+        ))
+        dispatched = []
+
+        class FakeApps:
+            def __init__(self, _grants):
+                self._statuses = iter(("running", "running", "stopped", "stopped"))
+
+            def status(self, _app_id, _pid):
+                return next(self._statuses)
+
+        def approve(_assistant, _dispatcher, kind, request, **_kwargs):
+            dispatched.append((kind, request))
+            if kind == "application" and request["operation"] == "launch":
+                return {"process_id": 4322}
+            if kind == "application" and request["operation"] == "close":
+                return {"close_requested": True}
+            return {"result": {"ok": True}}
+
+        with (
+            patch.object(m12e_acceptance, "_verify_fixture_registration"),
+            patch.object(m12e_acceptance, "_read_fixture_ui_state",
+                         side_effect=lambda _pid, _registration: next(states)),
+            patch.object(m12e_acceptance, "WindowsApplicationAdapter", side_effect=FakeApps),
+            patch.object(m12e_acceptance, "WindowsUIAutomationAdapter", return_value=object()),
+            patch.object(m12e_acceptance, "PersonalActionDispatcher", return_value=object()),
+            patch.object(m12e_acceptance, "_approve_and_apply", side_effect=approve),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "^windows_app_ui_windows_app_counter_not_incremented$",
+            ):
+                m12e_acceptance._run_windows_app(registration)
+        self.assertEqual([request["operation"] for _, request in dispatched], [
+            "launch", "invoke", "close",
+        ])
+
     def test_runs_sequentially_records_evidence_and_skips_success_on_resume(self):
         with tempfile.TemporaryDirectory() as temporary:
             evidence = Path(temporary) / "real.json"
@@ -176,7 +427,7 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
 
             first_bindings = {
                 "chromium": {"origin": "https://one.example", "url": "https://one.example"},
-                "windows_app": {"executable": r"C:\Windows\System32\notepad.exe"},
+                "windows_app": {"fixture_source_sha256": "1" * 64},
             }
             first = m12e_acceptance.run_scenarios(
                 evidence, make_handlers(False),
@@ -192,7 +443,7 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
             approvals.clear()
             second_bindings = {
                 "chromium": {"origin": "https://one.example", "url": "https://one.example"},
-                "windows_app": {"executable": r"C:\Windows\System32\direct.exe"},
+                "windows_app": {"fixture_source_sha256": "2" * 64},
             }
             resumed = m12e_acceptance.run_scenarios(
                 evidence, make_handlers(True),
@@ -202,6 +453,11 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
             )
             self.assertEqual(resumed["result"], "PASS")
             self.assertNotIn("chromium", calls)
+            self.assertEqual(resumed["scenarios"]["chromium"]["result"], "PASS")
+            self.assertEqual(
+                resumed["scenarios"]["chromium"]["approval_sha256"],
+                first["scenarios"]["chromium"]["approval_sha256"],
+            )
             self.assertEqual(calls[0], "windows_app")
             win_state = resumed["scenarios"]["windows_app"]
             self.assertEqual(win_state["result"], "PASS")
@@ -214,8 +470,12 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
 
     def test_windows_app_lifecycle_distinguishes_stages_preserves_primary_error_and_skips_dead_close(self):
         with tempfile.TemporaryDirectory() as temporary:
-            exe = Path(temporary) / "fixture.exe"
-            exe.write_bytes(b"fixture")
+            registration = m12e_acceptance._windows_fixture_registration()
+            registration["source"] = Path(temporary) / "fixture.ps1"
+            registration["source"].write_text("fixture", encoding="utf-8")
+            registration["source_sha256"] = hashlib.sha256(
+                registration["source"].read_bytes(),
+            ).hexdigest()
 
             class FakeApps:
                 def __init__(self, statuses, close_behavior):
@@ -239,6 +499,7 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
                 raise AssertionError(f"unexpected action {kind} {req}")
 
             with (
+                patch.object(m12e_acceptance, "_verify_fixture_registration"),
                 patch.object(m12e_acceptance, "WindowsApplicationAdapter", return_value=exited_apps),
                 patch.object(m12e_acceptance, "WindowsUIAutomationAdapter", return_value=object()),
                 patch.object(m12e_acceptance, "PersonalActionDispatcher", return_value=object()),
@@ -246,7 +507,7 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
                 patch("builtins.input", side_effect=AssertionError("input should not be prompted")),
             ):
                 with self.assertRaisesRegex(RuntimeError, r"^windows_app_launch_process_exited$"):
-                    m12e_acceptance._run_windows_app(str(exe))
+                    m12e_acceptance._run_windows_app(registration)
             self.assertEqual([op["operation"] for _, op in dispatched], ["launch"])
 
             # 2. UI fails while running AND cleanup close also fails -> original UI error preserved.
@@ -264,14 +525,19 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
                 raise AssertionError(f"unexpected {kind}")
 
             with (
+                patch.object(m12e_acceptance, "_verify_fixture_registration"),
+                patch.object(m12e_acceptance, "_read_fixture_ui_state", return_value={
+                    "window_count": 1, "button_count": 1, "counter_count": 1,
+                    "counter_text": "Invocation count: 0",
+                }),
                 patch.object(m12e_acceptance, "WindowsApplicationAdapter", return_value=running_apps),
                 patch.object(m12e_acceptance, "WindowsUIAutomationAdapter", return_value=object()),
                 patch.object(m12e_acceptance, "PersonalActionDispatcher", return_value=object()),
                 patch.object(m12e_acceptance, "_approve_and_apply", side_effect=approve_ui_and_close_fail),
-                patch("builtins.input", side_effect=["Btn1", "invoke"]),
+                patch("builtins.input", side_effect=AssertionError("fixture flow must not prompt")),
             ):
                 with self.assertRaisesRegex(RuntimeError, r"^windows_app_ui_ui_automation_failed$"):
-                    m12e_acceptance._run_windows_app(str(exe))
+                    m12e_acceptance._run_windows_app(registration)
             self.assertEqual([op["operation"] for _, op in dispatched], ["launch", "invoke", "close"])
 
             # 3. UI succeeds, process exits before close -> skip close prompt, fail closed (never close_requested=True).
@@ -287,14 +553,21 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
                 raise AssertionError("close should not be prompted for an exited process")
 
             with (
+                patch.object(m12e_acceptance, "_verify_fixture_registration"),
+                patch.object(m12e_acceptance, "_read_fixture_ui_state", side_effect=[
+                    {"window_count": 1, "button_count": 1, "counter_count": 1,
+                     "counter_text": "Invocation count: 0"},
+                    {"window_count": 1, "button_count": 1, "counter_count": 1,
+                     "counter_text": "Invocation count: 1"},
+                ]),
                 patch.object(m12e_acceptance, "WindowsApplicationAdapter", return_value=exited_after_ui),
                 patch.object(m12e_acceptance, "WindowsUIAutomationAdapter", return_value=object()),
                 patch.object(m12e_acceptance, "PersonalActionDispatcher", return_value=object()),
                 patch.object(m12e_acceptance, "_approve_and_apply", side_effect=approve_ui_ok),
-                patch("builtins.input", side_effect=["Btn1", "invoke"]),
+                patch("builtins.input", side_effect=AssertionError("fixture flow must not prompt")),
             ):
                 with self.assertRaisesRegex(RuntimeError, r"^windows_app_close_process_already_exited$"):
-                    m12e_acceptance._run_windows_app(str(exe))
+                    m12e_acceptance._run_windows_app(registration)
             self.assertEqual([op["operation"] for _, op in dispatched], ["launch", "invoke"])
 
 

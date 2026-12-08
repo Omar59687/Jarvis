@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 import threading
@@ -48,6 +49,46 @@ PRINCIPAL = "m12e-owner"
 WORKSPACE = "m12e-acceptance"
 SCENARIO_CONFIRMATION_PREFIX = "AUTHORIZE EXACT M12E SCENARIO"
 ACTION_CONFIRMATION_PREFIX = "AUTHORIZE EXACT M12E ACTION"
+WINDOWS_FIXTURE_APP_ID = "m12e-acceptance-fixture"
+WINDOWS_FIXTURE_AUTOMATION_ID = "JarvisM12EInvokeButton"
+WINDOWS_FIXTURE_COUNTER_ID = "JarvisM12EInvocationCounter"
+WINDOWS_FIXTURE_COUNTER_INITIAL = "Invocation count: 0"
+WINDOWS_FIXTURE_COUNTER_INVOKED = "Invocation count: 1"
+
+_FIXTURE_UIA_INSPECTION_SCRIPT = (
+    "$ErrorActionPreference='Stop'; "
+    "Add-Type -AssemblyName UIAutomationClient; "
+    "$r=[Console]::In.ReadToEnd() | ConvertFrom-Json; "
+    "$root=[System.Windows.Automation.AutomationElement]::RootElement; "
+    "$condition=New-Object System.Windows.Automation.AndCondition("
+    "(New-Object System.Windows.Automation.PropertyCondition("
+    "[System.Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$r.pid)),"
+    "(New-Object System.Windows.Automation.PropertyCondition("
+    "[System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
+    "[System.Windows.Automation.ControlType]::Window))); "
+    "$windows=$root.FindAll([System.Windows.Automation.TreeScope]::Children,$condition); "
+    "if($windows.Count -eq 0){[Console]::Out.Write("
+    "'{\"window_count\":0,\"button_count\":0,\"counter_count\":0,\"counter_text\":\"\"}'); exit 0}; "
+    "if($windows.Count -ne 1){throw 'target_window_not_unique'}; "
+    "$window=$windows.Item(0); if($window.Current.IsOffscreen){throw 'target_window_not_visible'}; "
+    "$buttonCondition=New-Object System.Windows.Automation.PropertyCondition("
+    "[System.Windows.Automation.AutomationElement]::AutomationIdProperty,"
+    "'JarvisM12EInvokeButton'); "
+    "$buttons=$window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttonCondition); "
+    "if($buttons.Count -ne 1){throw 'target_button_not_unique'}; "
+    "$button=$buttons.Item(0); "
+    "if($button.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button){"
+    "throw 'target_button_type_invalid'}; "
+    "$null=$button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); "
+    "$counterCondition=New-Object System.Windows.Automation.PropertyCondition("
+    "[System.Windows.Automation.AutomationElement]::AutomationIdProperty,"
+    "'JarvisM12EInvocationCounter'); "
+    "$counters=$window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$counterCondition); "
+    "if($counters.Count -ne 1){throw 'target_counter_not_unique'}; "
+    "$result=@{window_count=$windows.Count;button_count=$buttons.Count;"
+    "counter_count=$counters.Count;counter_text=[string]$counters.Item(0).Current.Name}; "
+    "[Console]::Out.Write(($result | ConvertTo-Json -Compress))"
+)
 
 
 def _write_evidence(path: Path, payload: dict[str, object]) -> None:
@@ -105,6 +146,142 @@ def _scenario_digest(name: str, binding: object = None) -> str:
             sort_keys=True, ensure_ascii=True, separators=(",", ":"),
         ).encode("ascii")
     ).hexdigest()
+
+
+def _windows_fixture_registration() -> dict[str, object]:
+    """Return the only permitted executable/argv and current fixture source digest."""
+    repository = Path(__file__).resolve().parent.parent
+    source_candidate = repository / "acceptance" / "windows" / "M12EAcceptanceFixture.ps1"
+    if source_candidate.is_symlink():
+        raise RuntimeError("windows_app_fixture_source_rejected")
+    try:
+        source = source_candidate.resolve(strict=True)
+        source.relative_to(repository)
+        if not source.is_file():
+            raise RuntimeError("windows_app_fixture_source_unavailable")
+        source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        raise RuntimeError("windows_app_fixture_source_unavailable") from None
+
+    if os.name == "nt":
+        try:
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = ctypes.WinDLL("kernel32", use_last_error=True).GetWindowsDirectoryW(
+                buffer, len(buffer),
+            )
+            if not length or length >= len(buffer):
+                raise OSError("windows_directory_unavailable")
+            system_root = Path(buffer.value)
+        except OSError:
+            raise RuntimeError("windows_app_system_path_unavailable") from None
+    else:
+        system_root = Path(r"C:\Windows")
+    executable = system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    arguments = (
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
+        "-ExecutionPolicy", "RemoteSigned", "-File", str(source),
+    )
+    return {
+        "executable": executable,
+        "arguments": arguments,
+        "source": source,
+        "source_sha256": source_digest,
+    }
+
+
+def _fixture_scenario_binding(registration: dict[str, object]) -> dict[str, object]:
+    """Expose all fixture execution inputs to the scenario approval digest."""
+    executable = registration.get("executable")
+    source = registration.get("source")
+    arguments = registration.get("arguments")
+    source_digest = registration.get("source_sha256")
+    if (not isinstance(executable, Path) or not isinstance(source, Path)
+            or not isinstance(arguments, tuple)
+            or any(not isinstance(item, str) for item in arguments)
+            or not isinstance(source_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", source_digest) is None):
+        raise RuntimeError("windows_app_fixture_binding_invalid")
+    return {
+        "application_id": WINDOWS_FIXTURE_APP_ID,
+        "executable": str(executable),
+        "arguments": list(arguments),
+        "fixture_path": str(source),
+        "source_sha256": source_digest,
+        "automation_id": WINDOWS_FIXTURE_AUTOMATION_ID,
+        "operation": "invoke",
+        "counter_automation_id": WINDOWS_FIXTURE_COUNTER_ID,
+    }
+
+
+def _verify_fixture_registration(registration: dict[str, object]) -> None:
+    """Refuse launch if the approved fixture path, arguments, or source bytes changed."""
+    try:
+        current = _windows_fixture_registration()
+    except RuntimeError:
+        raise
+    for key in ("executable", "arguments", "source", "source_sha256"):
+        if registration.get(key) != current[key]:
+            raise RuntimeError("windows_app_fixture_binding_changed")
+
+
+def _read_fixture_ui_state(
+    process_id: int, registration: dict[str, object],
+) -> dict[str, object]:
+    """Inspect only the fixture controls beneath its unique window and exact PID."""
+    if type(process_id) is not int or process_id < 1:
+        raise RuntimeError("windows_app_process_unavailable")
+    _verify_fixture_registration(registration)
+    powershell = registration["executable"]
+    payload = json.dumps({"pid": process_id}, separators=(",", ":"))
+    try:
+        result = subprocess.run(
+            [
+                str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "RemoteSigned", "-Command",
+                _FIXTURE_UIA_INSPECTION_SCRIPT,
+            ],
+            input=payload, text=True, capture_output=True, timeout=8,
+            shell=False, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("windows_app_ui_inspection_failed") from None
+    if result.returncode != 0 or len(result.stdout) > 4096:
+        raise RuntimeError("windows_app_ui_inspection_failed")
+    try:
+        state = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        raise RuntimeError("windows_app_ui_inspection_invalid_result") from None
+    if (not isinstance(state, dict)
+            or set(state) != {
+                "window_count", "button_count", "counter_count", "counter_text",
+            }
+            or type(state.get("window_count")) is not int
+            or type(state.get("button_count")) is not int
+            or type(state.get("counter_count")) is not int
+            or not isinstance(state.get("counter_text"), str)):
+        raise RuntimeError("windows_app_ui_inspection_invalid_result")
+    if state == {
+        "window_count": 0, "button_count": 0,
+        "counter_count": 0, "counter_text": "",
+    }:
+        return state
+    if (state["window_count"] != 1 or state["button_count"] != 1
+            or state["counter_count"] != 1):
+        raise RuntimeError("windows_app_ui_inspection_invalid_result")
+    return state
+
+
+def _wait_for_fixture_window(
+    process_id: int, registration: dict[str, object], *, timeout: float = 8.0,
+) -> dict[str, object]:
+    deadline = time.monotonic() + timeout
+    while True:
+        state = _read_fixture_ui_state(process_id, registration)
+        if state["window_count"] == 1:
+            return state
+        if time.monotonic() >= deadline:
+            raise RuntimeError("windows_app_ui_window_not_ready")
+        time.sleep(0.1)
 
 
 def run_scenarios(
@@ -222,7 +399,8 @@ def _temporary_services(directory: Path, *, approved_root: Path | None = None):
 
 
 def _approve_and_apply(assistant, dispatcher, kind, request, *, actor_id=PRINCIPAL,
-                       workspace_id=WORKSPACE):
+                       workspace_id=WORKSPACE,
+                       before_dispatch: Callable[[str, dict[str, object]], None] | None = None):
     assistant_action = assistant.preview_action(actor_id, workspace_id, kind, request)
     print("Action preview digest:", assistant_action["sha256"])
     print("Action summary:", json.dumps(request, ensure_ascii=True, sort_keys=True))
@@ -231,12 +409,18 @@ def _approve_and_apply(assistant, dispatcher, kind, request, *, actor_id=PRINCIP
         assistant.cancel_action(actor_id, workspace_id, assistant_action["id"])
         raise RuntimeError("owner_declined_action")
     assistant.approve_action(actor_id, workspace_id, assistant_action["id"], assistant_action["sha256"])
-    result = assistant.apply_action(
-        actor_id, workspace_id, assistant_action["id"], assistant_action["sha256"],
-        lambda action_kind, value: dispatcher.dispatch(
+
+    def dispatch_approved(action_kind, value):
+        if before_dispatch is not None:
+            before_dispatch(action_kind, value)
+        return dispatcher.dispatch(
             action_kind, value, approval_verified=True,
             actor_id=actor_id, workspace_id=workspace_id,
-        ),
+        )
+
+    result = assistant.apply_action(
+        actor_id, workspace_id, assistant_action["id"], assistant_action["sha256"],
+        dispatch_approved,
     )
     result["action_sha256"] = assistant_action["sha256"]
     return result
@@ -277,35 +461,65 @@ def _run_chromium(origin: str, url: str) -> dict[str, object]:
         }
 
 
-def _run_windows_app(executable_text: str) -> dict[str, object]:
-    executable = Path(executable_text).expanduser().resolve(strict=True)
-    app_id = "m12e-acceptance-app"
-    applications = WindowsApplicationAdapter({app_id: ApplicationGrant(app_id, executable)})
-    ui = WindowsUIAutomationAdapter(applications)
+def _run_windows_app(registration: dict[str, object]) -> dict[str, object]:
+    _verify_fixture_registration(registration)
+    app_id = WINDOWS_FIXTURE_APP_ID
+    executable = registration["executable"]
+    arguments = registration["arguments"]
+    source = registration["source"]
+    source_digest = registration["source_sha256"]
+    applications = WindowsApplicationAdapter({
+        app_id: ApplicationGrant(app_id, executable, arguments),
+    })
+    ui = WindowsUIAutomationAdapter(applications, powershell_path=executable)
     dispatcher = PersonalActionDispatcher(applications, ui)
     with tempfile.TemporaryDirectory(prefix="jarvis-m12e-app-") as temporary:
         _, assistant, _ = _temporary_services(Path(temporary))
         try:
+            def verify_before_launch(action_kind, value):
+                if (action_kind != "application"
+                        or value != {"application_id": app_id, "operation": "launch"}):
+                    raise RuntimeError("windows_app_fixture_launch_binding_invalid")
+                _verify_fixture_registration(registration)
+
             launch = _approve_and_apply(
                 assistant, dispatcher, "application",
                 {"application_id": app_id, "operation": "launch"},
+                before_dispatch=verify_before_launch,
             )
         except Exception as error:
             raise _stage_failure("windows_app_launch", error) from None
         process_id = int(launch["process_id"])
         closed = False
-        operation = ""
+        close_requested = False
+        counter_before = ""
+        counter_after = ""
         primary_error: Exception | None = None
         if applications.status(app_id, process_id) != "running":
             raise RuntimeError("windows_app_launch_process_exited")
         try:
-            print("Interact with the launched application; confirm its UI is ready.")
-            automation_id = input("Unique UI AutomationId to invoke or toggle: ").strip()
-            operation = input("UI operation [invoke/toggle]: ").strip().lower()
+            before = _wait_for_fixture_window(process_id, registration)
+            counter_before = str(before["counter_text"])
+            if counter_before != WINDOWS_FIXTURE_COUNTER_INITIAL:
+                raise RuntimeError("windows_app_counter_initial_value_invalid")
+            print("Fixture invocation counter before:", counter_before)
             _approve_and_apply(assistant, dispatcher, "ui", {
-                "application_id": app_id, "operation": operation,
-                "process_id": process_id, "automation_id": automation_id,
+                "application_id": app_id,
+                "operation": "invoke",
+                "process_id": process_id,
+                "automation_id": WINDOWS_FIXTURE_AUTOMATION_ID,
             })
+            counter_deadline = time.monotonic() + 5
+            while True:
+                after = _read_fixture_ui_state(process_id, registration)
+                counter_after = str(after["counter_text"])
+                if counter_after == WINDOWS_FIXTURE_COUNTER_INVOKED:
+                    break
+                if (counter_after != WINDOWS_FIXTURE_COUNTER_INITIAL
+                        or time.monotonic() >= counter_deadline):
+                    raise RuntimeError("windows_app_counter_not_incremented")
+                time.sleep(0.1)
+            print("Fixture invocation counter after:", counter_after)
         except Exception as error:
             primary_error = _stage_failure("windows_app_ui", error)
         finally:
@@ -314,11 +528,14 @@ def _run_windows_app(executable_text: str) -> dict[str, object]:
                     close_result = _approve_and_apply(assistant, dispatcher, "application", {
                         "application_id": app_id, "operation": "close", "process_id": process_id,
                     })
-                    closed = close_result.get("close_requested") is True
+                    close_requested = close_result.get("close_requested") is True
                     deadline = time.monotonic() + 5
-                    while closed and applications.status(app_id, process_id) == "running" and time.monotonic() < deadline:
+                    while (close_requested and applications.status(app_id, process_id) == "running"
+                           and time.monotonic() < deadline):
                         time.sleep(0.1)
-                    closed = closed and applications.status(app_id, process_id) == "stopped"
+                    closed = (
+                        close_requested and applications.status(app_id, process_id) == "stopped"
+                    )
                 except Exception as close_error:
                     if primary_error is None:
                         primary_error = _stage_failure("windows_app_close", close_error)
@@ -328,8 +545,22 @@ def _run_windows_app(executable_text: str) -> dict[str, object]:
             raise primary_error
         if not closed:
             raise RuntimeError("windows_app_close_not_observed")
-    return {"result": "PASS", "application_id": app_id, "ui_interaction": operation,
-            "close_requested": closed, "real_actions_performed": True}
+    return {
+        "result": "PASS",
+        "application_id": app_id,
+        "application_executable": str(executable),
+        "application_arguments": list(arguments),
+        "fixture_path": str(source),
+        "fixture_source_sha256": str(source_digest),
+        "process_id": process_id,
+        "automation_id": WINDOWS_FIXTURE_AUTOMATION_ID,
+        "ui_interaction": "invoke",
+        "counter_before": counter_before,
+        "counter_after": counter_after,
+        "close_requested": close_requested,
+        "process_stopped_after_close": closed,
+        "real_actions_performed": True,
+    }
 
 
 def _run_approved_folder() -> dict[str, object]:
@@ -478,16 +709,20 @@ def _run_voice_confirmation(model_path: str) -> dict[str, object]:
 
 def run_real(
     origin: str, url: str, evidence_path: Path, *, resume: bool = False,
-    application_executable: str | None = None,
     stt_model_path: str = r"C:\AI Models\whisper\faster-whisper-small",
 ) -> int:
     if not resume and evidence_path.exists():
         raise RuntimeError("acceptance_evidence_exists_use_resume")
-    if not application_executable:
-        application_executable = input("Exact authorized Windows application executable path: ").strip()
+    fixture_registration = _windows_fixture_registration()
+    fixture_binding = _fixture_scenario_binding(fixture_registration)
+    print("Windows acceptance fixture executable:", fixture_binding["executable"])
+    print("Windows acceptance fixture arguments:",
+          json.dumps(fixture_binding["arguments"], ensure_ascii=True))
+    print("Windows acceptance fixture source SHA-256:",
+          fixture_binding["source_sha256"])
     handlers = {
         "chromium": lambda: _run_chromium(origin, url),
-        "windows_app": lambda: _run_windows_app(application_executable),
+        "windows_app": lambda: _run_windows_app(fixture_registration),
         "approved_folder": _run_approved_folder,
         "native_reminder": _run_native_reminder,
         "voice_confirmation": lambda: _run_voice_confirmation(stt_model_path),
@@ -496,7 +731,7 @@ def run_real(
         evidence_path, handlers,
         bindings={
             "chromium": {"origin": origin, "url": url},
-            "windows_app": {"executable": str(Path(application_executable).expanduser().resolve())},
+            "windows_app": fixture_binding,
             "voice_confirmation": {"stt_model_path": str(Path(stt_model_path).expanduser().resolve())},
         },
     )
@@ -511,13 +746,11 @@ def main() -> int:
     parser.add_argument("--url", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--application-executable")
     parser.add_argument("--stt-model-path", default=r"C:\AI Models\whisper\faster-whisper-small")
     args = parser.parse_args()
     try:
         return run_real(
             args.origin, args.url, args.output, resume=args.resume,
-            application_executable=args.application_executable,
             stt_model_path=args.stt_model_path,
         )
     except Exception as error:

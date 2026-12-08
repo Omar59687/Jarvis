@@ -33,6 +33,7 @@ namespace Jarvis.M12E.Acceptance
             panel.Orientation = WpfOrientation.Vertical;
             counter = new TextBlock();
             counter.Name = "JarvisM12EInvocationCounter";
+            AutomationProperties.SetAutomationId(counter, "JarvisM12EInvocationCounter");
             counter.Text = "Invocation count: 0";
             counter.Margin = new System.Windows.Thickness(0, 0, 0, 16);
             panel.Children.Add(counter);
