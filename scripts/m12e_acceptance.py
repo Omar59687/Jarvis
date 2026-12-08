@@ -607,6 +607,45 @@ def _run_native_reminder() -> dict[str, object]:
                 "real_actions_performed": True}
 
 
+def _request_voice_file_preview(
+    request: Callable[..., tuple[int, object, str]],
+    root_id: str,
+    *,
+    cookie: str,
+    csrf: str,
+) -> tuple[int, object, str]:
+    """Create a voice-approvable file preview through its dedicated scoped route."""
+    return request(
+        "POST", "/api/v1/personal/files/preview",
+        {
+            "root_id": root_id,
+            "relative_path": "voice-confirmed.txt",
+            "operation": "write",
+            "content": "voice-confirmed\n",
+        },
+        auth=True, cookie=cookie, csrf=csrf,
+    )
+
+
+def _voice_preview_failure_code(status: object, response: object) -> str:
+    """Expose only a valid HTTP status and sanitized response error token."""
+    status_code = str(status) if type(status) is int and 100 <= status <= 599 else "unknown"
+    error = response.get("error") if isinstance(response, dict) else None
+    if not isinstance(error, str) or re.fullmatch(r"[A-Za-z0-9_]{1,48}", error) is None:
+        error = "unclassified"
+    return f"voice_preview_http_{status_code}_{error}"
+
+
+def _require_voice_action_preview(status: object, response: object) -> dict[str, object]:
+    if status != 201:
+        raise RuntimeError(_voice_preview_failure_code(status, response))
+    preview = response.get("preview") if isinstance(response, dict) else None
+    if (not isinstance(preview, dict)
+            or not isinstance(preview.get("voice_confirmation_phrase"), str)):
+        raise RuntimeError("voice_preview_http_201_invalid_response")
+    return preview
+
+
 def _run_voice_confirmation(model_path: str) -> dict[str, object]:
     from jarvis_core.voice import FasterWhisperSTTAdapter, VoiceService
     from prototypes.m03_b1.service import LocalChatServer
@@ -669,18 +708,10 @@ def _run_voice_confirmation(model_path: str) -> dict[str, object]:
             )
             if status != 200:
                 raise RuntimeError("local_voice_workspace_selection_failed")
-            file_request, _ = adapter.prepare(PRINCIPAL, WORKSPACE, {
-                "root_id": root_id, "relative_path": "voice-confirmed.txt",
-                "operation": "write", "content": "voice-confirmed\n",
-            })
-            status, preview_data, _ = request(
-                "POST", "/api/v1/personal/actions/preview",
-                {"action_kind": "file", "request": file_request},
-                auth=True, cookie=cookie, csrf=csrf,
+            status, preview_data, _ = _request_voice_file_preview(
+                request, root_id, cookie=cookie, csrf=csrf,
             )
-            if status != 201:
-                raise RuntimeError("authenticated_voice_action_preview_failed")
-            preview = preview_data["preview"]
+            preview = _require_voice_action_preview(status, preview_data)
             print("Speak this exact one-use phrase into a local WAV recording:")
             print(preview["voice_confirmation_phrase"])
             wav_path = Path(input("Path to the WAV recording (read in memory only): ").strip())

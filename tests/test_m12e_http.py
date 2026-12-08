@@ -310,6 +310,58 @@ class M12EHttpTests(unittest.TestCase):
         )
         self.assertEqual(status, 409)
 
+    def test_voice_confirmation_uses_authenticated_approved_file_preview_once(self):
+        from scripts import m12e_acceptance
+
+        prepared_file, _ = ApprovedFolderMutationAdapter(self.db).prepare(
+            "alice", self.workspace.id, {
+                "root_id": self.approved_root.id,
+                "relative_path": "voice-confirmed.txt",
+                "operation": "write",
+                "content": "voice-confirmed\n",
+            },
+        )
+        status, rejected, _ = self.request(
+            "POST", "/api/v1/personal/actions/preview",
+            {"action_kind": "file", "request": prepared_file}, auth=True,
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(rejected, {"error": "personal_assistant_request_rejected"})
+
+        def authenticated_request(method, path, payload, **kwargs):
+            self.assertEqual(kwargs.get("cookie"), self.cookie)
+            self.assertEqual(kwargs.get("csrf"), self.csrf)
+            return self.request(method, path, payload, auth=kwargs.get("auth", False))
+
+        status, preview_data, _ = m12e_acceptance._request_voice_file_preview(
+            authenticated_request, self.approved_root.id,
+            cookie=self.cookie, csrf=self.csrf,
+        )
+        self.assertEqual(status, 201)
+        preview = preview_data["preview"]
+        self.assertTrue(preview["voice_confirmation_phrase"])
+        self.stt.transcript = preview["voice_confirmation_phrase"]
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(16000)
+            wav_file.writeframes(b"\x00\x00" * 3200)
+
+        status, result, _ = self.request(
+            "POST", f"/api/v1/personal/actions/{preview['id']}/voice-confirm",
+            buffer.getvalue(), auth=True,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(result["confirmed_by_voice"])
+        self.assertTrue((self.approved_files / "voice-confirmed.txt").is_file())
+        status, replay, _ = self.request(
+            "POST", f"/api/v1/personal/actions/{preview['id']}/voice-confirm",
+            buffer.getvalue(), auth=True,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(replay, {"error": "voice_confirmation_or_action_rejected"})
+
     def test_voice_confirmation_preserves_http_conflict_for_rejected_action(self):
         status, preview_data, _ = self.request(
             "POST", "/api/v1/personal/actions/preview",

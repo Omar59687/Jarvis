@@ -32,7 +32,7 @@ dependency was installed.
 - `POST /api/v1/personal/voice-intent`
 - `POST /api/v1/personal/actions/preview` and digest-bound
   `POST /api/v1/personal/actions/{id}/confirm` for configured trusted
-  application/UI/browser/file adapters. Confirmation requires the paired
+  application/UI/browser actions. Confirmation requires the paired
   session, CSRF, exact preview digest, and explicit confirmation. A separate
   `POST /api/v1/personal/actions/{id}/voice-confirm` accepts bounded WAV, uses
   the existing local STT, checks the preview's one-use phrase hash server-side,
@@ -44,6 +44,8 @@ dependency was installed.
   `GET /api/v1/personal/files/recovery` plus
   `POST /api/v1/personal/files/recovery/{id}/preview` provide approved-root
   previews, empty-folder operations, and interrupted-write recovery previews.
+  The voice acceptance runner uses this dedicated file-preview route rather
+  than the application/UI/browser action-preview route.
   Recovery requires a new approval; no automatic rollback/resume occurs.
 - `POST /api/v1/personal/workflows` creates a confirmed, bounded M08 mission
   and deterministic reviewable plan; it remains `awaiting_authorization`.
@@ -164,7 +166,20 @@ lifecycles remain unsupported and deferred until after V1. The voice scenario
 requires an already-installed faster-whisper runtime
 and an owner-provided 16 kHz mono WAV recording; audio and transcripts are not
 written to evidence or SQLite. No full real-acceptance scenario was run during
-this fixture-integration change.
+this voice-preview correction.
+
+### Voice acceptance preview route correction (2026-12-08)
+
+An authenticated request from the existing synthetic workspace to
+`POST /api/v1/personal/actions/preview` with `action_kind: "file"` reproduced
+HTTP **400** with sanitized error `personal_assistant_request_rejected`. The
+route allowlist deliberately covers application, UI, and browser actions; file
+previews are provided by `POST /api/v1/personal/files/preview`. The voice
+acceptance runner now uses that existing dedicated route with the same
+authenticated workspace/CSRF session and approved-root adapter. It retains
+digest-bound preview and one-use voice confirmation. No API permission or
+production capability was expanded, no Whisper runtime was installed, and the
+saved real-acceptance evidence was not changed.
 
 ## Deterministic verification
 

@@ -161,6 +161,29 @@ class M12EAcceptanceCoordinatorTests(unittest.TestCase):
                 m12e_acceptance.main()
         self.assertEqual(raised.exception.code, 2)
 
+    def test_voice_preview_failure_reports_status_and_only_sanitized_error_token(self):
+        with self.assertRaises(RuntimeError) as raised:
+            m12e_acceptance._require_voice_action_preview(
+                400, {
+                    "error": "personal_assistant_request_rejected",
+                    "detail": "must not enter the sanitized code",
+                },
+            )
+        self.assertEqual(
+            str(raised.exception),
+            "voice_preview_http_400_personal_assistant_request_rejected",
+        )
+        self.assertEqual(
+            m12e_acceptance._safe_error_code(raised.exception),
+            "voice_preview_http_400_personal_assistant_request_rejected",
+        )
+        self.assertEqual(
+            m12e_acceptance._voice_preview_failure_code(
+                502, {"error": "raw body contains private data"},
+            ),
+            "voice_preview_http_502_unclassified",
+        )
+
     def test_fixture_ui_invocation_verifies_counter_then_gracefully_closes_owned_child(self):
         registration = m12e_acceptance._windows_fixture_registration()
         ui_states = iter((
