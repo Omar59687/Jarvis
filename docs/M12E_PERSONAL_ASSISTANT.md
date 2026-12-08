@@ -181,6 +181,19 @@ digest-bound preview and one-use voice confirmation. No API permission or
 production capability was expanded, no Whisper runtime was installed, and the
 saved real-acceptance evidence was not changed.
 
+### Voice confirmation vocabulary correction (2026-12-08)
+
+Two local read-only diagnostic transcriptions exposed acoustic recognition
+failures: expected `yarrow` and `coral` were transcribed as `yaro` and `color`;
+expected `mint` was transcribed as `meant`. The approved replacements are
+`yarrow` → `lemon`, `coral` → `pencil`, and `mint` → `garden`.
+
+The vocabulary remains 56 unique words and each phrase remains six independent
+`secrets.choice` draws (34.844 bits of phrase entropy). Exact normalized
+matching, action-ID-bound confirmation hashes, the five-minute expiration, and
+one-use/replay protections are unchanged. Broader multilingual and accent
+vocabulary evaluation is deferred until after V1.
+
 ## Deterministic verification
 
 From the repository root:

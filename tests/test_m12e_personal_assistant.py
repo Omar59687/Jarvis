@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import jarvis_core.personal_assistant as personal_assistant_module
 from jarvis_core.personal_assistant import PersonalAssistantService
 from jarvis_core.mission_planning import MissionPlanningService
 from jarvis_core.missions import MissionService
@@ -144,6 +145,76 @@ class PersonalAssistantServiceTests(unittest.TestCase):
         self.assertNotIn(phrase, row["request_json"])
         self.assertIsNone(row["voice_confirmation_sha256"])
         self.assertEqual(row["state"], "approved")
+
+    def test_voice_confirmation_vocabulary_is_unique_and_generates_six_secure_draws(self):
+        words = personal_assistant_module._VOICE_CONFIRM_WORDS
+        self.assertEqual(len(words), 56)
+        self.assertEqual(len(set(words)), 56)
+        self.assertNotIn("mint", words)
+        self.assertNotIn("yarrow", words)
+        self.assertNotIn("coral", words)
+        self.assertTrue({"garden", "lemon", "pencil"}.issubset(words))
+
+        selected = iter(("garden", "pencil", "lemon", "garden", "pencil", "lemon"))
+        seen_pools = []
+
+        def choose(pool):
+            seen_pools.append(tuple(pool))
+            return next(selected)
+
+        with patch.object(personal_assistant_module.secrets, "choice", side_effect=choose):
+            preview = self.service.preview_action(
+                "owner", "personal", "application",
+                {"application_id": "editor", "operation": "launch"},
+            )
+        self.assertEqual(
+            preview["voice_confirmation_phrase"],
+            "confirm action garden pencil lemon garden pencil lemon",
+        )
+        self.assertEqual(len(seen_pools), 6)
+        self.assertTrue(all(pool == words for pool in seen_pools))
+
+    def test_voice_confirmation_remains_exact_action_bound_and_expiring(self):
+        choices = iter(("garden",) * 6 + ("lemon",) * 6)
+        with patch.object(
+            personal_assistant_module.secrets, "choice",
+            side_effect=lambda _pool: next(choices),
+        ):
+            first = self.service.preview_action(
+                "owner", "personal", "application",
+                {"application_id": "editor", "operation": "launch"},
+            )
+            second = self.service.preview_action(
+                "owner", "personal", "application",
+                {"application_id": "editor", "operation": "launch"},
+            )
+        self.assertEqual(
+            first["voice_confirmation_phrase"],
+            "confirm action garden garden garden garden garden garden",
+        )
+        self.assertEqual(
+            second["voice_confirmation_phrase"],
+            "confirm action lemon lemon lemon lemon lemon lemon",
+        )
+        with self.assertRaises(PermissionError):
+            self.service.approve_action_by_voice(
+                "owner", "personal", first["id"],
+                first["voice_confirmation_phrase"].replace("garden", "gardener", 1),
+            )
+        with self.assertRaises(PermissionError):
+            self.service.approve_action_by_voice(
+                "owner", "personal", second["id"], first["voice_confirmation_phrase"],
+            )
+        with self.db._connection() as connection:
+            connection.execute(
+                "UPDATE personal_assistant_actions SET expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+                (first["id"],),
+            )
+            connection.commit()
+        with self.assertRaises(PermissionError):
+            self.service.approve_action_by_voice(
+                "owner", "personal", first["id"], first["voice_confirmation_phrase"],
+            )
 
     def test_browser_fill_value_is_volatile_and_not_persisted_in_action_store(self):
         preview = self.service.preview_action(

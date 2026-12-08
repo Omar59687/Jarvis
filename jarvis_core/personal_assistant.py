@@ -21,13 +21,13 @@ _SENSITIVE_KEY = re.compile(r"(?:password|token|secret|cookie|credential)", re.I
 ACTION_APPROVAL_TTL_SECONDS = 300
 MAX_ACTIVE_PERSONAL_ACTIONS = 25
 _VOICE_CONFIRM_WORDS = (
-    "amber", "apricot", "birch", "canyon", "cedar", "cobalt", "comet", "coral",
-    "delta", "dune", "ember", "fern", "flint", "forest", "frost", "harbor",
-    "hazel", "indigo", "island", "jade", "juniper", "kestrel", "lagoon", "maple",
-    "meadow", "meteor", "mint", "navy", "nectar", "ocean", "olive", "orbit",
-    "orchid", "panda", "pebble", "pine", "plum", "quartz", "raven", "river",
-    "robin", "saffron", "sage", "silver", "spruce", "summit", "thistle", "tulip",
-    "umber", "valley", "violet", "willow", "winter", "yarrow", "zephyr", "zinnia",
+    "amber", "apricot", "birch", "canyon", "cedar", "cobalt", "comet", "delta",
+    "dune", "ember", "fern", "flint", "forest", "frost", "garden", "harbor",
+    "hazel", "indigo", "island", "jade", "juniper", "kestrel", "lagoon", "lemon",
+    "maple", "meadow", "meteor", "navy", "nectar", "ocean", "olive", "orbit",
+    "orchid", "panda", "pebble", "pencil", "pine", "plum", "quartz", "raven",
+    "river", "robin", "saffron", "sage", "silver", "spruce", "summit", "thistle",
+    "tulip", "umber", "valley", "violet", "willow", "winter", "zephyr", "zinnia",
 )
 _INTENTS = (
     (re.compile(r"^(?:show|list|view) my tasks$", re.I), "list_tasks"),
