@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Knowledge Galaxy · Phase 1</title>
+<link rel="stylesheet" href="lab.css">
+<body>
+<main id="view" aria-label="Synthetic three-dimensional graph"></main>
+<div id="controls">
+  <span>Phase 1 · Synthetic fixture</span>
+  <button id="wide">Wide preset</button><button id="focused">Focus preset</button>
+  <button id="restore">Restore camera</button><label><input id="reduce" type="checkbox"> Reduced motion</label>
+  <details id="tuning"><summary>Tuning</summary><div id="fields"></div></details>
+  <details><summary>Node list</summary><label>Find node <input id="search" type="search"></label><div id="nodes"></div></details>
+  <output id="status" aria-live="polite">Loading local renderer…</output>
+</div>
+<script type="module">
+import('./vendor/preview.mjs').catch(error=>{
+  document.querySelector('#status').textContent='Renderer unavailable. Run npm ci and npm run prepare-preview, then reload. See the browser console for details.';
+  console.error(error);
+});
+</script>
+</body>
+</html>

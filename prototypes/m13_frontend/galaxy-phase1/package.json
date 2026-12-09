@@ -1,0 +1,1 @@
+{"name":"jarvis-galaxy-phase1","private":true,"type":"module","dependencies":{"3d-force-graph":"1.79.0","three":"0.179.1"},"scripts":{"prepare-preview":"node prepare-preview.mjs","test":"node --test fixture.test.mjs"},"devDependencies":{"esbuild":"0.25.12"}}
