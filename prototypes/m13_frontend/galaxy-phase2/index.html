@@ -1,0 +1,14 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Jarvis · Galaxy home preview</title><link rel="stylesheet" href="home.css">
+<main id="view" aria-label="Knowledge Galaxy"></main>
+<button id="rail-toggle" aria-controls="rail">☰ <span data-t="navigation">Navigation</span></button>
+<aside id="rail"><header><strong>JARVIS</strong><button id="rail-close" aria-label="Collapse navigation">‹</button></header><small id="status" role="status">Loading graph…</small>
+<label class="search"><span data-t="search">Find a node</span><input id="search" type="search"></label><div id="nodes" hidden></div>
+<h2 data-t="inspector">Inspector</h2><section id="inspector" class="inset" aria-live="polite"></section><h2 data-t="hubs">Top hubs</h2><div id="hubs" class="inset"></div>
+<details id="tuning"><summary data-t="controls">Graph controls</summary><div id="fields"></div><label><input id="reduce" type="checkbox"> <span data-t="reduce">Reduced motion</span></label></details>
+<button id="language">العربية / English</button></aside>
+<nav class="camera" aria-label="Camera"><button id="wide" data-t="fit">Fit</button><button id="focused" data-t="focus">Focus preset</button><button id="restore" data-t="restore">Restore</button></nav>
+<details class="legend" open><summary data-t="filters">Filters</summary><div id="categories"></div><button id="reset" data-t="reset">Reset</button></details>
+<section class="presence" aria-label="Jarvis presence"><div id="core" data-state="idle"></div><div class="telemetry"><span data-t="preview">Preview</span><span>Qwen 3.5 · <span data-t="simulated">Simulated</span></span></div><output id="voice-state" aria-live="polite"></output></section>
+<div class="dock"><form id="composer"><label for="mode" data-t="mode">Conversation mode</label><select id="mode"><option value="general" data-t="general">General conversation</option><option value="knowledge" data-t="knowledge">Workspace knowledge</option></select><div class="compose"><input id="message" maxlength="500" aria-label="Message"><button data-t="send">Send demo</button></div><output id="reply" aria-live="polite"></output></form><nav id="shortcuts" aria-label="Quick tools"></nav><button id="manage" class="round" aria-label="Manage shortcuts" title="Manage shortcuts">+</button></div>
+<dialog id="tools"><h2 data-t="manage">Manage shortcuts</h2><div id="tool-list"></div><form method="dialog"><button data-t="close">Close</button></form></dialog>
+<script type="module">import('./vendor/home.mjs').catch(error=>{document.querySelector('#status').textContent='Graph unavailable · see setup instructions and browser console';console.error(error);});</script></html>
