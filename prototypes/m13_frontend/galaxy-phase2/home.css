@@ -63,3 +63,74 @@ button,select,input{min-height:34px}
  .legend[open]{max-height:42vh;overflow:auto}
  .camera{top:59px}
 }
+
+/* The core's engraved lines and two accent colors guide the surrounding UI. */
+:root{--dial-line:#293b45;--dial-blue:#9ed5de;--dial-amber:#d8ae66;--dial-panel:#111519;--focus:#a69be1}
+#rail,.legend,.camera,#composer,dialog{border-color:var(--dial-line);background:#101418f5;box-shadow:0 12px 28px #0005}
+#rail,.legend{border-radius:9px}
+#rail header strong{font:650 13px ui-monospace,monospace;letter-spacing:.19em;color:var(--dial-blue)}
+h2,summary{font-size:11px;letter-spacing:.14em;color:#a7bec7}
+.inset{background:transparent;border:0;border-block-start:1px solid var(--dial-line);border-radius:0;padding:8px 0}
+.search input,select,#message{background:#0b1014;border-color:#2e414d}
+#rail input[type=search]{padding:7px 9px}
+#nodes{max-height:min(32vh,300px);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:3px}
+#nodes .row{display:block;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
+#nodes .row:focus-visible{outline-offset:-2px}
+#result-count{display:block;margin-block:5px;color:#a8bec8}
+.legend .row[aria-pressed=true]{color:#dbe9ee}
+.legend .row[aria-pressed=false] .dot{opacity:.28}
+.row:hover,.row:focus-visible{background:#1b2730}
+.camera{border-radius:9px}
+.camera button,.round,dialog button{background:#151e25;border-color:#324650;color:#dce9ed}
+.round{display:inline-grid;place-items:center}
+.round svg{width:22px;height:22px;fill:none;stroke:var(--dial-blue);stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
+.round[data-tool=approvals] svg,#manage{color:var(--dial-amber);stroke:var(--dial-amber)}
+.round:hover,.camera button:hover,dialog button:hover{background:#23333f}
+#composer{border-radius:12px;display:grid;grid-template-columns:1fr auto;gap:6px 10px;align-items:center}
+#composer .compose,#reply{grid-column:1/-1}
+#composer .compose{padding:4px 0 0;border-block-start:1px solid #283943}
+#message{border:1px solid transparent;border-radius:5px;padding:5px 8px;min-width:0}
+.compose button{flex:none;color:#c2e1e8;background:#1a2932;border-color:#36515c}
+#mode{appearance:none;padding-inline:8px 27px;background:#0b1014 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='m1 1 5 5 5-5' fill='none' stroke='%239ed5de'/%3E%3C/svg%3E") no-repeat right 8px center/10px}
+[dir=rtl] #mode{background-position:left 8px center}
+input[type=checkbox]{accent-color:#84b9c5;min-height:0}
+input[type=range]{appearance:none;min-width:0;min-height:24px;background:transparent;border:0;padding:0}
+input[type=range]::-webkit-slider-runnable-track{height:4px;background:#36505c;border-radius:4px}
+input[type=range]::-webkit-slider-thumb{appearance:none;width:14px;height:14px;margin-top:-5px;background:#9ed5de;border-radius:50%}
+input[type=range]::-moz-range-track{height:4px;background:#36505c;border-radius:4px}
+input[type=range]::-moz-range-thumb{width:12px;height:12px;background:#9ed5de;border:0;border-radius:50%}
+dialog{width:min(490px,calc(100vw - 48px));box-sizing:border-box}
+.shortcut-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(155px,auto);align-items:center;gap:10px;padding:7px 0;border-block-end:1px solid #25323b}
+.shortcut-actions{display:grid;grid-template-columns:1fr 1.35fr;gap:5px}
+.shortcut-actions button{font-size:12px}
+@media(max-width:420px){#composer{grid-template-columns:1fr}#mode{justify-self:start}.shortcut-row{grid-template-columns:1fr}.shortcut-actions{max-width:210px}}
+
+/* Animate transforms and opacity on a handful of layers. Keep clouds peripheral. */
+.space-atmosphere{background:#0b0d10}
+.nebula,.star-depth{position:absolute;inset:-30px;pointer-events:none}
+.nebula{
+ background:radial-gradient(ellipse at 12% 79%,#49325b38,transparent 42%),
+ radial-gradient(ellipse at 83% 21%,#284a763b,transparent 39%),
+ radial-gradient(ellipse at 94% 84%,#43305e28,transparent 35%),
+ radial-gradient(ellipse at 30% 0%,#37375d22,transparent 34%);
+ animation:nebula-drift 88s ease-in-out infinite alternate;
+}
+.star-depth{--drift-x:-9px;--drift-y:7px;--travel:127s;--twinkle:13s;
+ animation:star-depth-drift var(--travel) ease-in-out infinite alternate,
+ star-depth-twinkle var(--twinkle) ease-in-out infinite alternate}
+.star-depth.mid{--drift-x:16px;--drift-y:-12px;--travel:98s;--twinkle:9s;animation-delay:-38s,-4s}
+.star-depth.near{--drift-x:-26px;--drift-y:-17px;--travel:74s;--twinkle:17s;animation-delay:-22s,-8s}
+@keyframes nebula-drift{from{opacity:.64;transform:translate(-8px,8px) scale(1)}to{opacity:.94;transform:translate(15px,-12px) scale(1.06)}}
+@keyframes star-depth-drift{to{transform:translate(var(--drift-x),var(--drift-y))}}
+@keyframes star-depth-twinkle{from{opacity:.57}to{opacity:1}}
+.meteor{top:25%;left:72%;width:117px;height:2px;opacity:0;
+ background:linear-gradient(90deg,#dceeff,#9cc8ee87 18%,#829fc340 46%,transparent);
+ animation:galaxy-meteor 36s linear -26s infinite}
+@keyframes galaxy-meteor{
+ 0%,91%{opacity:0;transform:translate(0,0) rotate(-30deg)}
+ 92.2%{opacity:.76}
+ 96%,100%{opacity:0;transform:translate(-260px,150px) rotate(-30deg)}
+}
+.page-hidden :is(.nebula,.star-depth,.meteor){animation-play-state:paused}
+.reduce-motion :is(.nebula,.star-depth,.meteor){animation:none}
+@media(prefers-reduced-motion:reduce){.nebula,.star-depth,.meteor{animation:none}}

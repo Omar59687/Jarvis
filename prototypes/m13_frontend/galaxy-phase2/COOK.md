@@ -27,3 +27,11 @@ Owner tested 76c69e6 and liked the graph, structure and core. Preserve these. Th
 The procedural backdrop uses one star layer, one intermittent meteor and two faint color regions. The opaque baseline clear color returns when the atmosphere is off. Both arc layers share the existing dial center and move oppositely; text and ticks remain fixed. Reduced motion and hidden-tab rules cover foreground and background motion.
 
 Windows evidence still required: capture Fit and Focus at the same size as before, compare against the owner references, then record the idle core, a voice state change, atmosphere toggle and reduced motion. Check dock wrapping and graph readability. No browser capture or performance claim is recorded for this revision.
+
+## Final identity correction
+
+Owner approved the 3D Galaxy and moving core at da88dae. Those implementations remain the comparison anchors. Target the imagery from the original Galaxy wide/focused shots, using the approved core as the reference for control accents.
+
+Changes for the next paired screenshots: flat graphite panels with thin cyan-gray separators, amber reserved for approval and shortcut management, dedicated tool icons, aligned shortcut actions, readable scrollable results and a clear composer input boundary. Following Taste and Impeccable, strip redundant surfaces and reserve contrast for active controls. Following Cinetic and Animate, let one brief meteor carry the eye at a time, animate opacity and transforms, and keep the scene static under reduced motion. Relative layer drift creates depth without coupling space animation to graph orbit.
+
+Compare Fit and Focus against da88dae at the same viewport. Capture the shortcut manager, a long search result list, and a narrow viewport. Record a short atmosphere pass with a visible meteor, then check toggle and reduced motion. Browser evidence and GPU measurements are pending. No visual score assigned.

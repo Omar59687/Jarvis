@@ -55,13 +55,15 @@ $('reset').onclick=()=>{for(const k of Object.keys(homeKinds))homeActive.add(k);
 function homeResults(){
  const q=$('search').value.trim().toLowerCase();
  $('nodes').hidden=!q&&document.activeElement!==$('search');
- const hits=data.nodes.filter(n=>!q||n.name.toLowerCase().includes(q)).slice(0,q?30:12);
+ const hits=data.nodes.filter(n=>!q||n.name.toLowerCase().includes(q));
+ $('result-count').textContent=homeArabic?hits.length+' نتيجة':hits.length+' results';
+ $('result-count').hidden=$('nodes').hidden;
  $('nodes').replaceChildren(...hits.map(n=>{const b=homeButton(n.name,()=>homeFocus(n));b.className='row';return b;}));
 }
 $('search').onfocus=homeResults;$('search').oninput=homeResults;
 $('search').onkeydown=e=>{
  if(e.key==='Enter'){e.preventDefault();$('nodes').querySelector('button')?.click();}
- if(e.key==='Escape'){$('nodes').hidden=true;}
+ if(e.key==='Escape'){$('nodes').hidden=true;$('result-count').hidden=true;}
  if(e.key==='ArrowDown'){$('nodes').querySelector('button')?.focus();e.preventDefault();}
 };
 const homeNarrow=matchMedia('(max-width:850px)');
@@ -69,6 +71,13 @@ function homeRail(open,moveFocus){$('rail').hidden=!open;$('rail-toggle').hidden
 $('rail-toggle').onclick=()=>homeRail(true,true);$('rail-close').onclick=()=>homeRail(false,true);
 homeNarrow.addEventListener('change',()=>homeRail(!homeNarrow.matches,false));homeRail(!homeNarrow.matches,false);
 const homeTools={tools:['Tools','الأدوات','⌘'],knowledge:['Knowledge','المعرفة','◇'],projects:['Projects','المشاريع','▤'],approvals:['Approvals','الموافقات','✓'],voice:['Voice demo','محاكاة الصوت','♩']};
+const homeIconPaths={
+ tools:'M4 7h16v13H4z M8 7V4h8v3 M4 12h16',
+ knowledge:'M12 5c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1V4c-3-1-6-1-9 1z M12 5v14',
+ projects:'M3 6h7l2 2h9v11H3z',
+ approvals:'M12 3l8 3v5c0 5-4 8-8 10-4-2-8-5-8-10V6z M8 12l3 3 5-6',
+ voice:'M3 12h2m2-4v8m5-12v16m5-12v8m2-4h2'
+};
 const homeStorage='jarvis-phase2-dock';
 let homeOrder=Object.keys(homeTools);
 try{const saved=JSON.parse(localStorage.getItem(homeStorage));if(Array.isArray(saved))homeOrder=[...new Set(saved.filter(k=>Object.hasOwn(homeTools,k)))];}catch{}
@@ -78,25 +87,26 @@ let homeVoice=0;
 function homeVoiceRender(){const state=homeStates[homeVoice];$('core').dataset.state=state[0];$('voice-state').textContent=state[homeArabic?2:1]+' · '+(homeArabic?'محاكاة':'Simulated');}
 function homeDock(){
  $('shortcuts').replaceChildren(...homeOrder.map(k=>{
-    const [name,ar,glyph]=homeTools[k];
-    const b=homeButton(glyph,()=>{
+    const [name,ar]=homeTools[k];
+    const b=homeButton('',()=>{
       if(k==='voice'){homeVoice=(homeVoice+1)%homeStates.length;homeVoiceRender();}
       else if(k==='knowledge'){homeRail(true,true);}
       else if(k==='tools')homeManage();
       else $('reply').textContent=homeArabic?'غير متاح في هذه المعاينة.':name+' · deferred in this preview';
     });
-    b.className='round';b.title=homeArabic?ar:name;b.setAttribute('aria-label',b.title);return b;
+    b.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+homeIconPaths[k]+'"/></svg>';
+    b.dataset.tool=k;b.className='round';b.title=homeArabic?ar:name;b.setAttribute('aria-label',b.title);return b;
  }));
 }
 function homeToolList(){
  $('tool-list').replaceChildren(...Object.entries(homeTools).map(([k,[label,ar]])=>{
-   const line=document.createElement('div');line.className='row';
+   const line=document.createElement('div');line.className='shortcut-row';
    const title=document.createElement('span');title.textContent=homeArabic?ar:label;line.append(title);
    const pos=homeOrder.indexOf(k);
    const pin=homeButton(pos<0?(homeArabic?'إضافة':'Pin'):(homeArabic?'إزالة':'Remove'),()=>{
       homeOrder=pos<0?[...homeOrder,k]:homeOrder.filter(x=>x!==k);homeSave();homeDock();homeToolList();$('tool-list').querySelector('[data-pin="'+k+'"]').focus();
-   });pin.dataset.pin=k;line.append(pin);
-   if(pos>0)line.append(homeButton(homeArabic?'تقديم':'Move earlier',()=>{
+   });const actions=document.createElement('div');actions.className='shortcut-actions';pin.dataset.pin=k;actions.append(pin);line.append(actions);
+   if(pos>0)actions.append(homeButton(homeArabic?'تقديم':'Move earlier',()=>{
       [homeOrder[pos-1],homeOrder[pos]]=[homeOrder[pos],homeOrder[pos-1]];homeSave();homeDock();homeToolList();$('tool-list').querySelector('[data-pin="'+k+'"]').focus();
    }));
    return line;
@@ -129,18 +139,23 @@ document.body.append(backdrop);
 
 const sky=document.createElement('div');
 sky.className='space-atmosphere';sky.setAttribute('aria-hidden','true');
-const starLayer=document.createElement('div');starLayer.className='distant-stars';
+const clouds=document.createElement('div');clouds.className='nebula';
 const meteor=document.createElement('div');meteor.className='meteor';
-sky.append(starLayer,meteor);
+sky.append(clouds);
 document.body.prepend(sky);
-// Fixed seed keeps Windows comparison shots reproducible.
+// Fixed seed for comparable browser captures. Each distance band is one layer.
 let starSeed=93471;
 function starRandom(){starSeed=(Math.imul(starSeed,1664525)+1013904223)>>>0;return starSeed/4294967296;}
-const stars=Array.from({length:84},()=>{
- const x=starRandom()*100,y=starRandom()*100,brightness=.11+starRandom()*.26;
- return 'radial-gradient(circle at '+x.toFixed(3)+'% '+y.toFixed(3)+'%, rgba(190,207,237,'+brightness.toFixed(3)+') 0 .6px, transparent 1.3px)';
-});
-starLayer.style.backgroundImage=stars.join(',');
+for(const [band,count,radius,alpha] of [['far',74,.62,.25],['mid',39,.83,.38],['near',16,1.05,.52]]){
+ const layer=document.createElement('div');
+ layer.className='star-depth '+band;
+ layer.style.backgroundImage=Array.from({length:count},()=>{
+   const x=starRandom()*100,y=starRandom()*100,brightness=alpha*(.42+starRandom()*.58);
+   return `radial-gradient(circle at ${x.toFixed(3)}% ${y.toFixed(3)}%,rgba(199,217,246,${brightness.toFixed(3)}) 0 ${radius}px,transparent ${radius+.65}px)`;
+ }).join(',');
+ sky.append(layer);
+}
+sky.append(meteor);
 function syncAtmosphere(){
  const enabled=$('atmosphere').checked;
  sky.hidden=!enabled;
