@@ -19,3 +19,11 @@ Bundle generation, fixture checks and syntax checks ran. Browser rendering and c
 ## Windows comparison round
 
 At 100% zoom, capture Wide and Focus preset at matching viewport sizes, then record the motions above. Place original left and render right, crop browser/player chrome, and compare proportions, density, ring legibility and dock obstruction. Log the biggest gap, change, new capture and any unchecked behavior. Check keyboard, RTL, narrow layout and reduced motion independently. Keep Phase 1 fixture and presets fixed. Return for owner review before Phase 3.
+
+## Owner correction round
+
+Owner tested 76c69e6 and liked the graph, structure and core. Preserve these. The correction targets peripheral scale, empty backdrop and rotating arcs. At 1622 × 866 the design specifies a 268 px core (was 162 px), a roughly 551 px composer (was 270 px), and 51 px dock buttons (was 38 px). These are CSS targets, not browser measurements.
+
+The procedural backdrop uses one star layer, one intermittent meteor and two faint color regions. The opaque baseline clear color returns when the atmosphere is off. Both arc layers share the existing dial center and move oppositely; text and ticks remain fixed. Reduced motion and hidden-tab rules cover foreground and background motion.
+
+Windows evidence still required: capture Fit and Focus at the same size as before, compare against the owner references, then record the idle core, a voice state change, atmosphere toggle and reduced motion. Check dock wrapping and graph readability. No browser capture or performance claim is recorded for this revision.

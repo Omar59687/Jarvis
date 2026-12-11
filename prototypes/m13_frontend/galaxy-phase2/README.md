@@ -16,3 +16,5 @@ py -m http.server 8766 --bind 127.0.0.1
 ```
 
 Open http://127.0.0.1:8766/. Capture Fit and Focus preset. Try search, toggling category visibility, Restore, keyboard selection, Arabic/RTL, both conversation modes, shortcut pin/reorder, and simulated voice. See COOK.md for comparison evidence.
+
+Refinement: open **Graph controls → Space atmosphere** to compare with the neutral background. The setting is saved in this browser. Compare both camera presets at 100% zoom. Check that reduced motion leaves both arcs still and that the wider dock wraps at narrow widths.

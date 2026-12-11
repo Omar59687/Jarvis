@@ -1,6 +1,6 @@
 // Appended inside the Phase 1 module by prepare.mjs; no renderer source edits.
 const homeKinds={skill:['Skills','مهارات'],note:['Notes','ملاحظات'],hub:['Concepts','مفاهيم'],suite:['Suites','مجموعات'],file:['Files','ملفات'],wiki:['Wiki','ويكي'],tool:['Tools','أدوات'],world:['Worlds','عوالم']};
-const homeText={navigation:'التنقل',search:'ابحث عن عقدة',inspector:'المفتش',hubs:'أبرز العقد',controls:'عناصر تحكم الرسم',reduce:'تقليل الحركة',fit:'ملاءمة',focus:'عرض التركيز',restore:'استعادة العرض',filters:'التصفية',reset:'إعادة ضبط',preview:'معاينة',simulated:'محاكاة',mode:'وضع المحادثة',general:'محادثة عامة',knowledge:'معرفة مساحة العمل',send:'إرسال تجريبي',manage:'إدارة الاختصارات',close:'إغلاق'};
+const homeText={atmosphere:'أجواء الفضاء',navigation:'التنقل',search:'ابحث عن عقدة',inspector:'المفتش',hubs:'أبرز العقد',controls:'عناصر تحكم الرسم',reduce:'تقليل الحركة',fit:'ملاءمة',focus:'عرض التركيز',restore:'استعادة العرض',filters:'التصفية',reset:'إعادة ضبط',preview:'معاينة',simulated:'محاكاة',mode:'وضع المحادثة',general:'محادثة عامة',knowledge:'معرفة مساحة العمل',send:'إرسال تجريبي',manage:'إدارة الاختصارات',close:'إغلاق'};
 let homeArabic=false;
 const homeOriginal=new Map([...document.querySelectorAll('[data-t]')].map(e=>[e,e.textContent]));
 const homeActive=new Set(Object.keys(homeKinds));
@@ -118,7 +118,7 @@ $('language').onclick=()=>{
 };
 $('reduce').addEventListener('change',()=>document.body.classList.toggle('reduce-motion',$('reduce').checked));
 const homeTicks=Array.from({length:84},(_,i)=>'<path d="M90 5v'+(i%7===0?9:4)+'" transform="rotate('+i*360/84+' 90 90)" opacity="'+(i%7===0?.95:.43)+'"/>').join('');
-$('core').innerHTML='<svg viewBox="0 0 180 180" aria-hidden="true"><defs><radialGradient id="dial"><stop stop-color="#203237"/><stop offset="1" stop-color="#0b1419"/></radialGradient></defs><circle cx="90" cy="90" r="76" fill="#0b1117" stroke="#23383f"/><g fill="none" stroke="#8bceda" stroke-width="1">'+homeTicks+'<circle cx="90" cy="90" r="68" opacity=".55" stroke-dasharray="103 11 31 8"/><circle cx="90" cy="90" r="54" opacity=".5" stroke-dasharray="1 5"/></g><g class="signal" fill="none" stroke-linecap="round"><path d="M96 18A72 72 0 0 1 158 68" stroke="#9ddbdf" stroke-width="2.4"/><path d="M144 51A66 66 0 0 1 147 124" stroke="#d8ae66" stroke-width="3"/><path d="M54 152A72 72 0 0 1 20 108" stroke="#649eb1" stroke-width="2"/></g><circle cx="90" cy="90" r="37" fill="url(#dial)" stroke="#48616b"/><circle cx="90" cy="90" r="31" fill="none" stroke="#32464f"/><text x="90" y="94" text-anchor="middle" fill="#e8f9f9" font-family="monospace" font-weight="700" font-size="12" letter-spacing="2">J.A.R.V.I.S.</text></svg>';
+$('core').innerHTML='<svg viewBox="0 0 180 180" aria-hidden="true"><defs><radialGradient id="dial"><stop stop-color="#203237"/><stop offset="1" stop-color="#0b1419"/></radialGradient></defs><circle cx="90" cy="90" r="76" fill="#0b1117" stroke="#23383f"/><g fill="none" stroke="#8bceda" stroke-width="1">'+homeTicks+'<circle cx="90" cy="90" r="68" opacity=".55" stroke-dasharray="103 11 31 8"/><circle cx="90" cy="90" r="54" opacity=".5" stroke-dasharray="1 5"/></g><g class="signal" fill="none" stroke-linecap="round"><path class="orbit-blue" d="M96 18A72 72 0 0 1 158 68" stroke="#9ddbdf" stroke-width="2.4"/><path class="orbit-amber" d="M144 51A66 66 0 0 1 147 124" stroke="#d8ae66" stroke-width="3"/><path class="orbit-blue" d="M54 152A72 72 0 0 1 20 108" stroke="#649eb1" stroke-width="2"/></g><circle cx="90" cy="90" r="37" fill="url(#dial)" stroke="#48616b"/><circle cx="90" cy="90" r="31" fill="none" stroke="#32464f"/><text x="90" y="94" text-anchor="middle" fill="#e8f9f9" font-family="monospace" font-weight="700" font-size="12" letter-spacing="2">J.A.R.V.I.S.</text></svg>';
 homePanels();homeInspect();homeDock();homeVoiceRender();
 const backdrop=document.createElement('div');backdrop.className='contours';backdrop.setAttribute('aria-hidden','true');
 backdrop.innerHTML='<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">'+Array.from({length:19},(_,i)=>{
@@ -126,3 +126,36 @@ backdrop.innerHTML='<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid sl
   return '<path d="M'+(-x)+' '+y+' C '+(100+i*13)+' '+(-40+i*10)+' '+(220+i*12)+' '+(166+i*15)+' 429 0 M'+(1170-i*6)+' 900 C '+(1270+i*15)+' '+(690+i*7)+' '+(1470+i*15)+' '+(995-i*10)+' 1650 '+(719-i*8)+'"/>';
 }).join('')+'</svg>';
 document.body.append(backdrop);
+
+const sky=document.createElement('div');
+sky.className='space-atmosphere';sky.setAttribute('aria-hidden','true');
+const starLayer=document.createElement('div');starLayer.className='distant-stars';
+const meteor=document.createElement('div');meteor.className='meteor';
+sky.append(starLayer,meteor);
+document.body.prepend(sky);
+// Fixed seed keeps Windows comparison shots reproducible.
+let starSeed=93471;
+function starRandom(){starSeed=(Math.imul(starSeed,1664525)+1013904223)>>>0;return starSeed/4294967296;}
+const stars=Array.from({length:84},()=>{
+ const x=starRandom()*100,y=starRandom()*100,brightness=.11+starRandom()*.26;
+ return 'radial-gradient(circle at '+x.toFixed(3)+'% '+y.toFixed(3)+'%, rgba(190,207,237,'+brightness.toFixed(3)+') 0 .6px, transparent 1.3px)';
+});
+starLayer.style.backgroundImage=stars.join(',');
+function syncAtmosphere(){
+ const enabled=$('atmosphere').checked;
+ sky.hidden=!enabled;
+ graph.backgroundColor(enabled?'rgba(11,13,16,0)':'#0b0d10');
+}
+try{$('atmosphere').checked=localStorage.getItem('jarvis-phase2-atmosphere')!=='off';}catch{}
+$('atmosphere').onchange=()=>{
+ syncAtmosphere();
+ try{localStorage.setItem('jarvis-phase2-atmosphere',$('atmosphere').checked?'on':'off');}catch{}
+};
+function syncHomeMotion(){
+ document.body.classList.toggle('reduce-motion',$('reduce').checked);
+ document.body.classList.toggle('page-hidden',document.hidden);
+}
+$('reduce').addEventListener('change',syncHomeMotion);
+reduced.addEventListener('change',syncHomeMotion);
+document.addEventListener('visibilitychange',syncHomeMotion);
+syncAtmosphere();syncHomeMotion();
