@@ -187,6 +187,33 @@ implementation packages, not separate micro-milestones.
 - **M12-D:** Advanced repository and authorized website intelligence, reusable skills, and visual verification *(limited-scope merge GO on `feature/m12-d-reverse-engineering`; deterministic acceptance 27/27 passed; owner real website acceptance not run)*. Live crawling remains restricted to explicitly authorized use through the paired loopback API, with principal/workspace-scoped origin registration and separate per-crawl confirmation; remote and unattended crawling are not approved. The synchronous DNS resolver can outlast request/crawl deadlines and remains an availability risk. Owner real website acceptance and independent transport security review remain outstanding gates before broader exposure or production-readiness claims. The minimal dashboard exposes commit-bound repository reports and approved skills; reports link to M12-A projects and matching M12-C plans. M12-E does not clear these M12-D or other production gates. See [M12-D Advanced Intelligence](M12D_ADVANCED_INTELLIGENCE.md) and [M12-D Security Review](M12D_SECURITY_REVIEW.md).
 - **M12-E:** Implementation includes pinned Playwright/Chromium isolated origin-scoped workflows, authenticated action-review and click confirmation, approved-root bounded file and empty-folder mutation with recovery preview, native Windows reminder notifications, Windows app/UI adapters, and M08 MissionService plans. **V1 voice decision:** ordinary authenticated local voice remains conversational; voice action authorization is disabled in trusted code; authenticated click approval is the only action-approval path. Owner final dashboard acceptance passed (2026-12-12: Arabic/English playback, automatic bilingual switching, explicit language override, cited `teal` `[D1]` before and after bilingual conversation, authenticated `mkdir`/`rmdir` with disk verification, and independent workspace/mode selection); the prior voice-authorization scenario remains failed/unpassed and is not relabeled. Voice response brevity remains imperfect and further voice/conversational refinement is deferred to M13. Phase F and the four-person acoustic pilot are deferred. Conversational voice/text does not currently create action previews; dedicated structured UI controls are required. Multi-step execution remains simulation-only; same-user Windows reparse races and M12-B/M12-D gates remain outstanding. See [M12-E](M12E_PERSONAL_ASSISTANT.md).
 
+### M12 limited-scope closure (2026-12-12)
+
+**Closed at limited scope:** M12-A through M12-E integrated acceptance is
+complete on merged `main` at `a2df0023d3d2b957bdaae0c657ffebe54869053e`.
+The disposable, single-session offline integration scenario passed 17/17
+checks across project/task persistence, commit-pinned repository analysis
+linked to a project, approved skill review, evidence-grounded `[D1]` retrieval
+and no-evidence abstention, authenticated folder previews/click confirmation
+with disk verification, permission revocation, and fail-closed production
+execution, external delegation, and voice-action authorization gates.
+
+The owner additionally confirmed on merged `main` that live conversational
+STT → Qwen3.5-4B → Piper TTS passed, authenticated click-confirmed `mkdir`
+passed, and disk verification of `m12-final-check` returned `True`.
+Approximately 10 seconds of initial voice response latency was an
+uninstrumented owner observation, not a failed acceptance criterion; retain
+it as a future M13 performance-optimization item.
+
+This closure does not enable production execution or external delegation.
+Voice action authorization remains disabled; authenticated click approval
+remains required. M12-B live provider execution, M12-C/M09 production
+execution, M12-D broader website exposure and independent transport review,
+same-user Windows reparse-race protections, and deferred M12-E voice quality
+work remain restricted or open as documented in their package reports.
+M13 implementation and unrestricted production activation are not authorized
+by this closure. See [M12-E acceptance and closure evidence](M12E_PERSONAL_ASSISTANT.md#official-limited-scope-closure).
+
 ### M13 — Production Readiness
 
 - **Confirmed Jarvis V1 product requirement:** Complete frontend redesign before V1 release, replacing the current dashboard/VS Code/companion interaction model with a unified, accessible conversational engineering workflow. The user should describe a project goal in ordinary language; Jarvis should guide project/task understanding, show grounded plans and scope for review, request only necessary approvals, and report progress/results conversationally. Do not require users to manually enter project IDs, task keys, source paths, or protected test paths. This is a product/UI requirement, not authorization to weaken backend permission checks or execute work without approval.

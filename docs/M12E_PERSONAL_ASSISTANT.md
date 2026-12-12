@@ -367,7 +367,7 @@ M12 as a whole).
 | M12-B | Merged (`#34`) | **Limited closure only.** Foundation implemented; live external delegation default-off (`HTTP 423`), live mutating execution disabled. Authenticated live provider execution, Codex credential isolation, live cancellation/termination verification, and independent security review remain blocked before production activation. See [M12-B](M12B_EXTERNAL_AGENT_INTEGRATION.md). |
 | M12-C | Merged (`#35`) | **Scoped synthetic real acceptance passed.** Production execution remains disabled (`HTTP 423`), automatic task completion off, GitHub read-only/mock-only; all M09 production gates apply. See [M12-C](M12C_AUTONOMOUS_ENGINEERING.md). |
 | M12-D | Merged (`#36`) | **Limited-scope merge GO** (27/27 deterministic). Synchronous DNS availability risk, owner real website acceptance (if not already satisfied in the M12-D/E run), and independent transport security review remain open before broader exposure. See [M12-D](M12D_ADVANCED_INTELLIGENCE.md) and [M12-D security review](M12D_SECURITY_REVIEW.md). |
-| M12-E | Pending owner merge (PR `#37`) | Deterministic suites and owner final dashboard acceptance passed (2026-12-12). Voice authorization disabled for V1; authenticated click approval retained; voice brevity refinement deferred to M13. Pending owner merge authorization after CI. See [M12-E Windows acceptance fixture](M12E_WINDOWS_ACCEPTANCE_FIXTURE.md). |
+| M12-E | Merged (`#37`, `a2df0023`) | Owner final dashboard acceptance and the post-merge integrated M12 acceptance passed. Voice authorization remains disabled for V1; authenticated click approval retained; voice brevity and performance refinement deferred to M13. See [M12-E Windows acceptance fixture](M12E_WINDOWS_ACCEPTANCE_FIXTURE.md). |
 
 ## Integrated M12 End-to-End Acceptance Plan (M12-A through M12-E)
 
@@ -391,13 +391,30 @@ only the remaining cross-package owner checks needed to close M12 honestly:
      4. Independent workspace and conversation-mode selection.
      5. Structured preview + authenticated click confirmation (`mkdir` → `rmdir`), including disk verification.
    - *Deferred to M13:* Further voice brevity and conversational quality refinement.
-5. **Post-merge integrated M12 cross-package end-to-end check (required on eventual merged `main` commit):**
-   - *Why required:* Historical per-package evidence proves each slice individually, not the combined merged tree.
-   - *Minimal cross-package workflow on merged `main` (disposable workspace, ~5–10 min, no Docker/external-provider activation):*
-     1. Create/select a synthetic **M12-A** project + task in the authorized workspace.
-     2. Run read-only **M12-D** repository analysis linked to that M12-A project and confirm provenance linkage (plus commit-pinned **M12-C** plan metadata without enabling HTTP 423 execution).
-     3. Confirm **M12-B** live external delegation and **M09/M12-C** production execution remain fail-closed (`HTTP 423`).
-     4. Complete one **M12-E** conversational voice turn (STT → `qwen3.5-4b` → Piper TTS) and one click-confirmed approved-folder action in the same live session.
+5. **Post-merge integrated M12 cross-package acceptance (passed on merged `main`):**
+   - **Offline integration:** On `a2df0023d3d2b957bdaae0c657ffebe54869053e`, the disposable single-session HTTP scenario passed **17/17** checks. It covered M12-A project/task creation and persistence; M12-D repository analysis linked to the project and digest-bound skill approval; M12-C execution and M12-B external delegation returning `HTTP 423`; M12-E cited `[D1]` retrieval and missing-evidence abstention without model calls; voice-action authorization returning `HTTP 409`; authenticated click-confirmed folder `mkdir`/`rmdir` with disk verification; and permission revocation failing closed across project and chat APIs. The owner acceptance database was not used.
+   - **Live owner acceptance on merged `main`:** The owner confirmed conversational STT → Qwen3.5-4B → Piper TTS passed, authenticated click-confirmed `mkdir` passed, and disk verification of `m12-final-check` returned `True`.
+   - **Historical evidence reused:** M12-C scoped real local acceptance passed at `950cb176`; M12-D deterministic acceptance passed 27/27; M12-E prior Chromium, Windows fixture, approved-folder, reminder, bilingual voice, citation, and folder-action evidence remains recorded above and in the package reports. These were not needlessly repeated for closure.
+   - **Uninstrumented observation:** The owner observed approximately 10 seconds of initial voice response latency. This is not a failed acceptance criterion; record it for future M13 performance optimization. Voice brevity and conversational refinement remain deferred to M13.
+   - **Closure boundary:** This integrated acceptance does not lift any production or external-service gate. Production execution remains `HTTP 423 real_execution_disabled`; live external delegation remains `HTTP 423 live_external_agents_disabled`; voice action authorization remains disabled (`HTTP 409`); M12-D independent transport review and broader-exposure requirements, same-user Windows reparse-race limitations, and other package-specific security gates remain open. M13 implementation and unrestricted production activation are outside this closure.
+
+## Official limited-scope closure
+
+**Status: Closed at limited scope (2026-12-12), on merged `main`
+`a2df0023d3d2b957bdaae0c657ffebe54869053e`.** Integrated offline acceptance
+passed 17/17 checks, and the owner completed the remaining live conversational
+voice and authenticated folder-action checks on that same merged commit.
+Historical package acceptance evidence is reused as identified above; expensive
+model, Docker, and browser scenarios were not repeated unnecessarily.
+
+The observed approximately 10-second initial voice response latency is
+uninstrumented and deferred to M13 performance optimization. Voice brevity and
+conversational refinement also remain deferred. Closure preserves, and does
+not authorize bypassing, the M09/M12-C production execution gate, M12-B
+external delegation gate, disabled voice-action authorization, M12-D website
+exposure and independent-review restrictions, Windows reparse-race
+limitations, or other package-specific security requirements. No M13
+implementation or unrestricted production activation is included.
 
 ## Focused tests
 
