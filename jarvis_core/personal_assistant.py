@@ -410,44 +410,8 @@ class PersonalAssistantService:
     def approve_action_by_voice(
         self, actor_id: str, workspace_id: str, action_id: str, transcript: str,
     ) -> dict[str, str]:
-        self._require(actor_id, workspace_id, Permission.WRITE)
-        if not isinstance(transcript, str) or len(transcript) > 256:
-            raise PermissionError("voice confirmation did not match")
-        normalized = " ".join(re.findall(r"[a-z0-9]+", transcript.casefold()))
-        transcript_digest = _digest(f"{action_id}:{normalized}")
-        with self.db._connection() as connection:
-            self.db._begin(connection)
-            try:
-                Database._require_access(connection, actor_id, workspace_id, Permission.READ)
-                Database._require_access(connection, actor_id, workspace_id, Permission.WRITE)
-                row = connection.execute(
-                    """SELECT request_sha256,voice_confirmation_sha256,expires_at,state
-                    FROM personal_assistant_actions
-                    WHERE id=? AND workspace_id=? AND principal_id=?""",
-                    (action_id, workspace_id, actor_id),
-                ).fetchone()
-                if (row is None or row["state"] != "pending"
-                        or not row["voice_confirmation_sha256"]
-                        or not secrets.compare_digest(row["voice_confirmation_sha256"], transcript_digest)
-                        or row["expires_at"] <= _now()):
-                    raise PermissionError("voice confirmation did not match")
-                cursor = connection.execute(
-                    """UPDATE personal_assistant_actions SET state='approved',approval_sha256=?,
-                    voice_confirmation_sha256=NULL,updated_at=?
-                    WHERE id=? AND workspace_id=? AND principal_id=? AND state='pending'""",
-                    (row["request_sha256"], _now(), action_id, workspace_id, actor_id),
-                )
-                if cursor.rowcount != 1:
-                    raise PermissionError("voice confirmation is stale")
-                self.db._insert_audit(
-                    connection, workspace_id, actor_id, "personal.action.voice_approved",
-                    "personal_action", action_id, {"sha256": row["request_sha256"]},
-                )
-                self.db._commit(connection)
-            except Exception:
-                self.db._rollback(connection)
-                raise
-        return {"id": action_id, "state": "approved", "sha256": row["request_sha256"]}
+        """Reject voice authorization; V1 actions require authenticated click approval."""
+        raise PermissionError("voice action authorization is disabled")
 
     def apply_action(
         self, actor_id: str, workspace_id: str, action_id: str, request_sha256: str,

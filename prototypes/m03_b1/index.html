@@ -24,7 +24,7 @@
         <select id="workspace-select" class="workspace-select" disabled aria-label="Select an authorized workspace" data-en-aria-label="Select an authorized workspace" data-ar-aria-label="اختر مساحة عمل مصرحًا بها">
           <option value="" data-en="Pair browser to load workspaces" data-ar="اربط المتصفح لتحميل مساحات العمل">Pair browser to load workspaces</option>
         </select>
-        <p id="workspace-state" class="hint" role="status" aria-live="polite" data-en="No workspace selected · general chat only" data-ar="لم تُحدد مساحة · دردشة عامة فقط">No workspace selected · general chat only</p>
+        <p id="workspace-state" class="hint" role="status" aria-live="polite" data-en="No workspace selected · general conversation" data-ar="لم تُحدد مساحة · محادثة عامة">No workspace selected · general conversation</p>
       </div>
 
       <section class="developer-panel" aria-labelledby="developer-heading">
@@ -483,7 +483,6 @@
           <pre id="personal-action-review" aria-label="Action review" data-en-aria-label="Action review" data-ar-aria-label="مراجعة الإجراء"></pre>
           <div class="proactivity-controls">
             <button id="personal-action-confirm" class="small-action" type="button" disabled data-en="Confirm action" data-ar="تأكيد الإجراء">Confirm action</button>
-            <button id="personal-action-voice-confirm" class="small-action" type="button" disabled data-en="Confirm by voice" data-ar="التأكيد بالصوت">Confirm by voice</button>
             <button id="personal-action-cancel" class="small-action reject-action" type="button" disabled data-en="Cancel preview" data-ar="إلغاء المعاينة">Cancel preview</button>
           </div>
         </div>
@@ -574,6 +573,11 @@
         <span id="chat-state" class="unavailable-note chat-state" data-state="checking" role="status" aria-live="polite"><i></i><span data-en="Checking local session…" data-ar="جارٍ التحقق من الجلسة المحلية…">Checking local session…</span></span>
       </div>
       <form id="chat-form" class="chat-form" aria-label="Chat message" data-en-aria-label="Chat message" data-ar-aria-label="رسالة الدردشة">
+        <label class="sr-only" for="chat-mode" data-en="Conversation mode" data-ar="وضع المحادثة">Conversation mode</label>
+        <select id="chat-mode" class="chat-mode-select" disabled aria-label="Conversation mode" data-en-aria-label="Conversation mode" data-ar-aria-label="وضع المحادثة">
+          <option value="general" selected data-en="General conversation" data-ar="محادثة عامة">General conversation</option>
+          <option value="evidence" data-en="Workspace knowledge" data-ar="معرفة مساحة العمل">Workspace knowledge</option>
+        </select>
         <input id="chat-input" type="text" maxlength="1000" autocomplete="off" disabled aria-label="Message Jarvis" data-en-aria-label="Message Jarvis" data-ar-aria-label="أرسل رسالة إلى جارفس" data-en-placeholder="Pair this browser to start a local chat" data-ar-placeholder="اربط هذا المتصفح لبدء دردشة محلية" placeholder="Pair this browser to start a local chat">
         <button id="voice-ptt" class="voice-ptt-button" type="button" disabled aria-pressed="false" aria-label="Push to talk" data-en-aria-label="Push to talk" data-ar-aria-label="اضغط للتحدث"><span aria-hidden="true">🎙</span><span id="voice-ptt-label" data-en="Talk" data-ar="تحدث">Talk</span></button>
         <button id="chat-send" type="submit" disabled><span data-en="Send" data-ar="إرسال">Send</span></button>
@@ -587,7 +591,7 @@
         <p class="eyebrow pair-eyebrow" data-en="LOCAL SESSION PAIRING" data-ar="ربط الجلسة المحلية">LOCAL SESSION PAIRING</p>
         <h2 id="pair-title" data-en="Connect this browser" data-ar="اربط هذا المتصفح">Connect this browser</h2>
         <p data-en="Enter the one-time code shown in the trusted PowerShell window. It expires after 5 minutes, works once per server launch, and is never saved in this page. Restart the service to pair a new browser later." data-ar="أدخل الرمز لمرة واحدة الظاهر في نافذة PowerShell الموثوقة. تنتهي صلاحيته بعد 5 دقائق ويُستخدم مرة واحدة لكل تشغيل للخدمة ولا تحفظه هذه الصفحة. أعد تشغيل الخدمة لربط متصفح جديد لاحقًا.">Enter the one-time code shown in the trusted PowerShell window. It expires after 5 minutes, works once per server launch, and is never saved in this page. Restart the service to pair a new browser later.</p>
-        <p data-en="With no workspace selected, chat is general conversation. Selecting an authorized workspace enables document and approved-memory evidence. No tools or external actions are available." data-ar="عند عدم تحديد مساحة، تكون الدردشة عامة. يتيح اختيار مساحة مصرح بها استخدام أدلة المستندات والذكريات المعتمدة. لا تتوفر أدوات أو إجراءات خارجية.">With no workspace selected, chat is general conversation. Selecting an authorized workspace enables document and approved-memory evidence. No tools or external actions are available.</p>
+        <p data-en="Choose General conversation for ordinary chat, or Workspace knowledge to search the selected authorized workspace. No tools or external actions are available." data-ar="اختر المحادثة العامة للدردشة العادية، أو معرفة مساحة العمل للبحث في مساحة العمل المصرح بها المحددة. لا تتوفر أدوات أو إجراءات خارجية.">Choose General conversation for ordinary chat, or Workspace knowledge to search the selected authorized workspace. No tools or external actions are available.</p>
         <form id="pair-form">
           <label for="pair-code" data-en="One-time pairing code" data-ar="رمز الربط لمرة واحدة">One-time pairing code</label>
           <input id="pair-code" type="password" autocomplete="one-time-code" spellcheck="false" required maxlength="128" dir="ltr">

@@ -239,6 +239,62 @@ class DocumentRAGTests(unittest.TestCase):
                         "alice", self.workspace.id, "citation", "synthetic-local:latest"
                     )
 
+    def test_hyphenated_milestone_identifiers_do_not_trigger_unbracketed_citation_rejection(self) -> None:
+        self.add_document("m12e-notes.txt", "M12-E acceptance note: the approved theme color is teal.")
+        for valid_text in (
+            "The approved theme color for M12-E is teal [D1].",
+            "M03-B1 and M12-E both use teal [D1].",
+        ):
+            with self.subTest(valid_text=valid_text):
+                self.generator.text = valid_text
+                result = self.rag.answer(
+                    "alice", self.workspace.id, "teal", "synthetic-local:latest"
+                )
+                self.assertEqual(result.outcome, RAGOutcome.VALID_CITATIONS)
+                self.assertEqual([c.citation_id for c in result.citations], ["D1"])
+
+        still_rejected = (
+            "Claim D1-D2 [D1].",
+            "Claim D1-2 [D1].",
+            "Claim M12-D1 [D1].",
+            "Claim M12 [D1].",
+            "The color is teal, as stated in document D1 [D1].",
+        )
+        for bad_text in still_rejected:
+            with self.subTest(bad_text=bad_text):
+                self.generator.text = bad_text
+                with self.assertRaises(InvalidCitationError):
+                    self.rag.answer(
+                        "alice", self.workspace.id, "teal", "synthetic-local:latest"
+                    )
+
+    def test_corrective_retry_includes_targeted_static_guidance_without_echoing_model_output(self) -> None:
+        self.add_document("teal.txt", "The approved theme color is teal.")
+        cases = (
+            ("unbracketed", "The color is teal, as stated in document D1.", "bare or prose"),
+            ("bracket", "The color is teal [D1, D2].", "square brackets"),
+        )
+        for kind, rejected, expected_hint in cases:
+            with self.subTest(kind=kind):
+                responses = iter([rejected, "The color is teal [D1]."])
+                calls: list[dict] = []
+
+                class SequenceGenerator:
+                    def generate(self, prompt, model, *, system_prompt=None, temperature=0.3, max_output_tokens=192):
+                        calls.append({"prompt": prompt, "system_prompt": system_prompt})
+                        return GenerationResult(model=model, text=next(responses), done=True)
+
+                rag = DocumentRAG(self.search, SequenceGenerator())
+                result = rag.answer_with_memories(
+                    "alice", self.workspace.id, "teal", "synthetic-local:latest",
+                    memory_service=self.memories,
+                    can_retry_citations=lambda: True,
+                )
+                self.assertEqual(result.outcome, RAGOutcome.VALID_CITATIONS)
+                self.assertEqual(len(calls), 2)
+                self.assertIn(expected_hint, calls[1]["system_prompt"].lower())
+                self.assertNotIn(rejected, calls[1]["system_prompt"])
+
     def test_incomplete_generation_is_rejected(self) -> None:
         self.add_document("incomplete.txt", "incomplete generation evidence")
         self.generator.done = False
@@ -347,7 +403,7 @@ class DocumentRAGTests(unittest.TestCase):
         self.assertIn("use [D#] for an active document and [M#] for an approved memory",
                       call["system_prompt"])
         self.assertIn("if only M labels are supplied, cite [M#], never [D#]", call["prompt"])
-        self.assertIn("record [M1] must be cited as [M1]", call["prompt"])
+        self.assertIn("Allowed citation labels for this answer: [M1].", call["prompt"])
 
     def test_mixed_context_marks_historical_memory_separately_and_untrusted(self) -> None:
         document_id = self.add_document("source.txt", "historicalmarker original source text")

@@ -1,5 +1,10 @@
 import { NODES, EDGES, connectedNodeIds, searchNodeIds, classifyNode, createFrameDriver } from "/galaxy-model.mjs";
-import { chatInputPlaceholder, memoryProposalPayload, memoryProposalError } from "/chat-ui-state.mjs";
+import {
+  chatInputPlaceholder,
+  conversationChatPayload,
+  memoryProposalPayload,
+  memoryProposalError,
+} from "/chat-ui-state.mjs";
 import {
   TASK_EVENTS_LIMIT,
   TASK_LIST_LIMIT,
@@ -62,6 +67,7 @@ const canvasHost = $("#galaxy-canvas");
 const fallback = $("#fallback-graph");
 const search = $("#graph-search");
 const chatForm = $("#chat-form");
+const chatModeSelect = $("#chat-mode");
 const chatInput = $("#chat-input");
 const chatSend = $("#chat-send");
 const chatState = $("#chat-state");
@@ -166,11 +172,9 @@ const personalBrowserValueLabel = $("#personal-browser-value-label");
 const personalBrowserPreview = $("#personal-browser-preview");
 const personalActionReview = $("#personal-action-review");
 const personalActionConfirm = $("#personal-action-confirm");
-const personalActionVoiceConfirm = $("#personal-action-voice-confirm");
 const personalActionCancel = $("#personal-action-cancel");
 let personalBrowserInspection = null;
 let personalPendingAction = null;
-let voiceConfirmActionId = null;
 const engineeringForm = $("#engineering-form");
 const engineeringObjective = $("#engineering-objective");
 const engineeringModel = $("#engineering-model");
@@ -367,6 +371,7 @@ function updateChatInputPlaceholder() {
   chatInput.placeholder = chatInputPlaceholder({
     authenticated,
     workspaceId: activeWorkspaceId,
+    mode: chatModeSelect.value,
     language,
   });
 }
@@ -412,7 +417,7 @@ function applyLanguage(next) {
       chatStatusLine.classList.contains("error"));
   }
   if (workspaceSelect.options.length && workspaceSelect.options[0].value === "") {
-    workspaceSelect.options[0].textContent = language === "ar" ? "دردشة عامة · بلا مساحة عمل" : "General chat · no workspace";
+    workspaceSelect.options[0].textContent = language === "ar" ? "بلا مساحة عمل" : "No workspace";
   }
   if (latestEvidenceResponse) renderEvidence(latestEvidenceResponse);
   if (activeWorkspaceId) loadPendingCandidates();
@@ -2331,7 +2336,9 @@ function setAuthenticated(value, token = null, model = null, provider = null, sh
   chatSend.disabled = !authenticated || sending;
   signOut.hidden = !authenticated;
   workspaceSelect.disabled = !authenticated;
+  chatModeSelect.disabled = !authenticated;
   if (!authenticated) {
+    chatModeSelect.value = "general";
     teardownVoiceForSessionEnd();
     clearIntelligenceState(intelligenceState);
     renderIntelligenceUI();
@@ -2831,12 +2838,8 @@ async function stopListeningAndTranscribe() {
   const controller = new AbortController();
   voiceAbortController = controller;
   const timeout = setTimeout(() => controller.abort(), 90000);
-  const confirmActionId = voiceConfirmActionId;
   try {
-    const target = confirmActionId
-      ? `/api/v1/personal/actions/${encodeURIComponent(confirmActionId)}/voice-confirm`
-      : "/api/v1/voice/transcribe";
-    const response = await fetch(target, {
+    const response = await fetch("/api/v1/voice/transcribe", {
       method: "POST",
       credentials: "same-origin",
       cache: "no-store",
@@ -2861,32 +2864,14 @@ async function stopListeningAndTranscribe() {
       renderVoiceUI();
       return;
     }
-    if (confirmActionId) {
-      if (value.confirmed_by_voice !== true) {
-        voiceState = transitionVoiceState(voiceState, "error", { errorCode: "default" });
-        renderVoiceUI();
-        return;
-      }
-      voiceConfirmActionId = null;
-      personalPendingAction = null;
-      personalActionReview.textContent = JSON.stringify(value.result, null, 2);
-      personalAssistantStatus.textContent = "Voice phrase matched the exact preview; the approved action completed.";
-      voiceState = interruptVoiceState(voiceState, { clearReply: false });
-      renderVoiceUI();
-      return;
-    }
     const transcript = typeof value.text === "string" ? value.text.trim() : "";
     if (!transcript) {
       voiceState = transitionVoiceState(voiceState, "error", { errorCode: "empty_transcript" });
       renderVoiceUI();
       return;
     }
-    const replyLang = value.language === "ar" || value.language === "en"
-      ? value.language
-      : detectReplyLanguage(transcript, language);
     voiceState = transitionVoiceState(voiceState, "thinking", {
       transcript,
-      replyLanguage: replyLang,
     });
     renderVoiceUI();
     await sendChatMessage(transcript, { fromVoice: true, voiceGeneration: generation,
@@ -2915,7 +2900,7 @@ async function playSpokenReply({ text = voiceState.lastReplyText, replyLanguage 
     renderVoiceUI();
     return;
   }
-  const targetLang = detectReplyLanguage(text, replyLanguage || language);
+  const targetLang = detectReplyLanguage(text, replyLanguage);
   const sessionToken = csrfToken;
   const workspaceId = activeWorkspaceId;
   const cacheKey = `${targetLang}:${text}`;
@@ -2960,6 +2945,7 @@ async function playSpokenReply({ text = voiceState.lastReplyText, replyLanguage 
     }
     if (!response.ok) {
       const errPayload = await responseJson(response);
+      if (!isVoiceOperationCurrent(voiceGeneration, sessionToken, workspaceId)) return;
       voiceState = transitionVoiceState(voiceState, "error", {
         errorCode: errPayload.error || "synthesis_failed",
       });
@@ -3021,7 +3007,7 @@ async function startAudioElementPlayback(objectUrl, voiceGeneration) {
   try {
     await audio.play();
   } catch (_error) {
-    if (voiceGeneration === voiceState.generation) {
+    if (voiceAudioElement === audio && voiceGeneration === voiceState.generation) {
       voiceState = transitionVoiceState(voiceState, "error", { errorCode: "playback_failed" });
       renderVoiceUI();
     }
@@ -3767,7 +3753,7 @@ async function loadWorkspaces(preferredWorkspaceId = null) {
   if (response.status === 503) {
     const general = document.createElement("option");
     general.value = "";
-    general.textContent = language === "ar" ? "دردشة عامة · بلا مساحة عمل" : "General chat · no workspace";
+    general.textContent = language === "ar" ? "بلا مساحة عمل" : "No workspace";
     workspaceSelect.replaceChildren(general);
     workspaceSelect.disabled = false;
     if (typeof preferredWorkspaceId === "string" && preferredWorkspaceId) {
@@ -3805,7 +3791,7 @@ async function loadWorkspaces(preferredWorkspaceId = null) {
   if (!response.ok || !Array.isArray(value.workspaces)) throw new Error("workspace_list_unavailable");
   const general = document.createElement("option");
   general.value = "";
-  general.textContent = language === "ar" ? "دردشة عامة · بلا مساحة عمل" : "General chat · no workspace";
+  general.textContent = language === "ar" ? "بلا مساحة عمل" : "No workspace";
   workspaceSelect.replaceChildren(general);
   for (const workspace of value.workspaces) {
     if (!workspace || typeof workspace.id !== "string" || typeof workspace.name !== "string") continue;
@@ -3829,10 +3815,13 @@ async function loadWorkspaces(preferredWorkspaceId = null) {
   chatSend.disabled = !authenticated || sending;
   createCandidateOpen.disabled = !activeWorkspaceId;
   if (activeWorkspaceId) {
-    setWorkspaceState("Workspace evidence and approved memories are enabled.", "أدلة مساحة العمل والذكريات المعتمدة مفعّلة.");
+    setWorkspaceState(
+      "Workspace selected · choose Workspace knowledge mode to search documents and approved memories.",
+      "تم اختيار مساحة العمل · اختر وضع معرفة مساحة العمل للبحث في المستندات والذكريات المعتمدة.",
+    );
     await loadPendingCandidates();
   } else {
-    setWorkspaceState("No workspace selected · general chat only", "لم تُحدد مساحة · دردشة عامة فقط");
+    setWorkspaceState("No workspace selected · general conversation", "لم تُحدد مساحة · محادثة عامة");
     pendingCandidates.replaceChildren();
   }
   await loadDeveloperRepositories();
@@ -3973,13 +3962,11 @@ async function loadPersonalAssistantTasks() {
 function applyPendingActionPreview(preview, filePreview = null) {
   personalPendingAction = {
     id: preview.id, sha256: preview.sha256,
-    phrase: preview.voice_confirmation_phrase,
   };
   personalActionReview.textContent = JSON.stringify({
     file_preview: filePreview,
     request: JSON.parse(preview.request),
     preview_sha256: preview.sha256,
-    voice_confirmation_phrase: preview.voice_confirmation_phrase,
     confirmation_expires_in_seconds: 300,
   }, null, 2);
   updatePersonalBrowserControls();
@@ -4089,8 +4076,6 @@ function updatePersonalBrowserControls() {
   personalBrowserPreview.disabled = !ready || !personalBrowserInspection
     || !personalBrowserName.value.trim();
   personalActionConfirm.disabled = !ready || !personalPendingAction || voiceBusy;
-  personalActionVoiceConfirm.disabled = !ready || !personalPendingAction
-    || !voiceState.sttConfigured || voiceBusy;
   personalActionCancel.disabled = !ready || !personalPendingAction || voiceBusy;
   personalFilePreview.disabled = !ready || personalFileRoot.options.length === 0;
   personalFileRecoveryRefresh.disabled = !ready;
@@ -4105,12 +4090,7 @@ function clearPersonalActionReview() {
   personalBrowserSnapshot.replaceChildren();
   personalActionReview.replaceChildren();
   personalActionConfirm.disabled = true;
-  personalActionVoiceConfirm.disabled = true;
   personalActionCancel.disabled = true;
-  if (voiceConfirmActionId) {
-    voiceConfirmActionId = null;
-    interruptVoice({ clearReply: false });
-  }
   updatePersonalBrowserControls();
 }
 
@@ -4191,14 +4171,12 @@ personalBrowserPreview.addEventListener("click", async () => {
     personalPendingAction = {
       id: value.preview.id,
       sha256: value.preview.sha256,
-      phrase: value.preview.voice_confirmation_phrase,
     };
     personalActionReview.textContent = JSON.stringify({
       origin: personalBrowserInspection.origin,
       url: personalBrowserInspection.url,
       action: step,
       preview_sha256: value.preview.sha256,
-      voice_confirmation_phrase: value.preview.voice_confirmation_phrase,
       confirmation_expires_in_seconds: 300,
     }, null, 2);
   } catch (error) {
@@ -4213,7 +4191,6 @@ personalActionConfirm.addEventListener("click", async () => {
   const pending = personalPendingAction;
   personalActionConfirm.disabled = true;
   personalActionCancel.disabled = true;
-  personalActionVoiceConfirm.disabled = true;
   try {
     const response = await fetch(
       `/api/v1/personal/actions/${encodeURIComponent(pending.id)}/confirm`,
@@ -4232,16 +4209,6 @@ personalActionConfirm.addEventListener("click", async () => {
   } finally {
     updatePersonalBrowserControls();
   }
-});
-
-personalActionVoiceConfirm.addEventListener("click", async () => {
-  if (!personalPendingAction || !authenticated || !csrfToken || !voiceState.sttConfigured) return;
-  voiceConfirmActionId = personalPendingAction.id;
-  personalActionConfirm.disabled = true;
-  personalActionCancel.disabled = true;
-  personalActionVoiceConfirm.disabled = true;
-  personalAssistantStatus.textContent = "Speak the exact one-time confirmation phrase shown in the action review.";
-  await startVoiceListening();
 });
 
 personalActionCancel.addEventListener("click", async () => {
@@ -4332,11 +4299,14 @@ async function selectWorkspace() {
     chatInput.disabled = !authenticated || sending;
     chatSend.disabled = !authenticated || sending;
     if (activeWorkspaceId) {
-      setWorkspaceState("Workspace evidence and approved memories are enabled.", "أدلة مساحة العمل والذكريات المعتمدة مفعّلة.");
+      setWorkspaceState(
+        "Workspace selected · choose Workspace knowledge mode to search documents and approved memories.",
+        "تم اختيار مساحة العمل · اختر وضع معرفة مساحة العمل للبحث في المستندات والذكريات المعتمدة.",
+      );
       createCandidateOpen.disabled = false;
       await loadPendingCandidates();
     } else {
-      setWorkspaceState("General chat only · no workspace is selected.", "دردشة عامة فقط · لم تُحدد مساحة عمل.");
+      setWorkspaceState("No workspace selected · general conversation.", "لم تُحدد مساحة · محادثة عامة.");
     }
     await loadDeveloperRepositories();
     if (activeWorkspaceId) {
@@ -4457,9 +4427,13 @@ async function sendChatMessage(message, { fromVoice = false, voiceGeneration = v
   if (fromVoice) voiceAbortController = controller;
   const timeout = setTimeout(() => controller.abort(), 310000);
   let replyToSpeak = null;
-  let replyLanguage = language;
+  let replyLanguage;
   try {
-    const payload = fromVoice ? { message, voice_mode: true } : { message };
+    const payload = conversationChatPayload({
+      message,
+      mode: chatModeSelect.value,
+      voiceMode: fromVoice,
+    });
     const response = await fetch("/api/v1/chat", {
       method: "POST", credentials: "same-origin", cache: "no-store", signal: controller.signal,
       headers: { "Content-Type": "application/json", "X-Jarvis-CSRF": csrfToken },
@@ -4518,9 +4492,9 @@ async function sendChatMessage(message, { fromVoice = false, voiceGeneration = v
     }
     setChatState("ready", "ready");
     revokeVoiceAudioObjectUrl();
-    replyLanguage = detectReplyLanguage(value.reply, language);
+    replyLanguage = detectReplyLanguage(value.reply);
     replyToSpeak = value.reply;
-    if (fromVoice && voiceGeneration === voiceState.generation) {
+    if ((fromVoice && voiceGeneration === voiceState.generation) || voiceState.status === "error") {
       voiceState = transitionVoiceState(voiceState, "stopped", {
         replyText: value.reply,
         replyLanguage,
@@ -4898,6 +4872,7 @@ taskEventsNext.addEventListener("click", () => {
 search.addEventListener("input", updateSearch);
 pairForm.addEventListener("submit", pairBrowser);
 chatForm.addEventListener("submit", sendChat);
+chatModeSelect.addEventListener("change", updateChatInputPlaceholder);
 voicePttButton.addEventListener("click", () => { handlePushToTalkClick(); });
 voicePlayButton.addEventListener("click", () => { playSpokenReply(); });
 voiceStopButton.addEventListener("click", () => { interruptVoice({ clearReply: false }); });

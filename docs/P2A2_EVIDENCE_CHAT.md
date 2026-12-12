@@ -2,7 +2,7 @@
 
 ## Boundary
 
-The authenticated M03-B2 chat route uses the configured local `ModelProvider` for both general chat and, only when the paired session has an explicitly selected workspace, `DocumentRAG.answer_with_memories`. RAG no longer imports Ollama settings or requires an Ollama model allowlist. Each adapter maps the shared `temperature` and output-token options to its native request. The model and provider remain explicitly configured at service startup; there is no discovery or fallback.
+The authenticated M03-B2 chat route uses the configured local `ModelProvider` for general chat and, only in explicit `evidence` mode with an authorized selected workspace, `DocumentRAG.answer_with_memories`. Dashboard mode defaults to `general` independently of workspace selection. API clients that omit `mode` retain the prior default: `general` without a selected workspace and `evidence` with one. RAG no longer imports Ollama settings or requires an Ollama model allowlist. Each adapter maps the shared `temperature` and output-token options to its native request. The model and provider remain explicitly configured at service startup; there is no discovery or fallback.
 
 Workspace mode requires both an explicit trusted actor and an explicit existing SQLite database (or an injected `Database` in tests). Startup initializes the schema and requires that actor to have READ permission on at least one existing workspace. It does not create principals, workspaces, or grants. General-only mode remains available when both workspace configuration values are omitted.
 
@@ -16,7 +16,7 @@ Workspace mode requires both an explicit trusted actor and an explicit existing 
 
 ## API behavior
 
-`POST /api/v1/chat` remains the same-origin, paired-session, CSRF-protected endpoint. With no selected workspace it returns the existing `{reply, model, provider}` general-chat shape. With a selected workspace it returns `reply`, `outcome`, `abstained`, safe `citations`, and a short-lived `evidence_request_id`. Outcomes include `valid_citations`, `no_authorized_evidence`, `model_abstention`, `missing_citation`, and `invalid_citations`. Search-index failure, permission failure, provider failure, and timeouts remain generic and do not disclose internal paths or exception details.
+`POST /api/v1/chat` remains the same-origin, paired-session, CSRF-protected endpoint. Explicit `general` mode returns the conversational response shape even with a workspace selected. Explicit `evidence` mode requires a selected workspace and returns `reply`, `outcome`, `abstained`, safe `citations`, and a short-lived `evidence_request_id`. Outcomes include `valid_citations`, `no_authorized_evidence`, `model_abstention`, `missing_citation`, and `invalid_citations`. Search-index failure, permission failure, provider failure, and timeouts remain generic and do not disclose internal paths or exception details.
 
 `GET /api/v1/workspaces` and `PUT /api/v1/session/workspace` remain the authenticated workspace boundary. A client-supplied actor or workspace permission is never trusted; each selection is checked against the server-bound actor in `Database`.
 

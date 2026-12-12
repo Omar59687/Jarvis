@@ -630,3 +630,40 @@ and was not run in this implementation session. Static repository parsers and
 website requirement/layout findings are candidates, not runtime truth; PNG
 comparison is pixel-only. Independent security certification and cross-platform
 real-target acceptance remain open.
+
+### M12-E V1 voice interaction and authorization separation (2026-12-09)
+
+**Confirmed:** Preserve natural push-to-talk through authenticated local STT
+and conversational chat. Disable voice authorization for consequential actions
+in trusted backend code; transcripts and model interpretations cannot approve
+or dispatch. Retain authenticated click approval and its existing current
+permission, CSRF, exact digest, expiry, one-use, audit, and replay protections.
+
+**Implemented:** `PersonalAssistantService.approve_action_by_voice` fails
+closed. The authenticated HTTP voice-confirm route rejects before STT or
+dispatch. The dashboard no longer presents voice-confirm or Phase F UI.
+Conversational typed/voice chat does not create action previews; existing
+dedicated personal-assistant controls remain separate and unchanged.
+
+**Deferred:** Phase F UI integration, the four-person acoustic pilot, acoustic
+reliability research, and hands-free/voice-based action authorization are
+post-V1 and require separate owner approval. Reusable Phase F evaluation
+helpers/tests and a local UI source archive are retained, but the evaluation
+panel is not shipped. The previous voice-authorization acceptance remains
+failed/unpassed; other owner-reported M12-D/E acceptance evidence is preserved
+without reruns or relabeling.
+
+### M12-E General conversation and workspace knowledge modes (2026-12-09)
+
+**Confirmed:** General conversation is the dashboard default regardless of
+workspace selection. The workspace selector and conversation-mode selector are
+independent. Both typed and voice chat send an explicit `general` or `evidence`
+mode; voice mode adds persona behavior but does not select evidence retrieval.
+Backend clients that omit `mode` retain the existing workspace-sensitive
+default.
+
+**Implemented:** General chat with an active workspace checks current READ
+permission before using workspace-scoped conversation history and again before
+returning a response. Workspace knowledge mode retains existing document and
+approved-memory RAG, permission checks, citation validation, and no-evidence
+abstention. No automatic intent classifier or model was added.

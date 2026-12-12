@@ -1,11 +1,16 @@
-export function chatInputPlaceholder({ authenticated, workspaceId, language }) {
+export function chatInputPlaceholder({ authenticated, workspaceId, mode = "general", language }) {
   const locale = language === "ar" ? "ar" : "en";
   if (!authenticated) {
     return locale === "ar"
       ? "اربط هذا المتصفح لبدء دردشة محلية"
       : "Pair this browser to start a local chat";
   }
-  if (workspaceId) {
+  if (mode === "evidence" && !workspaceId) {
+    return locale === "ar"
+      ? "اختر مساحة عمل مصرحًا بها لأسئلة المعرفة"
+      : "Select an authorized workspace for knowledge questions";
+  }
+  if (workspaceId && mode === "evidence") {
     return locale === "ar"
       ? "اسأل عن أدلة مساحة العمل المحددة"
       : "Ask about evidence in the selected workspace";
@@ -13,6 +18,17 @@ export function chatInputPlaceholder({ authenticated, workspaceId, language }) {
   return locale === "ar"
     ? "اسأل جارفس سؤالًا عامًا"
     : "Ask Jarvis a general question";
+}
+
+export function conversationChatPayload({ message, mode, voiceMode = false }) {
+  if (mode !== "general" && mode !== "evidence") {
+    throw new TypeError("conversation chat mode must be general or evidence");
+  }
+  return {
+    message,
+    mode,
+    ...(voiceMode ? { voice_mode: true } : {}),
+  };
 }
 
 export function memoryProposalPayload({ content, userAuthored, workspaceId, evidenceRequestId, citationLabels }) {

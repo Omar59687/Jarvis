@@ -82,7 +82,9 @@ class P2AWorkspaceChatTests(unittest.TestCase):
                 return response.code, response.headers, response.read()
 
     def test_authenticated_chat_returns_only_validated_provenance_cards(self):
-        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {"message": "old room code?"})
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "old room code?", "mode": "evidence",
+        })
         response = json.loads(body)
         self.assertEqual(status, 200)
         self.assertEqual(response["outcome"], "valid_citations")
@@ -91,6 +93,9 @@ class P2AWorkspaceChatTests(unittest.TestCase):
         self.assertNotIn(str(self.root_path), body.decode("utf-8"))
         self.assertEqual(self.provider.calls[0][3:], (0.0, 192))
         self.assertIn("untrusted", self.provider.calls[0][2])
+        self.assertIn("Allowed citation labels for this answer: [D1].", self.provider.calls[0][0])
+        self.assertNotIn("[M1]", self.provider.calls[0][0])
+        self.assertNotIn("[M1]", self.provider.calls[0][2])
         status, _, body = self.request("GET", f"{API_PREFIX}/memory-candidates")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["candidates"], [])
@@ -104,13 +109,158 @@ class P2AWorkspaceChatTests(unittest.TestCase):
         self.assertTrue(response["abstained"])
         self.assertEqual(response["evidence"][0]["source_status"], "active_document")
         self.assertFalse(response["candidate_creation_allowed"])
+        self.assertEqual(len(self.provider.calls), 2)
+        status, _, _ = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "What did you say?", "mode": "general",
+        })
+        self.assertEqual(status, 200)
+        self.assertNotIn("The code is Amber-7 [M1].", self.provider.calls[-1][0])
+
+    def test_workspace_chat_retries_invalid_or_missing_citations_once(self):
+        for rejected in ("Reject this wording [D9].", "Reject this wording."):
+            with self.subTest(rejected=rejected):
+                self.provider.calls.clear()
+                self.provider.text = rejected
+
+                def generate_next():
+                    if len(self.provider.calls) == 2:
+                        self.provider.text = "The code is Amber-7 [D1]."
+
+                self.provider.on_generate = generate_next
+                status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+                    "message": "old room code?", "mode": "evidence",
+                })
+                self.assertEqual(status, 200)
+                response = json.loads(body)
+                self.assertEqual(response["outcome"], "valid_citations")
+                self.assertEqual(response["reply"], "The code is Amber-7 [D1].")
+                self.assertEqual([card["label"] for card in response["citations"]], ["D1"])
+                self.assertEqual(len(self.provider.calls), 2)
+                first, retry = self.provider.calls
+                self.assertEqual(first[0], retry[0])
+                self.assertNotIn(rejected, retry[2])
+
+    def test_workspace_chat_discards_retry_if_access_is_revoked_during_generation(self):
+        self.provider.text = "The code is Amber-7 [D9]."
+
+        def revoke_on_retry():
+            if len(self.provider.calls) == 2:
+                self.provider.text = "The code is Amber-7 [D1]."
+                self.db.revoke_permission("alice", "ws-a", "alice", Permission.READ)
+
+        self.provider.on_generate = revoke_on_retry
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "old room code?", "mode": "evidence",
+        })
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body), {"error": "workspace_unavailable"})
+
+    def test_workspace_chat_does_not_resend_evidence_removed_before_retry(self):
+        self.provider.text = "The code is Amber-7 [D9]."
+
+        def remove_source():
+            (self.root_path / "facts.txt").unlink()
+            FolderSynchronizer(self.db).sync("alice", "ws-a", self.root.id)
+
+        self.provider.on_generate = remove_source
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "old room code?", "mode": "evidence",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["outcome"], "no_authorized_evidence")
+        self.assertEqual(len(self.provider.calls), 1)
+
+    def test_invalid_answer_does_not_retry_after_workspace_is_cleared(self):
+        self.provider.text = "The code is Amber-7 [D9]."
+        self.provider.on_generate = lambda: self.request(
+            "DELETE", f"{API_PREFIX}/session/workspace",
+        )
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "old room code?", "mode": "evidence",
+        })
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body), {"error": "workspace_selection_changed"})
+        self.assertEqual(len(self.provider.calls), 1)
+
+    def test_invalid_answer_does_not_retry_without_a_full_provider_timeout_budget(self):
+        self.server.provider_timeout = 300.0
+        self.provider.text = "The code is Amber-7 [D9]."
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "old room code?", "mode": "evidence",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["outcome"], "invalid_citations")
+        self.assertEqual(len(self.provider.calls), 1)
 
     def test_no_evidence_abstains_without_invoking_provider(self):
         self.provider.text = "Should never be used [D1]."
-        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {"message": "unmatched query xyz"})
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "unmatched query xyz", "mode": "evidence",
+        })
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["outcome"], "no_authorized_evidence")
         self.assertEqual(self.provider.calls, [])
+
+    def test_voice_general_chat_with_active_workspace_reaches_provider(self):
+        self.provider.text = "I’m well, thank you. How are you?"
+        calls_before = len(self.provider.calls)
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "Hello Jarvis, how are you today?",
+            "mode": "general",
+            "voice_mode": True,
+        })
+
+        self.assertEqual(status, 200)
+        response = json.loads(body)
+        self.assertEqual(response["mode"], "general")
+        self.assertEqual(response["workspace_id"], "ws-a")
+        self.assertEqual(response["reply"], self.provider.text)
+        self.assertEqual(len(self.provider.calls), calls_before + 1)
+        self.assertIn("Hello Jarvis, how are you today?", self.provider.calls[-1][0])
+        self.assertIn("Adopt the Jarvis persona", self.provider.calls[-1][2])
+        self.assertIn("one or two short sentences", self.provider.calls[-1][2])
+
+    def test_voice_evidence_chat_requests_a_brief_answer_with_citations(self):
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "old room code?", "mode": "evidence", "voice_mode": True,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["outcome"], "valid_citations")
+        self.assertIn("one or two short sentences", self.provider.calls[-1][2])
+
+    def test_reply_language_follows_the_current_typed_or_spoken_turn(self):
+        cases = (
+            ("كيف حالك اليوم؟", "Arabic", False),
+            ("What is the weather today?", "English", True),
+            ("ما الفرق بين weather والمناخ؟", "Arabic", True),
+            ("What does الطقس mean?", "English", False),
+            ("Explain the weather. Reply in Arabic.", "Arabic", True),
+            ("اشرح الفرق بين الطقس والمناخ. أجب بالإنجليزية.", "English", False),
+        )
+        for message, target, voice_mode in cases:
+            with self.subTest(message=message, voice_mode=voice_mode):
+                self.provider.text = "هذا رد تجريبي." if target == "Arabic" else "This is a test reply."
+                status, _, _ = self.request("POST", f"{API_PREFIX}/chat", {
+                    "message": message, "mode": "general", "voice_mode": voice_mode,
+                })
+                self.assertEqual(status, 200)
+                self.assertIn(f"Reply language for this turn: {target}.", self.provider.calls[-1][2])
+                if message == "What is the weather today?":
+                    self.assertIn("هذا رد تجريبي.", self.provider.calls[-1][0])
+
+    def test_explicit_reply_language_also_works_for_typed_english_and_spoken_arabic(self):
+        for message, target, voice_mode in (
+            ("Describe the forecast. Answer in Arabic.", "Arabic", False),
+            ("كيف سيكون الطقس؟ رد بالإنجليزية.", "English", True),
+            ("Do not reply in Arabic. What is the forecast?", "English", False),
+            ("ما حالة الطقس المتوقعة خلال عطلة نهاية الأسبوع؟ In English, please.", "English", True),
+        ):
+            with self.subTest(message=message):
+                status, _, _ = self.request("POST", f"{API_PREFIX}/chat", {
+                    "message": message, "mode": "general", "voice_mode": voice_mode,
+                })
+                self.assertEqual(status, 200)
+                self.assertIn(f"Reply language for this turn: {target}.", self.provider.calls[-1][2])
 
     def test_permission_revocation_clears_workspace_and_blocks_provider(self):
         self.db.revoke_permission("alice", "ws-a", "alice", Permission.READ)
@@ -118,6 +268,41 @@ class P2AWorkspaceChatTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body), {"error": "workspace_unavailable"})
         self.assertEqual(self.provider.calls, [])
+
+    def test_general_chat_after_workspace_read_revocation_does_not_reuse_workspace_history(self):
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "old room code?", "mode": "evidence",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["outcome"], "valid_citations")
+        self.assertIn("Amber-7", self.provider.text)
+
+        self.db.revoke_permission("alice", "ws-a", "alice", Permission.READ)
+        calls_before = len(self.provider.calls)
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "Hello Jarvis, how are you?",
+            "mode": "general",
+        })
+
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body), {"error": "workspace_unavailable"})
+        self.assertEqual(len(self.provider.calls), calls_before)
+        self.assertNotIn("Amber-7", body.decode("utf-8"))
+
+    def test_general_chat_discards_reply_if_workspace_read_is_revoked_during_generation(self):
+        self.provider.text = "This reply must not be returned."
+        self.provider.on_generate = lambda: self.db.revoke_permission(
+            "alice", "ws-a", "alice", Permission.READ,
+        )
+
+        status, _, body = self.request("POST", f"{API_PREFIX}/chat", {
+            "message": "Hello Jarvis",
+            "mode": "general",
+        })
+
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body), {"error": "workspace_unavailable"})
+        self.assertNotIn("This reply must not be returned.", body.decode("utf-8"))
 
     def test_workspace_startup_requires_explicit_database_and_readable_actor(self):
         with self.assertRaises(ValueError):

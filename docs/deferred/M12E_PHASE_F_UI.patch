@@ -1,0 +1,331 @@
+diff --git a/prototypes/m03_b1/app.js b/prototypes/m03_b1/app.js
+index fd8f8f7..11d56e3 100644
+--- a/prototypes/m03_b1/app.js
++++ b/prototypes/m03_b1/app.js
+@@ -36,6 +36,11 @@ import {
+   voiceLanguageUnavailableError,
+   voiceStateLabel,
+ } from "/voice-ui-state.mjs";
++import {
++  buildVoiceEvaluationReport,
++  createVoiceEvaluationSample,
++  summarizeVoiceEvaluation,
++} from "/voice-evaluation.mjs";
+ import {
+   applyProactivityResponse,
+   beginProactivityLoad,
+@@ -80,6 +85,18 @@ const voiceTranscriptBox = $("#voice-transcript-box");
+ const voiceRecognizedText = $("#voice-recognized-text");
+ const voiceSpokenMeta = $("#voice-spoken-meta");
+ const voiceErrorLine = $("#voice-error-line");
++const voiceEvaluationPanel = $("#voice-evaluation-panel");
++const voiceEvaluationPartition = $("#voice-evaluation-partition");
++const voiceEvaluationKind = $("#voice-evaluation-kind");
++const voiceEvaluationDesign = $("#voice-evaluation-design");
++const voiceEvaluationExpected = $("#voice-evaluation-expected");
++const voiceEvaluationAudioConsent = $("#voice-evaluation-audio-consent");
++const voiceEvaluationTranscriptConsent = $("#voice-evaluation-transcript-consent");
++const voiceEvaluationSaveAudio = $("#voice-evaluation-save-audio");
++const voiceEvaluationExport = $("#voice-evaluation-export");
++const voiceEvaluationClear = $("#voice-evaluation-clear");
++const voiceEvaluationResults = $("#voice-evaluation-results");
++const voiceEvaluationStatus = $("#voice-evaluation-status");
+ const pairingDialog = $("#pairing-dialog");
+ const pairForm = $("#pair-form");
+ const pairCode = $("#pair-code");
+@@ -171,6 +188,11 @@ const personalActionCancel = $("#personal-action-cancel");
+ let personalBrowserInspection = null;
+ let personalPendingAction = null;
+ let voiceConfirmActionId = null;
++let voiceEvaluationDraft = null;
++let voiceEvaluationSamples = [];
++let voiceEvaluationWav = null;
++let voiceEvaluationMode = false;
++const MAX_VOICE_EVALUATION_SAMPLES = 128;
+ const engineeringForm = $("#engineering-form");
+ const engineeringObjective = $("#engineering-objective");
+ const engineeringModel = $("#engineering-model");
+@@ -2562,6 +2584,12 @@ function teardownVoiceForSessionEnd() {
+   releaseMicrophone();
+   voiceCapturedChunks = [];
+   stopVoicePlayback({ revokeAudio: true });
++  voiceEvaluationDraft = null;
++  voiceEvaluationSamples = [];
++  voiceEvaluationWav = null;
++  if (voiceEvaluationAudioConsent) voiceEvaluationAudioConsent.checked = false;
++  if (voiceEvaluationTranscriptConsent) voiceEvaluationTranscriptConsent.checked = false;
++  renderVoiceEvaluation();
+   voiceState = resetVoiceStateForSessionEnd(voiceState);
+   renderVoiceUI();
+ }
+@@ -2647,6 +2675,94 @@ function renderVoiceUI() {
+   updatePersonalBrowserControls();
+ }
+ 
++function isVoiceEvaluationMode() {
++  return voiceEvaluationMode;
++}
++
++function renderVoiceEvaluation() {
++  if (!voiceEvaluationPanel) return;
++  const consentAudio = voiceEvaluationAudioConsent?.checked === true;
++  voiceEvaluationSaveAudio.disabled = !consentAudio || !voiceEvaluationWav;
++  voiceEvaluationExport.disabled = !voiceEvaluationSamples.length;
++  voiceEvaluationResults.textContent = JSON.stringify(
++    summarizeVoiceEvaluation(voiceEvaluationSamples),
++    null,
++    2,
++  );
++}
++
++function recordVoiceEvaluation({ draft, transcript = "", failureCategory = null,
++  latencyMs = null, resources = {}, wavBytes = null }) {
++  const sample = createVoiceEvaluationSample({
++    partition: draft.partition,
++    kind: draft.kind,
++    designId: draft.designId,
++    expected: draft.expected,
++    transcript,
++    failureCategory,
++    latencyMs,
++    resources,
++  });
++  voiceEvaluationSamples.push(sample);
++  voiceEvaluationWav = draft.saveAudio && voiceEvaluationAudioConsent.checked && wavBytes
++    ? new Uint8Array(wavBytes)
++    : null;
++  const resultText = sample.outcome === "exact_match"
++    ? "Exact phrase match."
++    : sample.outcome === "mismatch"
++      ? "Phrase mismatch."
++      : sample.outcome === "false_accept"
++        ? "NEGATIVE SAMPLE FALSE ACCEPT."
++        : sample.outcome === "rejected"
++          ? "Negative sample rejected."
++          : `Transcription failure: ${sample.outcome}.`;
++  voiceEvaluationStatus.textContent = `${draft.partition} ┬╖ ${draft.kind} ┬╖ ${resultText}`;
++  renderVoiceEvaluation();
++}
++
++function saveVoiceEvaluationBlob(blob, filename) {
++  const url = URL.createObjectURL(blob);
++  const anchor = document.createElement("a");
++  anchor.href = url;
++  anchor.download = filename;
++  anchor.click();
++  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
++}
++
++function downloadVoiceEvaluationAudio() {
++  if (!voiceEvaluationWav || !voiceEvaluationAudioConsent.checked) return;
++  const index = voiceEvaluationSamples.length;
++  const partition = voiceEvaluationSamples[index - 1]?.partition || "sample";
++  saveVoiceEvaluationBlob(
++    new Blob([voiceEvaluationWav], { type: "audio/wav" }),
++    `jarvis-voice-${partition}-${index}.wav`,
++  );
++  voiceEvaluationWav = null;
++  voiceEvaluationStatus.textContent = "WAV downloaded locally. Move it only to the consented development or held-out set.";
++  renderVoiceEvaluation();
++}
++
++function exportVoiceEvaluationReport() {
++  if (!voiceEvaluationSamples.length) return;
++  const report = buildVoiceEvaluationReport(voiceEvaluationSamples, {
++    includeTranscripts: voiceEvaluationTranscriptConsent.checked,
++  });
++  saveVoiceEvaluationBlob(
++    new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }),
++    `jarvis-voice-evaluation-${Date.now()}.json`,
++  );
++}
++
++function clearVoiceEvaluation() {
++  voiceEvaluationSamples = [];
++  voiceEvaluationWav = null;
++  voiceEvaluationDraft = null;
++  voiceEvaluationAudioConsent.checked = false;
++  voiceEvaluationTranscriptConsent.checked = false;
++  voiceEvaluationStatus.textContent = "In-memory evaluation results cleared.";
++  renderVoiceEvaluation();
++}
++
+ async function loadVoiceStatus() {
+   if (!authenticated) {
+     teardownVoiceForSessionEnd();
+@@ -2695,7 +2811,39 @@ async function handlePushToTalkClick() {
+   if (!canStartPushToTalk(voiceState, { authenticated, sending, workspaceServiceUnavailable })) {
+     return;
+   }
++  if (isVoiceEvaluationMode()) {
++    if (voiceEvaluationSamples.length >= MAX_VOICE_EVALUATION_SAMPLES) {
++      voiceEvaluationStatus.textContent = "This evaluation session has reached its 128-sample limit. Export or clear the results before continuing.";
++      return;
++    }
++    if (voiceConfirmActionId) {
++      voiceEvaluationStatus.textContent = "Close evaluation mode before voice-confirming an action.";
++      return;
++    }
++    const expected = voiceEvaluationExpected.value.trim();
++    const designId = voiceEvaluationDesign.value.trim();
++    if (!/[A-Za-z0-9]/i.test(expected) || !/^[A-Za-z0-9_-]{1,64}$/.test(designId)
++        || !voiceEvaluationKind.value || !voiceEvaluationPartition.value) {
++      voiceEvaluationStatus.textContent = "Enter an expected phrase, a simple design ID, a sample set, and a test type.";
++      return;
++    }
++    voiceEvaluationDraft = {
++      partition: voiceEvaluationPartition.value,
++      kind: voiceEvaluationKind.value,
++      designId,
++      expected,
++      saveAudio: voiceEvaluationAudioConsent.checked,
++    };
++  }
+   await startVoiceListening();
++  if (voiceEvaluationDraft && voiceState.status === "error") {
++    recordVoiceEvaluation({
++      draft: voiceEvaluationDraft,
++      failureCategory: voiceState.errorCode || "mic_unavailable",
++      latencyMs: 0,
++    });
++    voiceEvaluationDraft = null;
++  }
+ }
+ 
+ async function startVoiceListening() {
+@@ -2809,6 +2957,8 @@ async function stopListeningAndTranscribe() {
+   const generation = voiceState.generation;
+   const sessionToken = csrfToken;
+   const workspaceId = activeWorkspaceId;
++  const evaluationDraft = voiceEvaluationDraft;
++  const evaluationMode = evaluationDraft !== null;
+ 
+   let encoded;
+   try {
+@@ -2831,9 +2981,12 @@ async function stopListeningAndTranscribe() {
+   const controller = new AbortController();
+   voiceAbortController = controller;
+   const timeout = setTimeout(() => controller.abort(), 90000);
+-  const confirmActionId = voiceConfirmActionId;
++  const requestStarted = performance.now();
++  const confirmActionId = evaluationMode ? null : voiceConfirmActionId;
+   try {
+-    const target = confirmActionId
++    const target = evaluationMode
++      ? "/api/v1/voice/transcribe"
++      : confirmActionId
+       ? `/api/v1/personal/actions/${encodeURIComponent(confirmActionId)}/voice-confirm`
+       : "/api/v1/voice/transcribe";
+     const response = await fetch(target, {
+@@ -2845,6 +2998,7 @@ async function stopListeningAndTranscribe() {
+         "Content-Type": "audio/wav",
+         "X-Jarvis-CSRF": csrfToken,
+         "X-Jarvis-Voice-Language": "auto",
++        ...(evaluationMode ? { "X-Jarvis-Voice-Evaluation": "1" } : {}),
+       },
+       body: encoded.wavBytes,
+     });
+@@ -2855,12 +3009,40 @@ async function stopListeningAndTranscribe() {
+       return;
+     }
+     if (!response.ok) {
++      if (evaluationMode) {
++        recordVoiceEvaluation({
++          draft: evaluationDraft,
++          failureCategory: value.error || "transcription_failed",
++          latencyMs: performance.now() - requestStarted,
++          wavBytes: encoded.wavBytes,
++        });
++        return;
++      }
+       voiceState = transitionVoiceState(voiceState, "error", {
+         errorCode: value.error || "transcription_failed",
+       });
+       renderVoiceUI();
+       return;
+     }
++    if (evaluationMode) {
++      const transcript = typeof value.text === "string" ? value.text.trim() : "";
++      const measurements = value.evaluation?.resources || {};
++      recordVoiceEvaluation({
++        draft: evaluationDraft,
++        transcript,
++        failureCategory: transcript ? null : "empty_transcript",
++        latencyMs: typeof value.evaluation?.transcription_ms === "number"
++          ? value.evaluation.transcription_ms
++          : performance.now() - requestStarted,
++        resources: {
++          ramUsedBytes: measurements.max_ram_used_bytes,
++          vramUsedBytes: measurements.max_vram_used_bytes,
++        },
++        wavBytes: encoded.wavBytes,
++      });
++      voiceEvaluationDraft = null;
++      return;
++    }
+     if (confirmActionId) {
+       if (value.confirmed_by_voice !== true) {
+         voiceState = transitionVoiceState(voiceState, "error", { errorCode: "default" });
+@@ -2893,6 +3075,18 @@ async function stopListeningAndTranscribe() {
+       voiceSessionToken: sessionToken, voiceWorkspaceId: workspaceId });
+   } catch (error) {
+     if (!isVoiceOperationCurrent(generation, sessionToken, workspaceId)) return;
++    if (evaluationMode) {
++      recordVoiceEvaluation({
++        draft: evaluationDraft,
++        failureCategory: error?.name === "AbortError"
++          ? "transcription_timeout"
++          : "transcription_failed",
++        latencyMs: performance.now() - requestStarted,
++        wavBytes: encoded.wavBytes,
++      });
++      voiceEvaluationDraft = null;
++      return;
++    }
+     voiceState = transitionVoiceState(voiceState, "error", {
+       errorCode: error?.name === "AbortError" ? "transcription_timeout" : "transcription_failed",
+     });
+@@ -2900,6 +3094,7 @@ async function stopListeningAndTranscribe() {
+   } finally {
+     clearTimeout(timeout);
+     if (voiceAbortController === controller) voiceAbortController = null;
++    if (evaluationMode) voiceEvaluationDraft = null;
+   }
+ }
+ 
+@@ -4236,6 +4431,10 @@ personalActionConfirm.addEventListener("click", async () => {
+ 
+ personalActionVoiceConfirm.addEventListener("click", async () => {
+   if (!personalPendingAction || !authenticated || !csrfToken || !voiceState.sttConfigured) return;
++  if (isVoiceEvaluationMode()) {
++    voiceEvaluationStatus.textContent = "Close evaluation mode before voice-confirming an action.";
++    return;
++  }
+   voiceConfirmActionId = personalPendingAction.id;
+   personalActionConfirm.disabled = true;
+   personalActionCancel.disabled = true;
+@@ -4899,6 +5098,24 @@ search.addEventListener("input", updateSearch);
+ pairForm.addEventListener("submit", pairBrowser);
+ chatForm.addEventListener("submit", sendChat);
+ voicePttButton.addEventListener("click", () => { handlePushToTalkClick(); });
++voiceEvaluationPanel.parentElement.addEventListener("toggle", () => {
++  if (voiceEvaluationPanel.parentElement.open && (voiceConfirmActionId
++      || ["requesting_permission", "listening", "transcribing"].includes(voiceState.status))) {
++    voiceEvaluationPanel.parentElement.open = false;
++    voiceEvaluationStatus.textContent = "Stop the current voice operation before opening evaluation mode.";
++    return;
++  }
++  voiceEvaluationMode = voiceEvaluationPanel.parentElement.open;
++  renderVoiceEvaluation();
++});
++voiceEvaluationAudioConsent.addEventListener("change", () => {
++  if (!voiceEvaluationAudioConsent.checked) voiceEvaluationWav = null;
++  renderVoiceEvaluation();
++});
++voiceEvaluationTranscriptConsent.addEventListener("change", renderVoiceEvaluation);
++voiceEvaluationSaveAudio.addEventListener("click", downloadVoiceEvaluationAudio);
++voiceEvaluationExport.addEventListener("click", exportVoiceEvaluationReport);
++voiceEvaluationClear.addEventListener("click", clearVoiceEvaluation);
+ voicePlayButton.addEventListener("click", () => { playSpokenReply(); });
+ voiceStopButton.addEventListener("click", () => { interruptVoice({ clearReply: false }); });
+ voiceMuteButton.addEventListener("click", () => {

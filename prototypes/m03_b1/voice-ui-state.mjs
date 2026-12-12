@@ -13,7 +13,8 @@ export const DEFAULT_MAX_AUDIO_SECONDS = 30;
 export const MIN_AUDIO_SECONDS = 0.1;
 export const TARGET_SAMPLE_RATE = 16000;
 
-const ARABIC_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/;
+const ARABIC_LETTER_RE = /(?=\p{Letter})\p{Script=Arabic}/gu;
+const LATIN_LETTER_RE = /(?=\p{Letter})\p{Script=Latin}/gu;
 
 const STATE_LABELS = Object.freeze({
   stopped: ["Stopped · Push to talk", "متوقف · اضغط للتحدث"],
@@ -250,7 +251,11 @@ export function voiceErrorMessage(code, language = "en") {
 }
 
 export function detectReplyLanguage(text, fallbackLanguage = "en") {
-  if (typeof text === "string" && ARABIC_CHAR_RE.test(text)) return "ar";
+  if (typeof text === "string") {
+    const arabic = text.match(ARABIC_LETTER_RE)?.length ?? 0;
+    const latin = text.match(LATIN_LETTER_RE)?.length ?? 0;
+    if (arabic !== latin) return arabic > latin ? "ar" : "en";
+  }
   return fallbackLanguage === "ar" ? "ar" : "en";
 }
 

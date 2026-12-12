@@ -230,7 +230,10 @@ M12-E extends schema v24 with v25 action expiry, v26 one-use voice challenge
 hashes, v27 notification deduplication, and v28 ephemeral browser fill values.
 `PersonalActionDispatcher` routes
 only fixed approved app/UI/Playwright/file adapters following exact digest
-preview and click or audio confirmation. `PlaywrightBrowserAdapter` launches a
+preview and authenticated click confirmation. Voice-based action authorization
+is disabled at both the trusted HTTP and personal-assistant interfaces for V1;
+ordinary voice transcripts remain conversational input only.
+`PlaywrightBrowserAdapter` launches a
 fresh headless Chromium context on demand, uses M12-D principal/workspace origin
 grants, DNS pinning, same-origin request/WebSocket filters, and always closes
 the context/browser. Approved-root file operations are bounded text writes,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import json
 import math
 from pathlib import Path
@@ -104,6 +105,8 @@ class PersonaAndSanitizationTests(unittest.TestCase):
 
         voice_prompt = resolve_chat_system_prompt(base, persona="default", voice_mode=True)
         self.assertIn("British-butler", voice_prompt)
+        self.assertIn("misheard name", voice_prompt)
+        self.assertIn("unnecessary introductions", voice_prompt)
 
     def test_invalid_persona_rejected(self) -> None:
         with self.assertRaises(VoiceConfigurationError):
@@ -115,6 +118,10 @@ class PersonaAndSanitizationTests(unittest.TestCase):
         self.assertEqual(detect_voice_language("Hello", "ar"), "ar")
         self.assertEqual(sanitize_transcript_text("  Hello\x07\x00  world \n "), "Hello world")
         self.assertEqual(sanitize_speech_text("Answer [D1] and [M2] here."), "Answer and here.")
+        self.assertEqual(
+            sanitize_speech_text("## **Summary**\n- Open [settings](https://example.test) [D1].\n- Choose `Audio`."),
+            "Summary. Open settings. Choose Audio.",
+        )
         with self.assertRaises(VoiceSynthesisError):
             sanitize_speech_text("   ")
         with self.assertRaises(VoiceSynthesisError):
@@ -374,10 +381,12 @@ class LocalTTSAdaptersTests(unittest.TestCase):
 
             process = KilledProcess()
             adapter = PiperTTSAdapter(exe, {"ar": model}, timeout=1)
-            with patch("jarvis_core.voice.subprocess.Popen", return_value=process), \
+            with patch.dict(os.environ, {"PYTHONIOENCODING": "cp1252"}), \
+                    patch("jarvis_core.voice.subprocess.Popen", return_value=process) as launch, \
                     patch("jarvis_core.voice.threading.Timer", ImmediateTimer):
                 with self.assertRaises(VoiceTimeoutError):
                     adapter.synthesize("مرحبا، كيف حالك؟", language="ar")
+            self.assertEqual(launch.call_args.kwargs["env"]["PYTHONIOENCODING"], "utf-8")
 
     def test_build_voice_service_options_fail_closed(self) -> None:
         with self.assertRaises(VoiceConfigurationError):

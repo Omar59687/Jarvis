@@ -1,0 +1,36 @@
+<!-- Deferred Phase F panel source. Not included in the shipped dashboard. -->
+<details class="voice-evaluation">
+  <summary id="voice-evaluation-toggle">Local voice reliability evaluation</summary>
+  <div id="voice-evaluation-panel" class="voice-evaluation-panel">
+    <p class="hint">Evaluation only: this transcribes a recording and never previews, approves, or applies an action. Results stay in this page's memory unless you explicitly export them.</p>
+    <label for="voice-evaluation-partition">Sample set</label>
+    <select id="voice-evaluation-partition">
+      <option value="development">Development</option>
+      <option value="held_out">Held out</option>
+    </select>
+    <label for="voice-evaluation-kind">Test type</label>
+    <select id="voice-evaluation-kind">
+      <option value="positive">Positive: speak the expected phrase</option>
+      <option value="negative">Negative: do not speak the expected phrase</option>
+    </select>
+    <label for="voice-evaluation-design">Challenge design ID</label>
+    <input id="voice-evaluation-design" type="text" value="current" maxlength="64" pattern="[A-Za-z0-9_-]+" autocomplete="off">
+    <label for="voice-evaluation-expected">Expected phrase</label>
+    <input id="voice-evaluation-expected" type="text" maxlength="256" autocomplete="off">
+    <label>
+      <input id="voice-evaluation-audio-consent" type="checkbox">
+      I consent to temporarily retain this sample in page memory so I can explicitly save the WAV locally.
+    </label>
+    <label>
+      <input id="voice-evaluation-transcript-consent" type="checkbox">
+      I consent to include transcripts in the exported local report.
+    </label>
+    <div class="voice-controls">
+      <button id="voice-evaluation-save-audio" type="button" class="small-action" disabled>Save latest WAV</button>
+      <button id="voice-evaluation-export" type="button" class="small-action" disabled>Export aggregate report</button>
+      <button id="voice-evaluation-clear" type="button" class="small-action">Clear in-memory results</button>
+    </div>
+    <p id="voice-evaluation-status" class="hint" role="status" aria-live="polite"></p>
+    <pre id="voice-evaluation-results" class="hint" aria-live="polite"></pre>
+  </div>
+</details>

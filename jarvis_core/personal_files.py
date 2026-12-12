@@ -134,8 +134,10 @@ class ApprovedFolderMutationAdapter:
         if operation not in _OPERATIONS or not isinstance(path, str):
             raise PersonalFolderError("personal_file_request_invalid")
         _, target, safe = self._target(actor_id, workspace_id, root_id, path)
-        before_content, before_sha = self._read_text(target) if target.exists() else (None, None)
         before_exists = target.exists()
+        before_content, before_sha = None, None
+        if before_exists and operation in {"write", "delete"}:
+            before_content, before_sha = self._read_text(target)
         after_content = None
         if operation == "write":
             after_content = value.get("content")
@@ -190,28 +192,6 @@ class ApprovedFolderMutationAdapter:
         expected, _ = self.prepare(actor_id, workspace_id, value)
         if expected != request:
             raise PersonalFolderError("personal_file_changed_since_preview")
-
-    def validate_request(self, actor_id: str, workspace_id: str,
-                         request: dict[str, Any]) -> None:
-        if (not isinstance(request, dict)
-                or set(request) != {"root_id", "relative_path", "operation", "before_exists",
-                                    "before_sha256", "before_content", "after_content"}):
-            raise PersonalFolderError("personal_file_request_invalid")
-        _, target, _ = self._target(
-            actor_id, workspace_id, request["root_id"], request["relative_path"],
-        )
-        current_content, current_sha = self._read_text(target) if target.exists() else (None, None)
-        if (target.exists() != request["before_exists"]
-                or current_sha != request["before_sha256"]
-                or current_content != request["before_content"]):
-            raise PersonalFolderError("personal_file_changed_since_preview")
-        # Re-apply all operation/content validation to reject forged previews.
-        expected, _ = self.prepare(actor_id, workspace_id, {
-            "root_id": request["root_id"], "relative_path": request["relative_path"],
-            "operation": request["operation"], "content": request["after_content"],
-        })
-        if expected != request:
-            raise PersonalFolderError("personal_file_preview_invalid")
 
     def apply(
         self, actor_id: str, workspace_id: str, request: dict[str, Any], *,
