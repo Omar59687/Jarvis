@@ -24,7 +24,7 @@
         <select id="workspace-select" class="workspace-select" disabled aria-label="Select an authorized workspace" data-en-aria-label="Select an authorized workspace" data-ar-aria-label="اختر مساحة عمل مصرحًا بها">
           <option value="" data-en="Pair browser to load workspaces" data-ar="اربط المتصفح لتحميل مساحات العمل">Pair browser to load workspaces</option>
         </select>
-        <p id="workspace-state" class="hint" role="status" aria-live="polite" data-en="No workspace selected · general chat only" data-ar="لم تُحدد مساحة · دردشة عامة فقط">No workspace selected · general chat only</p>
+        <p id="workspace-state" class="hint" role="status" aria-live="polite" data-en="No workspace selected · general conversation" data-ar="لم تُحدد مساحة · محادثة عامة">No workspace selected · general conversation</p>
       </div>
 
       <section class="developer-panel" aria-labelledby="developer-heading">
@@ -381,6 +381,112 @@
         <p id="proactivity-status" class="proactivity-status" role="status" aria-live="polite" data-en="Off by default. Select a workspace and explicitly enable suggestions." data-ar="متوقفة افتراضيًا. اختر مساحة عمل وفعّل الاقتراحات صراحةً.">Off by default. Select a workspace and explicitly enable suggestions.</p>
         <div id="proactivity-suggestions" class="proactivity-suggestions" aria-live="polite"></div>
       </section>
+      <section id="personal-assistant-panel" class="proactivity-panel" aria-labelledby="personal-assistant-heading">
+        <div class="memory-heading">
+          <span class="eyebrow" id="personal-assistant-heading" data-en="PERSONAL ASSISTANT" data-ar="المساعد الشخصي">PERSONAL ASSISTANT</span>
+        </div>
+        <form id="personal-task-form">
+          <label class="proactivity-field"><span data-en="Task or reminder" data-ar="مهمة أو تذكير">Task or reminder</span>
+            <input id="personal-task-title" maxlength="200" required autocomplete="off">
+          </label>
+          <label class="proactivity-field"><span data-en="Reminder time (optional)" data-ar="موعد التذكير (اختياري)">Reminder time (optional)</span>
+            <input id="personal-task-due" type="datetime-local">
+          </label>
+          <button class="small-action" type="submit" data-en="Add" data-ar="إضافة">Add</button>
+        </form>
+        <div class="proactivity-controls">
+          <button id="personal-reminder-notifications" class="small-action" type="button" data-en="Enable reminder notifications" data-ar="تفعيل إشعارات التذكير">Enable reminder notifications</button>
+        </div>
+        <p id="personal-assistant-status" role="status" aria-live="polite"></p>
+        <div id="personal-assistant-tasks" aria-live="polite"></div>
+        <div id="personal-assistant-reminders" aria-live="polite"></div>
+        <div class="personal-browser-controls">
+          <h3 data-en="Authorized browser workflow" data-ar="سير عمل المتصفح المصرح">Authorized browser workflow</h3>
+          <p data-en="Use only a previously approved M12-D HTTPS origin. Page content is untrusted; each action must be reviewed and confirmed." data-ar="استخدم فقط نطاق HTTPS معتمدًا مسبقًا عبر M12-D. محتوى الصفحة غير موثوق؛ راجع كل إجراء وأكّده.">Use only a previously approved M12-D HTTPS origin. Page content is untrusted; each action must be reviewed and confirmed.</p>
+          <label><span data-en="Approved origin" data-ar="النطاق المعتمد">Approved origin</span>
+            <input id="personal-browser-origin" maxlength="255" placeholder="https://example.com">
+          </label>
+          <label><span data-en="Page URL" data-ar="عنوان الصفحة">Page URL</span>
+            <input id="personal-browser-url" maxlength="2048" type="url">
+          </label>
+          <label class="proactivity-field">
+            <input id="personal-browser-authorized" type="checkbox">
+            <span data-en="I own or am authorized to use this origin" data-ar="أملك هذا النطاق أو لدي تصريح باستخدامه">I own or am authorized to use this origin</span>
+          </label>
+          <button id="personal-browser-inspect" class="small-action" type="button" disabled data-en="Inspect isolated page" data-ar="فحص الصفحة المعزولة">Inspect isolated page</button>
+          <pre id="personal-browser-snapshot" aria-label="Untrusted page snapshot" data-en-aria-label="Untrusted page snapshot" data-ar-aria-label="لقطة صفحة غير موثوقة"></pre>
+          <div class="proactivity-controls">
+            <label><span data-en="Control role" data-ar="نوع عنصر التحكم">Control role</span>
+              <select id="personal-browser-role" class="workspace-select">
+                <option value="button">button</option><option value="link">link</option>
+                <option value="textbox">textbox</option><option value="searchbox">searchbox</option>
+                <option value="checkbox">checkbox</option><option value="radio">radio</option>
+                <option value="combobox">combobox</option><option value="menuitem">menuitem</option>
+                <option value="tab">tab</option>
+              </select>
+            </label>
+            <label><span data-en="Action" data-ar="الإجراء">Action</span>
+              <select id="personal-browser-action" class="workspace-select">
+                <option value="click">click</option><option value="fill">fill</option>
+                <option value="check">check</option><option value="uncheck">uncheck</option>
+                <option value="select">select</option><option value="press">press</option>
+              </select>
+            </label>
+            <label><span data-en="Exact accessible name" data-ar="الاسم الميسر المطابق">Exact accessible name</span>
+              <input id="personal-browser-name" maxlength="500">
+            </label>
+            <label><span id="personal-browser-value-label" data-en="Value or allowed key" data-ar="قيمة أو مفتاح مسموح">Value or allowed key</span>
+              <input id="personal-browser-value" maxlength="500" autocomplete="off">
+            </label>
+          <button id="personal-browser-preview" class="small-action" type="button" disabled data-en="Preview action" data-ar="معاينة الإجراء">Preview action</button>
+          </div>
+          <h3 data-en="Approved-folder file changes" data-ar="تغييرات الملفات في المجلدات المعتمدة">Approved-folder file changes</h3>
+          <label><span data-en="Approved folder" data-ar="المجلد المعتمد">Approved folder</span>
+            <select id="personal-file-root" class="workspace-select"></select>
+          </label>
+          <label><span data-en="Relative path" data-ar="المسار النسبي">Relative path</span>
+            <input id="personal-file-path" maxlength="500">
+          </label>
+          <label><span data-en="Operation" data-ar="العملية">Operation</span>
+            <select id="personal-file-operation" class="workspace-select">
+              <option value="write">write</option><option value="delete">delete</option>
+              <option value="mkdir">mkdir</option><option value="rmdir">rmdir (empty folder only)</option>
+            </select>
+          </label>
+          <label><span data-en="UTF-8 file contents (max 2 KiB)" data-ar="محتوى UTF-8 (حد أقصى 2 كيلوبايت)">UTF-8 file contents (max 2 KiB)</span>
+            <textarea id="personal-file-content" maxlength="2048"></textarea>
+          </label>
+          <button id="personal-file-preview" class="small-action" type="button" disabled data-en="Preview file change" data-ar="معاينة تغيير الملف">Preview file change</button>
+        <div class="proactivity-controls">
+            <button id="personal-file-recovery-refresh" class="small-action" type="button" disabled data-en="Check interrupted changes" data-ar="فحص التغييرات المنقطعة">Check interrupted changes</button>
+          </div>
+          <div id="personal-file-recoveries" aria-live="polite"></div>
+          <h3 data-en="Personal workflow proposal" data-ar="مقترح سير عمل شخصي">Personal workflow proposal</h3>
+          <label><span data-en="Workflow goal" data-ar="هدف سير العمل">Workflow goal</span>
+            <input id="personal-workflow-goal" maxlength="4000">
+          </label>
+          <button id="personal-workflow-plan" class="small-action" type="button" disabled data-en="Create reviewable plan" data-ar="إنشاء خطة للمراجعة">Create reviewable plan</button>
+          <pre id="personal-workflow-result" aria-live="polite"></pre>
+          <h3 data-en="Authorized applications" data-ar="التطبيقات المصرح بها">Authorized applications</h3>
+          <label><span data-en="Application" data-ar="التطبيق">Application</span>
+            <select id="personal-app-id" class="workspace-select"></select>
+          </label>
+          <label><span data-en="Lifecycle action" data-ar="إجراء دورة الحياة">Lifecycle action</span>
+            <select id="personal-app-operation" class="workspace-select">
+              <option value="launch">launch</option><option value="close">close</option>
+            </select>
+          </label>
+          <label><span data-en="Running process" data-ar="العملية قيد التشغيل">Running process</span>
+            <select id="personal-app-process" class="workspace-select"></select>
+          </label>
+          <button id="personal-app-preview" class="small-action" type="button" disabled data-en="Preview application action" data-ar="معاينة إجراء التطبيق">Preview application action</button>
+          <pre id="personal-action-review" aria-label="Action review" data-en-aria-label="Action review" data-ar-aria-label="مراجعة الإجراء"></pre>
+          <div class="proactivity-controls">
+            <button id="personal-action-confirm" class="small-action" type="button" disabled data-en="Confirm action" data-ar="تأكيد الإجراء">Confirm action</button>
+            <button id="personal-action-cancel" class="small-action reject-action" type="button" disabled data-en="Cancel preview" data-ar="إلغاء المعاينة">Cancel preview</button>
+          </div>
+        </div>
+      </section>
       <section id="external-delegation-panel" class="proactivity-panel" aria-labelledby="external-delegation-heading">
         <div class="memory-heading">
           <span class="eyebrow" id="external-delegation-heading" data-en="EXTERNAL AGENT DELEGATION (M12-B)" data-ar="تفويض الوكلاء الخارجيين (M12-B)">EXTERNAL AGENT DELEGATION (M12-B)</span>
@@ -467,6 +573,11 @@
         <span id="chat-state" class="unavailable-note chat-state" data-state="checking" role="status" aria-live="polite"><i></i><span data-en="Checking local session…" data-ar="جارٍ التحقق من الجلسة المحلية…">Checking local session…</span></span>
       </div>
       <form id="chat-form" class="chat-form" aria-label="Chat message" data-en-aria-label="Chat message" data-ar-aria-label="رسالة الدردشة">
+        <label class="sr-only" for="chat-mode" data-en="Conversation mode" data-ar="وضع المحادثة">Conversation mode</label>
+        <select id="chat-mode" class="chat-mode-select" disabled aria-label="Conversation mode" data-en-aria-label="Conversation mode" data-ar-aria-label="وضع المحادثة">
+          <option value="general" selected data-en="General conversation" data-ar="محادثة عامة">General conversation</option>
+          <option value="evidence" data-en="Workspace knowledge" data-ar="معرفة مساحة العمل">Workspace knowledge</option>
+        </select>
         <input id="chat-input" type="text" maxlength="1000" autocomplete="off" disabled aria-label="Message Jarvis" data-en-aria-label="Message Jarvis" data-ar-aria-label="أرسل رسالة إلى جارفس" data-en-placeholder="Pair this browser to start a local chat" data-ar-placeholder="اربط هذا المتصفح لبدء دردشة محلية" placeholder="Pair this browser to start a local chat">
         <button id="voice-ptt" class="voice-ptt-button" type="button" disabled aria-pressed="false" aria-label="Push to talk" data-en-aria-label="Push to talk" data-ar-aria-label="اضغط للتحدث"><span aria-hidden="true">🎙</span><span id="voice-ptt-label" data-en="Talk" data-ar="تحدث">Talk</span></button>
         <button id="chat-send" type="submit" disabled><span data-en="Send" data-ar="إرسال">Send</span></button>
@@ -480,7 +591,7 @@
         <p class="eyebrow pair-eyebrow" data-en="LOCAL SESSION PAIRING" data-ar="ربط الجلسة المحلية">LOCAL SESSION PAIRING</p>
         <h2 id="pair-title" data-en="Connect this browser" data-ar="اربط هذا المتصفح">Connect this browser</h2>
         <p data-en="Enter the one-time code shown in the trusted PowerShell window. It expires after 5 minutes, works once per server launch, and is never saved in this page. Restart the service to pair a new browser later." data-ar="أدخل الرمز لمرة واحدة الظاهر في نافذة PowerShell الموثوقة. تنتهي صلاحيته بعد 5 دقائق ويُستخدم مرة واحدة لكل تشغيل للخدمة ولا تحفظه هذه الصفحة. أعد تشغيل الخدمة لربط متصفح جديد لاحقًا.">Enter the one-time code shown in the trusted PowerShell window. It expires after 5 minutes, works once per server launch, and is never saved in this page. Restart the service to pair a new browser later.</p>
-        <p data-en="With no workspace selected, chat is general conversation. Selecting an authorized workspace enables document and approved-memory evidence. No tools or external actions are available." data-ar="عند عدم تحديد مساحة، تكون الدردشة عامة. يتيح اختيار مساحة مصرح بها استخدام أدلة المستندات والذكريات المعتمدة. لا تتوفر أدوات أو إجراءات خارجية.">With no workspace selected, chat is general conversation. Selecting an authorized workspace enables document and approved-memory evidence. No tools or external actions are available.</p>
+        <p data-en="Choose General conversation for ordinary chat, or Workspace knowledge to search the selected authorized workspace. No tools or external actions are available." data-ar="اختر المحادثة العامة للدردشة العادية، أو معرفة مساحة العمل للبحث في مساحة العمل المصرح بها المحددة. لا تتوفر أدوات أو إجراءات خارجية.">Choose General conversation for ordinary chat, or Workspace knowledge to search the selected authorized workspace. No tools or external actions are available.</p>
         <form id="pair-form">
           <label for="pair-code" data-en="One-time pairing code" data-ar="رمز الربط لمرة واحدة">One-time pairing code</label>
           <input id="pair-code" type="password" autocomplete="one-time-code" spellcheck="false" required maxlength="128" dir="ltr">

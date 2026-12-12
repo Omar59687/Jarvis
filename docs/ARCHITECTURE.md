@@ -223,3 +223,23 @@ only adds registered-repository analysis and approved-skill listing; M13 still
 owns the complete frontend redesign. No third-party runtime dependency is
 introduced. See [M12-D Advanced Intelligence](M12D_ADVANCED_INTELLIGENCE.md)
 for exact limits, acceptance evidence, and deferred real acceptance.
+
+## 15. M12-E Personal Assistant Foundation
+
+M12-E extends schema v24 with v25 action expiry, v26 one-use voice challenge
+hashes, v27 notification deduplication, and v28 ephemeral browser fill values.
+`PersonalActionDispatcher` routes
+only fixed approved app/UI/Playwright/file adapters following exact digest
+preview and authenticated click confirmation. Voice-based action authorization
+is disabled at both the trusted HTTP and personal-assistant interfaces for V1;
+ordinary voice transcripts remain conversational input only.
+`PlaywrightBrowserAdapter` launches a
+fresh headless Chromium context on demand, uses M12-D principal/workspace origin
+grants, DNS pinning, same-origin request/WebSocket filters, and always closes
+the context/browser. Approved-root file operations are bounded text writes,
+deletes and single-level empty-folder changes with restart inspection and
+owner-approved recovery. The local Windows notifier sends reminders only for
+opted-in scopes while Jarvis is running. Multi-step plans reuse M08 missions
+and stay awaiting authorization/simulation-only. Existing M09/M11/M12 and
+GitHub gates remain unchanged. Real browser/Windows behavior was not launched
+in this delivery. See [M12-E implementation and acceptance](M12E_PERSONAL_ASSISTANT.md).

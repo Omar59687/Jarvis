@@ -240,7 +240,8 @@ class M03B1LocalChatTests(unittest.TestCase):
         self.assertIn('"What was my previous question?"', self.generator.calls[1][0])
         self.assertIn('"assistant":"I\'m doing well, thanks!"', self.generator.calls[1][0])
         self.assertEqual(model, MODEL)
-        self.assertEqual(system_prompt, GENERAL_CHAT_SYSTEM_PROMPT)
+        self.assertTrue(system_prompt.startswith(GENERAL_CHAT_SYSTEM_PROMPT))
+        self.assertIn("Reply language for this turn: English.", system_prompt)
         self.assertIn("no access to the user's other memories", system_prompt)
         self.assertNotIn("[D1]", system_prompt)
         self.assertEqual(max_output_tokens, 192)
@@ -473,7 +474,8 @@ class M03B1LocalChatTests(unittest.TestCase):
         self.assertIn('"X-Jarvis-CSRF": csrfToken', app_js)
         self.assertIn("sending || !csrfToken", app_js)
         self.assertIn("autocomplete=\"one-time-code\"", page)
-        self.assertIn("Selecting an authorized workspace enables document and approved-memory evidence", page)
+        self.assertIn('id="chat-mode"', page)
+        self.assertIn("Workspace knowledge to search the selected authorized workspace", page)
         self.assertNotIn("localStorage", app_js)
         self.assertNotIn("sessionStorage", app_js)
         self.assertNotIn("11434", app_js)
@@ -531,7 +533,7 @@ class M03B1LocalChatTests(unittest.TestCase):
         self.assertNotIn('fetch("http', app_js.lower())
         self.assertNotIn("11434", app_js)
         self.assertIn("updateChatInputPlaceholder()", app_js)
-        self.assertIn('import { chatInputPlaceholder, memoryProposalPayload, memoryProposalError } from "/chat-ui-state.mjs"', app_js)
+        self.assertRegex(app_js, r'import\s*\{[^}]*\bchatInputPlaceholder\b[^}]*\}\s*from "/chat-ui-state\.mjs"')
 
     def test_repeated_unauthenticated_posts_with_bodies_receive_401_and_close_cleanly(self):
         payload = json.dumps({"message": "Unauthorized request"}).encode("utf-8")

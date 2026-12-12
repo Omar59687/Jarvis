@@ -20,7 +20,7 @@ from typing import Iterator, Protocol, Sequence
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 28
 REQUIRED_BACKUP_COLUMNS = {
     "workspaces": {"id", "name", "kind", "created_at"},
     "workspace_permissions": {
@@ -1655,6 +1655,76 @@ DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
     ),
 ))
 
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=24,
+    statements=(
+        """CREATE TABLE personal_assistant_preferences (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            notifications_enabled INTEGER NOT NULL DEFAULT 0 CHECK(notifications_enabled IN (0,1)),
+            timezone TEXT NOT NULL DEFAULT 'UTC' CHECK(length(timezone) BETWEEN 1 AND 100),
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(workspace_id,principal_id)
+        )""",
+        """CREATE TABLE personal_assistant_tasks (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            title TEXT NOT NULL CHECK(length(trim(title)) BETWEEN 1 AND 200),
+            details TEXT NOT NULL DEFAULT '' CHECK(length(details)<=4000),
+            due_at TEXT,
+            state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','completed','cancelled')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(id,workspace_id,principal_id)
+        )""",
+        "CREATE INDEX personal_assistant_tasks_due ON personal_assistant_tasks(workspace_id,principal_id,state,due_at)",
+        """CREATE TABLE personal_assistant_actions (
+            id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 200),
+            action_kind TEXT NOT NULL CHECK(action_kind IN ('application','file','ui','browser','workflow')),
+            state TEXT NOT NULL CHECK(state IN ('pending','approved','applying','applied','cancelled','interrupted','rejected')),
+            request_json TEXT NOT NULL CHECK(json_valid(request_json) AND json_type(request_json)='object' AND length(request_json)<=16384),
+            request_sha256 TEXT NOT NULL CHECK(length(request_sha256)=64),
+            approval_sha256 TEXT CHECK(approval_sha256 IS NULL OR length(approval_sha256)=64),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(id,workspace_id,principal_id)
+        )""",
+        "CREATE INDEX personal_assistant_actions_scope ON personal_assistant_actions(workspace_id,principal_id,state,created_at DESC)",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=25,
+    statements=(
+        "ALTER TABLE personal_assistant_actions ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''",
+        "CREATE INDEX personal_assistant_actions_expiry ON personal_assistant_actions(state,expires_at)",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=26,
+    statements=(
+        "ALTER TABLE personal_assistant_actions ADD COLUMN voice_confirmation_sha256 TEXT",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=27,
+    statements=(
+        "ALTER TABLE personal_assistant_tasks ADD COLUMN notification_sent_at TEXT",
+        "CREATE INDEX personal_assistant_reminder_due ON personal_assistant_tasks(workspace_id,principal_id,state,due_at,notification_sent_at)",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=28,
+    statements=(
+        "ALTER TABLE personal_assistant_actions ADD COLUMN ephemeral_payload INTEGER NOT NULL DEFAULT 0 CHECK(ephemeral_payload IN (0,1))",
+    ),
+))
 
 def default_database_path(app_name: str = "Jarvis") -> Path:
     """Return a per-user database path without creating it."""

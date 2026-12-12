@@ -514,6 +514,62 @@ security gates. See [M11-A limited-scope closure](M11A_CLOSURE.md).
 
 **Open / preserved limitations:** Live authenticated GitHub browsing through the VS Code extension was not completed (acceptance backend lacked a GitHub App client ID), source-citation click navigation is not yet included, repository Q&A does not establish exhaustive call-site discovery, the UI is an initial functional integration, manual service startup and resource headroom remain usability considerations, production execution remains HTTP 423, and M11-A workflow diagnosis remains HTTP 503. See [M11-B VS Code integration](M11B_VSCODE.md).
 
+### M12-E personal assistant implementation follow-up (2026-12-07)
+
+**Confirmed scope:** Build on existing workspace/principal authorization,
+audit, SQLite, authenticated loopback, local voice, and orchestration interfaces.
+All consequential actions require an explicit preview and digest-bound owner
+approval. No unrestricted shell, arbitrary control, credential access,
+continuous monitoring, or automatic consequential action is allowed.
+
+**Implemented (delivery; live acceptance deferred):** Add schema v26 voice
+confirmation hashes, v27 native-notification delivery fencing, and v28 marking
+browser fill payloads as in-memory-only. Playwright Python 1.65.3 with
+greenlet 3.5.6 and matching Chromium Headless Shell are pinned and installed.
+The dispatcher handles isolated origin-granted Chromium workflows, fixed
+Windows app/UI adapters, and approved-root file/empty-folder operations after
+digest-bound preview and click or one-use voice phrase confirmation. Native
+reminders are opt-in and run while the operator-started service is active.
+Workflow proposals reuse MissionService and remain authorization/simulation-only.
+
+**Remaining gates:** Live Chromium, Windows UI, real local-STT voice confirmation,
+filesystem reparse-point behavior, and native-toast acceptance were not run
+because this task explicitly forbade live browser/UI sessions and model loading.
+Same-user Windows reparse-point races are not OS-isolated; file changes are
+limited to small UTF-8 files and single-level empty directories. App grants are
+server-construction-only and default empty. Existing M09/M11/M12-B/C/D and
+GitHub restrictions remain unchanged. See [M12-E](M12E_PERSONAL_ASSISTANT.md).
+
+### M12-E Windows application direct-child ownership and packaged-app deferral (2026-12-07)
+
+**Confirmed / Implemented:** `WindowsApplicationAdapter` strictly tracks only the
+direct child PID spawned by `subprocess.Popen` and sends `WM_CLOSE` only to visible
+top-level windows owned by that PID. Heuristic PID adoption and MSIX /
+AppExecutionAlias process-handoff tracking are explicitly rejected because
+stub-handoff and shared-host / single-instance applications (such as Windows 11
+`Microsoft.WindowsNotepad` via `C:\Windows\System32\notepad.exe`) reuse a host
+process across tabs/windows and could close pre-existing user documents.
+
+**Unsupported / Deferred:** Stub-handoff, shared-host, and packaged (MSIX/UWP)
+application lifecycles are unsupported in V1 and deferred until after V1. On
+`-Resume`, a **failed** scenario's binding may be safely replaced with fresh
+digest-bound owner approval while preserving historical `prior_attempts` evidence;
+passed scenario bindings remain immutable.
+
+### M12-E dedicated Windows UI Automation acceptance fixture (2026-12-08)
+
+**Confirmed:** Do not use Character Map or personal/inbox Windows applications
+as M12-E UI Automation targets when required patterns are unavailable. Use the
+reproducible standalone fixture in
+[M12E_WINDOWS_ACCEPTANCE_FIXTURE.md](M12E_WINDOWS_ACCEPTANCE_FIXTURE.md),
+launched as one explicitly registered direct-child Windows PowerShell process.
+The fixture presents one WinForms top-level window and a WPF-hosted button with
+a stable `AutomationId` and `InvokePattern`, plus a visible invocation counter.
+The existing adapter's exact-PID ownership, unique-window/control, owner
+confirmation, operation allowlist, and graceful `WM_CLOSE` behavior remain
+unchanged. The local fixture invocation and clean-exit evidence is recorded in
+the fixture report; Chromium and full M12-E acceptance were not rerun.
+
 
 ### M12-A Project Intelligence, Persistent State, and Orchestration Foundation (2026-12-02)
 
@@ -574,3 +630,40 @@ and was not run in this implementation session. Static repository parsers and
 website requirement/layout findings are candidates, not runtime truth; PNG
 comparison is pixel-only. Independent security certification and cross-platform
 real-target acceptance remain open.
+
+### M12-E V1 voice interaction and authorization separation (2026-12-09)
+
+**Confirmed:** Preserve natural push-to-talk through authenticated local STT
+and conversational chat. Disable voice authorization for consequential actions
+in trusted backend code; transcripts and model interpretations cannot approve
+or dispatch. Retain authenticated click approval and its existing current
+permission, CSRF, exact digest, expiry, one-use, audit, and replay protections.
+
+**Implemented:** `PersonalAssistantService.approve_action_by_voice` fails
+closed. The authenticated HTTP voice-confirm route rejects before STT or
+dispatch. The dashboard no longer presents voice-confirm or Phase F UI.
+Conversational typed/voice chat does not create action previews; existing
+dedicated personal-assistant controls remain separate and unchanged.
+
+**Deferred:** Phase F UI integration, the four-person acoustic pilot, acoustic
+reliability research, and hands-free/voice-based action authorization are
+post-V1 and require separate owner approval. Reusable Phase F evaluation
+helpers/tests and a local UI source archive are retained, but the evaluation
+panel is not shipped. The previous voice-authorization acceptance remains
+failed/unpassed; other owner-reported M12-D/E acceptance evidence is preserved
+without reruns or relabeling.
+
+### M12-E General conversation and workspace knowledge modes (2026-12-09)
+
+**Confirmed:** General conversation is the dashboard default regardless of
+workspace selection. The workspace selector and conversation-mode selector are
+independent. Both typed and voice chat send an explicit `general` or `evidence`
+mode; voice mode adds persona behavior but does not select evidence retrieval.
+Backend clients that omit `mode` retain the existing workspace-sensitive
+default.
+
+**Implemented:** General chat with an active workspace checks current READ
+permission before using workspace-scoped conversation history and again before
+returning a response. Workspace knowledge mode retains existing document and
+approved-memory RAG, permission checks, citation validation, and no-evidence
+abstention. No automatic intent classifier or model was added.

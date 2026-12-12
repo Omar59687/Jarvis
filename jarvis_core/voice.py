@@ -26,6 +26,7 @@ import struct
 import subprocess
 import threading
 from typing import Any, Callable, Protocol
+import unicodedata
 import wave
 
 
@@ -128,8 +129,7 @@ JARVIS_PERSONA_INSTRUCTIONS = (
     "with restrained, subtle British-butler humor and an occasional natural 'sir' when appropriate. "
     "Maintain an original voice identity; never imitate copyrighted characters or actors. "
     "Keep spoken answers clear, natural, and brief unless detail is explicitly requested. "
-    "If the user speaks or writes in Arabic, reply fluently and politely in Arabic while preserving "
-    "the same composed, helpful tone. "
+    "Use the same composed, helpful tone in Arabic and English. "
     "Never claim to have executed tasks, run commands, modified files, sent messages, or accessed "
     "external systems; if asked to perform an action, state plainly that voice chat is conversational "
     "only and cannot execute actions."
@@ -147,6 +147,42 @@ PERSONA_PROFILES: dict[str, VoicePersonaProfile] = {
         instructions=JARVIS_PERSONA_INSTRUCTIONS,
     ),
 }
+
+SPOKEN_REPLY_GUIDANCE = (
+    "For a voice reply, answer directly in one or two short sentences (under 35 words) "
+    "with no greetings, filler, or unnecessary introductions. "
+    "Use natural speech without Markdown headings or list formatting. "
+    "If the user addresses you by a misheard name such as Dorvis, answer the request "
+    "directly as Jarvis without mentioning or correcting the name. "
+    "Expand only when the user explicitly asks for detail."
+)
+
+_REPLY_LANGUAGE_REQUEST = re.compile(
+    r"(?:^|[.!?؟;؛\n])\s*(?:please\s+)?"
+    r"(?:(?:(?:reply|respond|answer|speak|explain)(?:\s+(?:to\s+me|it|this))?\s+)?in\s+"
+    r"(Arabic|English)|(?:[أا]جب|رد|تحدث|اشرح)\s+(?:لي\s+)?بال(?:لغة\s+ال)?"
+    r"(عربية|[إا]نجليزية))\b",
+    re.IGNORECASE,
+)
+
+
+def reply_language_guidance(message: str) -> str:
+    """Choose a per-turn language preference from the current message alone."""
+    explicit = list(_REPLY_LANGUAGE_REQUEST.finditer(message))
+    if explicit:
+        english, arabic = explicit[-1].groups()
+        target = "Arabic" if (english or arabic).lower() in {"arabic", "عربية"} else "English"
+    else:
+        scripts = [unicodedata.name(char, "").split(" ", 1)[0]
+                   for char in message if char.isalpha()]
+        arabic_count, latin_count = scripts.count("ARABIC"), scripts.count("LATIN")
+        target = ("Arabic" if arabic_count > latin_count else "English") if arabic_count != latin_count else None
+    preference = f"Reply language for this turn: {target}. " if target else ""
+    return (
+        f"{preference}Honor any explicit reply-language request in the current message. "
+        "Otherwise use the language of the current question. Use earlier turns only for "
+        "context, including when their language differs from this turn."
+    )
 
 
 def validate_persona_name(name: str) -> str:
@@ -177,7 +213,8 @@ def resolve_chat_system_prompt(
     profile = PERSONA_PROFILES[profile_name]
     if not profile.instructions:
         return base_prompt
-    return f"{base_prompt} {profile.instructions}"
+    voice_guidance = f" {SPOKEN_REPLY_GUIDANCE}" if voice_mode else ""
+    return f"{base_prompt} {profile.instructions}{voice_guidance}"
 
 
 def detect_voice_language(text: str, hint: str | None = None) -> str:
@@ -233,6 +270,11 @@ def sanitize_speech_text(text: str, *, max_chars: int = VOICE_MAX_TTS_CHARS) -> 
     if len(text) > max_chars:
         raise VoiceSynthesisError(f"speech text exceeds {max_chars} character limit")
     cleaned = _CITATION_TAG_RE.sub("", text)
+    cleaned = re.sub(r"(?ms)^[ \t]*(?:`{3,}|~{3,}).*?(?:^[ \t]*(?:`{3,}|~{3,})[^\n]*$|\Z)", "", cleaned)
+    cleaned = re.sub(r"!?\[([^\]\n]+)\]\(https?://[^\s)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^[ \t]{0,3}(?:#{1,6}|>|[-*+]|\d+[.)])[ \t]+", "", cleaned)
+    cleaned = re.sub(r"(?<!\w)(\*{1,3}|_{1,3}|`{1,2})(\S[^\n]*?)\1(?!\w)", r"\2", cleaned)
+    cleaned = re.sub(r"([^\s.!?؟:;؛])\r?\n(?=\s*\S)", r"\1.\n", cleaned)
     cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned)
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
     if not cleaned:
@@ -718,8 +760,10 @@ class PiperTTSAdapter:
         if self._runner is not None:
             return self._runner(argv, input=input_bytes, capture_output=True,
                                 timeout=self.timeout, check=False, shell=False)
+        # Python-based Piper launchers must decode the UTF-8 bytes on redirected stdin.
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
         process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, shell=False)
+                                   stderr=subprocess.DEVNULL, shell=False, env=env)
         timed_out = threading.Event()
 
         def kill_on_timeout() -> None:

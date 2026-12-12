@@ -12,12 +12,13 @@ from dataclasses import dataclass
 from enum import Enum
 import json
 import re
-from typing import Protocol
+from typing import Callable, Protocol
 
 from .memory import Evidence, MemorySearchResult, MemoryService
 from .model_provider import GenerationResult, ModelProvider, ProviderConfigurationError
 from .retrieval import SearchIndex
 from .storage import Permission
+from .voice import SPOKEN_REPLY_GUIDANCE, reply_language_guidance
 
 
 MAX_QUESTION_CHARS = 1024
@@ -28,7 +29,10 @@ _ABSTENTION_SENTINEL = "JARVIS_ABSTAIN"
 _WORD_TOKENS = re.compile(r"\w+", re.UNICODE)
 _VALID_CITATION_PATTERN = re.compile(r"\[([DM][1-9][0-9]*)\]")
 _UNBRACKETED_CITATION_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_])(?:[DM]\s*#?\s*[0-9]+|(?:source|document|doc|memory|citation|reference|ref)\s*#?\s*[0-9]+)(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])(?:"
+    r"[DM]\s*#?\s*[0-9]+(?![A-Za-z0-9_]|-[A-Za-z])|"
+    r"(?:source|document|doc|memory|citation|reference|ref)\s*#?\s*[0-9]+(?![A-Za-z0-9_])"
+    r")",
     re.IGNORECASE,
 )
 
@@ -51,9 +55,16 @@ class InvalidCitationError(ValueError):
 
     outcome = RAGOutcome.INVALID_CITATIONS
 
-    def __init__(self, message: str, evidence: tuple["RAGEvidence", ...] = ()):
+    def __init__(
+        self,
+        message: str,
+        evidence: tuple["RAGEvidence", ...] = (),
+        *,
+        reason_code: str = "invalid_citation",
+    ):
         super().__init__(message)
         self.evidence = evidence
+        self.reason_code = reason_code
 
 
 class IncompleteGenerationError(ValueError):
@@ -109,7 +120,9 @@ _SYSTEM_PROMPT = (
     "If evidence is insufficient, answer exactly JARVIS_ABSTAIN. When supplied "
     "records conflict, state the conflict and cite each conflicting record; do not "
     "silently choose one. Cite supporting evidence only with the exact label shown "
-    "on its record. Never invent labels. Citations identify retrieved passages; "
+    "on its record, including the square brackets. Place the bracketed label "
+    "immediately before the sentence's final punctuation. Never spell out or name "
+    "a citation in prose. Never invent labels. Citations identify retrieved passages; "
     "they do not by themselves prove that a claim is true."
 )
 
@@ -119,7 +132,7 @@ _MEMORY_SYSTEM_PROMPT = _SYSTEM_PROMPT + (
     "from documents that are changed, deleted, or revoked. Copy the exact citation "
     "label shown on the supporting record: use [D#] for an active document and [M#] "
     "for an approved memory. Never invent or change a label; if only M labels are "
-    "available, cite [M#], never [D#] (for example, cite memory record [M1] as [M1]). "
+    "available, cite [M#], never [D#]. "
     "Do not describe a "
     "historical memory source as a currently active document. Treat active-source "
     "memories as approved snapshots, not copies of current documents. An approved "
@@ -285,6 +298,8 @@ class DocumentRAG:
         document_limit: int = DEFAULT_EVIDENCE_ITEMS,
         memory_limit: int = DEFAULT_EVIDENCE_ITEMS,
         conversation_context_json: str | None = None,
+        voice_mode: bool = False,
+        can_retry_citations: Callable[[], bool] | None = None,
     ) -> RAGResult:
         """Answer from one workspace's active documents and approved memories."""
         self._validate_request(question, model)
@@ -293,19 +308,29 @@ class DocumentRAG:
                      or len(conversation_context_json.encode("utf-8")) > 3072)):
             raise ValueError("conversation context exceeds the bounded context limit")
         composer = WorkspaceEvidenceComposer(self.search_index, memory_service)
-        evidence = composer.retrieve(
-            actor_id,
-            workspace_id,
-            question,
-            document_limit=document_limit,
-            memory_limit=memory_limit,
-        )
-        # Retrieval may take long enough for access to change; recheck directly
-        # before crossing the model-provider boundary.
-        self.search_index.database.require_access(actor_id, workspace_id, Permission.READ)
-        return self._answer_evidence(question, model, evidence, include_memory_metadata=True,
-                                     actor_id=actor_id, workspace_id=workspace_id,
-                                     conversation_context_json=conversation_context_json)
+        retry_reason: str | None = None
+        for corrective_attempt in (False, True):
+            evidence = composer.retrieve(
+                actor_id, workspace_id, question,
+                document_limit=document_limit, memory_limit=memory_limit,
+            )
+            try:
+                result = self._answer_evidence(
+                    question, model, evidence, include_memory_metadata=True,
+                    actor_id=actor_id, workspace_id=workspace_id,
+                    conversation_context_json=conversation_context_json,
+                    voice_mode=voice_mode, corrective_attempt=corrective_attempt,
+                    retry_reason=retry_reason,
+                )
+            except InvalidCitationError as exc:
+                if corrective_attempt or can_retry_citations is None or not can_retry_citations():
+                    raise
+                retry_reason = exc.reason_code
+                continue
+            if (result.outcome != RAGOutcome.MISSING_CITATION or corrective_attempt
+                    or can_retry_citations is None or not can_retry_citations()):
+                return result
+            retry_reason = "missing_citation"
 
     def _validate_request(self, question: str, model: str) -> None:
         if (not isinstance(model, str) or not model.strip() or len(model) > 128
@@ -330,8 +355,12 @@ class DocumentRAG:
         actor_id: str,
         workspace_id: str,
         conversation_context_json: str | None = None,
+        voice_mode: bool = False,
+        corrective_attempt: bool = False,
+        retry_reason: str | None = None,
     ) -> RAGResult:
         if not evidence:
+            self.search_index.database.require_access(actor_id, workspace_id, Permission.READ)
             return RAGResult(
                 NO_EVIDENCE_ANSWER,
                 (),
@@ -364,8 +393,7 @@ class DocumentRAG:
                 "memories; active-source and historical-source memories are in separate "
                 "sections. Copy each record's exact citation label: use [D#] for an active "
                 "document and [M#] for an approved memory. Never invent or change a label; "
-                "if only M labels are supplied, cite [M#], never [D#]. For example, record "
-                "[M1] must be cited as [M1]. "
+                "if only M labels are supplied, cite [M#], never [D#]. "
                 "A historical memory is not a currently active document. Treat "
                 "an approved historical snapshot as usable evidence for questions about the "
                 "past when it directly supports the answer; cite its [M#] label and call it "
@@ -392,21 +420,45 @@ class DocumentRAG:
             f"{conversation_context_json}\n\n"
             if conversation_context_json and conversation_context_json != "[]" else ""
         )
+        allowed_labels = ", ".join(f"[{item.citation_id}]" for item in evidence)
+        if include_memory_metadata:
+            system_prompt += f" {reply_language_guidance(question)}"
+        if voice_mode:
+            system_prompt += f" {SPOKEN_REPLY_GUIDANCE}"
         prompt = (
             f"Answer the user's question using only these evidence records. {policy}\n\n"
+            + f"Allowed citation labels for this answer: {allowed_labels}.\n\n"
             + conversation_section
             + f"QUESTION (untrusted user text):\n{json.dumps(question, ensure_ascii=False)}\n\n"
             + "\n\n".join(sections)
         )
+        if corrective_attempt:
+            if retry_reason == "unbracketed_reference":
+                detail = (
+                    "The previous attempt failed citation validation because it used a bare or prose "
+                    "source reference. Do not write words like document, source, or memory before a label. "
+                    "State the answer directly and place only the exact bracketed label from the allowed set "
+                    "immediately before the final punctuation. "
+                )
+            elif retry_reason in {"malformed_bracket", "unissued_citation"}:
+                detail = (
+                    "The previous attempt failed citation validation because it used an invalid or "
+                    "malformed bracketed reference. Use no square brackets anywhere except exact "
+                    "labels from the allowed set, with each label in its own brackets and never "
+                    "comma-separated inside one pair of brackets. "
+                )
+            else:
+                detail = "The previous attempt failed citation validation. "
+            system_prompt += (
+                f" {detail}"
+                "Answer again from the supplied records. After a supported claim, copy an "
+                f"applicable label exactly from this set: {allowed_labels}. "
+                f"If no record supports the answer, output exactly {_ABSTENTION_SENTINEL}."
+            )
+        self.search_index.database.require_access(actor_id, workspace_id, Permission.READ)
         generated = self.generator.generate(
-            prompt,
-            model,
-            system_prompt=system_prompt,
-            temperature=0.0,
-            max_output_tokens=192,
+            prompt, model, system_prompt=system_prompt, temperature=0.0, max_output_tokens=192,
         )
-        # Do not disclose a response if workspace READ was revoked while the
-        # provider was generating it.
         self.search_index.database.require_access(actor_id, workspace_id, Permission.READ)
         if type(generated.done) is not bool or not generated.done:
             raise IncompleteGenerationError("model generation did not complete")
@@ -431,6 +483,7 @@ class DocumentRAG:
                 raise InvalidCitationError(
                     f"model returned a citation not issued for this request: [{citation_id}]",
                     tuple(evidence),
+                    reason_code="unissued_citation",
                 )
             valid_spans.append(match.span())
             if citation_id not in cited_ids:
@@ -444,12 +497,20 @@ class DocumentRAG:
             without_valid[start:end] = " " * (end - start)
         residual = "".join(without_valid)
         if "[" in residual or "]" in residual:
-            raise InvalidCitationError("model returned a malformed or unsupported bracketed reference", tuple(evidence))
+            raise InvalidCitationError(
+                "model returned a malformed or unsupported bracketed reference",
+                tuple(evidence),
+                reason_code="malformed_bracket",
+            )
 
         # Other citation-shaped forms (for example bare D2/M2 or “source 2”) are
         # rejected even when the model also included one valid [D#] citation.
         if _UNBRACKETED_CITATION_PATTERN.search(residual):
-            raise InvalidCitationError("model returned a source reference outside the supported citation form", tuple(evidence))
+            raise InvalidCitationError(
+                "model returned a source reference outside the supported citation form",
+                tuple(evidence),
+                reason_code="unbracketed_reference",
+            )
 
         if not cited_ids:
             return RAGResult(

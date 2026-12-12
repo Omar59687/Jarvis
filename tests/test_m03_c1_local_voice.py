@@ -503,7 +503,7 @@ class LocalVoiceServiceTests(unittest.TestCase):
 
     def test_voice_mode_chat_applies_jarvis_persona_and_preserves_default_chat(self) -> None:
         cookie, csrf = self.pair()
-        # Standard typed chat preserves GENERAL_CHAT_SYSTEM_PROMPT verbatim
+        # Standard typed chat keeps the base safeguards and adds per-turn language guidance.
         status, _, _ = self.raw_request(
             "POST",
             f"{API_PREFIX}/chat",
@@ -511,7 +511,10 @@ class LocalVoiceServiceTests(unittest.TestCase):
             headers={"Cookie": cookie, "X-Jarvis-CSRF": csrf, "Content-Type": "application/json"},
         )
         self.assertEqual(status, 200)
-        self.assertEqual(self.generator.calls[-1][2], GENERAL_CHAT_SYSTEM_PROMPT)
+        prompt = self.generator.calls[-1][2]
+        self.assertTrue(prompt.startswith(GENERAL_CHAT_SYSTEM_PROMPT))
+        self.assertIn("Reply language for this turn: English.", prompt)
+        self.assertNotIn("British-butler", prompt)
 
         # Voice-mode chat activates Jarvis butler persona while keeping safety rules
         status, _, body = self.raw_request(
@@ -605,6 +608,61 @@ class LocalVoiceServiceTests(unittest.TestCase):
         self.assertEqual(record.conversation_turns[0][0], first_question)
         self.assertEqual(record.conversation_turns[1][0], follow_up)
         self.assertEqual(record.conversation_turns[2][0], second_transcript)
+
+    def test_minor_voice_transcript_variations_reach_authenticated_semantic_chat(self) -> None:
+        cookie, csrf = self.pair()
+        audio_headers = {
+            "Cookie": cookie,
+            "X-Jarvis-CSRF": csrf,
+            "Content-Type": "audio/wav",
+        }
+        chat_headers = {
+            "Cookie": cookie,
+            "X-Jarvis-CSRF": csrf,
+            "Content-Type": "application/json",
+        }
+        transcript_variations = (
+            "Could you show my task list?",
+            "Could you show my tasks?",
+        )
+
+        for variation in transcript_variations:
+            self.stt.result_text = variation
+            status, _, body = self.raw_request(
+                "POST", f"{API_PREFIX}/voice/transcribe",
+                body=make_wav_bytes(), headers=audio_headers,
+            )
+            self.assertEqual(status, 200)
+            transcript = json.loads(body)["text"]
+            self.assertEqual(transcript, variation)
+
+            status, _, chat_body = self.raw_request(
+                "POST", f"{API_PREFIX}/chat",
+                body=json.dumps(
+                    {"message": transcript, "voice_mode": True},
+                ).encode("utf-8"),
+                headers=chat_headers,
+            )
+            self.assertEqual(status, 200)
+            self.assertIn(variation, self.generator.calls[-1][0])
+            self.assertIn("Adopt the Jarvis persona", self.generator.calls[-1][2])
+            chat_result = json.loads(chat_body)
+            self.assertNotIn("preview", chat_result)
+            self.assertNotIn("action", chat_result)
+
+        # Typed general chat also remains conversational: it does not synthesize
+        # a personal-action preview from an action-like request.
+        typed_request = "Please open the editor and continue."
+        status, _, typed_body = self.raw_request(
+            "POST", f"{API_PREFIX}/chat",
+            body=json.dumps({"message": typed_request}).encode("utf-8"),
+            headers=chat_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(typed_request, self.generator.calls[-1][0])
+        typed_result = json.loads(typed_body)
+        self.assertNotIn("preview", typed_result)
+        self.assertNotIn("action", typed_result)
 
     def test_chat_history_and_sequential_followup_are_visible_before_handler_teardown(self) -> None:
         from unittest.mock import patch
@@ -834,10 +892,15 @@ class LocalVoiceServiceTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"encodePcm16Wav", body)
         self.assertIn("media-src 'self' blob:", headers.get("Content-Security-Policy", ""))
+        status, _, _ = self.raw_request("GET", "/voice-evaluation.mjs")
+        self.assertEqual(status, 404)
 
         # Required endpoints, cleanup hooks, and controls present
         self.assertIn('fetch("/api/v1/voice/status"', app_js)
         self.assertIn('fetch("/api/v1/voice/transcribe"', app_js)
+        self.assertNotIn("/voice-confirm", app_js)
+        self.assertNotIn("voice-evaluation", app_js)
+        self.assertNotIn("voice-evaluation", index_html)
         self.assertIn('fetch("/api/v1/voice/synthesize"', app_js)
         self.assertIn("navigator.mediaDevices.getUserMedia", app_js)
         self.assertIn("if (voiceMicAcquisitionPending) return;", app_js)

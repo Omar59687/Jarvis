@@ -8,6 +8,8 @@
 .chat-entry.error { border-color: rgba(250,143,168,.28); color: #ffc3cf; }
 .chat-form { min-width: 0; flex: 1; display: flex; align-items: center; gap: 8px; }
 .chat-form input { flex: 1; }
+.chat-mode-select { flex: 0 0 auto; width: 154px; min-height: 36px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); background: #101927; font-size: 12px; }
+.chat-mode-select:disabled { opacity: .62; }
 .chat-form button, .pair-button, .pair-retry { min-height: 38px; padding: 9px 14px; border: 1px solid rgba(114,221,244,.25); border-radius: 6px; color: #a9eaf7; background: rgba(114,221,244,.1); font-size: 12px; }
 .chat-form button:disabled { cursor: wait; opacity: .55; }
 .chat-form input:disabled { color: #8595a8; }
@@ -189,6 +191,7 @@ html[dir="rtl"] .task-sim-banner, html[dir="rtl"] .task-archived-badge { letter-
 @media (max-width: 430px) {
   .pair-card { padding: 20px; }
   .chat-form { flex-wrap: wrap; }
+  .chat-mode-select { flex: 1 1 100%; width: 100%; max-width: none; }
   .chat-form input { flex-basis: 100%; }
   .dock-copy { min-width: 0; }
   .candidate-dialog .pair-card { padding: 17px; }

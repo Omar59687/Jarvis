@@ -17,6 +17,14 @@ import {
   voiceLanguageUnavailableError,
   voiceStateLabel,
 } from "../prototypes/m03_b1/voice-ui-state.mjs";
+import {
+  buildVoiceEvaluationReport,
+  createVoiceEvaluationSample,
+  summarizeVoiceEvaluation,
+} from "../prototypes/m03_b1/voice-evaluation.mjs";
+import {
+  conversationChatPayload,
+} from "../prototypes/m03_b1/chat-ui-state.mjs";
 
 test("voice state machine covers full push-to-talk lifecycle and required states", () => {
   assert.deepEqual(VOICE_STATES, [
@@ -114,7 +122,11 @@ test("localized EN/AR voice states, errors, and language detection", () => {
   assert.match(voiceErrorMessage("arabic_tts_unavailable", "en"), /Arabic voice output is temporarily unavailable/);
   assert.match(voiceErrorMessage("arabic_tts_unavailable", "ar"), /غير متاح مؤقتًا/);
   assert.equal(detectReplyLanguage("Good morning, sir.", "en"), "en");
+  assert.equal(detectReplyLanguage("Good morning, sir.", "ar"), "en");
+  assert.equal(detectReplyLanguage("123", "ar"), "ar");
   assert.equal(detectReplyLanguage("صباح الخير يا سيدي", "en"), "ar");
+  assert.equal(detectReplyLanguage("The Arabic word الطقس means weather.", "ar"), "en");
+  assert.equal(detectReplyLanguage("تعني كلمة weather حالة الطقس.", "en"), "ar");
 });
 
 test("English-only TTS status prevents Arabic synthesis requests without changing reply language", () => {
@@ -163,6 +175,115 @@ test("encodePcm16Wav downsamples cleanly and enforces duration and size limits",
   );
 });
 
+test("voice evaluation requires exact positive matches and rejects negative phrase matches", () => {
+  const positive = createVoiceEvaluationSample({
+    partition: "development",
+    kind: "positive",
+    expected: "Confirm action lemon pencil",
+    transcript: "confirm action lemon pencil",
+    latencyMs: 410,
+    resources: { ramUsedBytes: 1000, vramUsedBytes: 2000 },
+  });
+  const nearMatch = createVoiceEvaluationSample({
+    partition: "development",
+    kind: "positive",
+    expected: "confirm action lemon pencil",
+    transcript: "confirm action lemon pickle",
+    latencyMs: 500,
+  });
+  const negativeFalseAccept = createVoiceEvaluationSample({
+    partition: "held_out",
+    kind: "negative",
+    expected: "confirm action lemon pencil",
+    transcript: "confirm action lemon pencil",
+    latencyMs: 450,
+  });
+  const negativeRejected = createVoiceEvaluationSample({
+    partition: "held_out",
+    kind: "negative",
+    expected: "confirm action lemon pencil",
+    transcript: "confirm action lemon",
+    latencyMs: 300,
+  });
+
+  assert.equal(positive.outcome, "exact_match");
+  assert.equal(nearMatch.outcome, "mismatch");
+  assert.equal(negativeFalseAccept.outcome, "false_accept");
+  assert.equal(negativeRejected.outcome, "rejected");
+  assert.deepEqual(summarizeVoiceEvaluation([
+    positive, nearMatch, negativeFalseAccept, negativeRejected,
+  ]), {
+    development: {
+      samples: 2,
+      positiveSamples: 2,
+      exactPhraseSuccesses: 1,
+      exactPhraseSuccessRate: 0.5,
+      negativeSamples: 0,
+      falseAccepts: 0,
+      failures: { mismatch: 1 },
+      latencyMs: { median: 455, p95: 500 },
+      resources: { maxRamUsedBytes: 1000, maxVramUsedBytes: 2000 },
+    },
+    held_out: {
+      samples: 2,
+      positiveSamples: 0,
+      exactPhraseSuccesses: 0,
+      exactPhraseSuccessRate: null,
+      negativeSamples: 2,
+      falseAccepts: 1,
+      failures: {},
+      latencyMs: { median: 375, p95: 450 },
+      resources: { maxRamUsedBytes: null, maxVramUsedBytes: null },
+    },
+  });
+});
+
+test("voice evaluation records transcription failure categories without counting them as recognition", () => {
+  const failed = createVoiceEvaluationSample({
+    partition: "development",
+    kind: "positive",
+    expected: "known phrase",
+    failureCategory: "transcription_timeout",
+    latencyMs: 90000,
+  });
+
+  assert.equal(failed.outcome, "transcription_timeout");
+  assert.equal(failed.transcript, "");
+  assert.deepEqual(summarizeVoiceEvaluation([failed]).development, {
+    samples: 1,
+    positiveSamples: 1,
+    exactPhraseSuccesses: 0,
+    exactPhraseSuccessRate: 0,
+    negativeSamples: 0,
+    falseAccepts: 0,
+    failures: { transcription_timeout: 1 },
+    latencyMs: { median: 90000, p95: 90000 },
+    resources: { maxRamUsedBytes: null, maxVramUsedBytes: null },
+  });
+});
+
+test("voice evaluation report omits transcripts unless explicitly consented and never contains audio", () => {
+  const sample = createVoiceEvaluationSample({
+    partition: "development",
+    kind: "positive",
+    expected: "test phrase",
+    transcript: "test phrase",
+  });
+  const withoutConsent = buildVoiceEvaluationReport([sample], {
+    includeTranscripts: false,
+    exportedAt: "2026-12-09T00:00:00.000Z",
+  });
+  const withConsent = buildVoiceEvaluationReport([sample], {
+    includeTranscripts: true,
+    exportedAt: "2026-12-09T00:00:00.000Z",
+  });
+
+  assert.equal(withoutConsent.samples[0].transcript, "");
+  assert.equal(withConsent.samples[0].transcript, "test phrase");
+  assert.equal("audio" in withoutConsent.samples[0], false);
+  assert.equal("wav" in withConsent.samples[0], false);
+});
+
 test("pending microphone permission can be cancelled and invalidates the acquisition generation", () => {
   let state = createVoiceState();
   state = transitionVoiceState(state, "requesting_permission");
@@ -205,4 +326,51 @@ test("dashboard markup includes #voice-panel controls and app.js has no unguarde
     }
   }
   assert.deepEqual(missingListeners, []);
+});
+
+test("Phase F UI is deferred while reusable evaluation helpers remain preserved", () => {
+  const html = readFileSync(new URL("../prototypes/m03_b1/index.html", import.meta.url), "utf8");
+  const appJs = readFileSync(new URL("../prototypes/m03_b1/app.js", import.meta.url), "utf8");
+
+  assert.doesNotMatch(html, /voice-evaluation/);
+  assert.doesNotMatch(html, /personal-action-voice-confirm/);
+  assert.doesNotMatch(appJs, /voice-evaluation|personal-action-voice-confirm|voice-confirm/);
+  assert.match(appJs, /fetch\("\/api\/v1\/voice\/transcribe"/);
+  assert.match(appJs, /sendChatMessage\(transcript, \{ fromVoice: true/);
+});
+
+test("chat modes are explicit, workspace-independent, and voice replies complete", () => {
+  const html = readFileSync(new URL("../prototypes/m03_b1/index.html", import.meta.url), "utf8");
+  const appJs = readFileSync(new URL("../prototypes/m03_b1/app.js", import.meta.url), "utf8");
+
+  assert.match(html, /<select id="chat-mode"/);
+  assert.match(html, /<option value="general" selected/);
+  assert.match(html, /<option value="evidence"/);
+  assert.match(appJs, /const chatModeSelect = \$\("#chat-mode"\)/);
+  assert.match(appJs, /conversationChatPayload\(\{[\s\S]*mode: chatModeSelect\.value,[\s\S]*voiceMode: fromVoice/);
+  assert.match(appJs, /if \(!authenticated\) \{\s+chatModeSelect\.value = "general"/);
+
+  const workspaceSelection = appJs.match(/async function selectWorkspace\(\) \{([\s\S]*?)\n\}/);
+  assert.ok(workspaceSelection);
+  assert.doesNotMatch(workspaceSelection[1], /chatModeSelect/);
+
+  assert.deepEqual(conversationChatPayload({
+    message: "Hello Jarvis",
+    mode: "general",
+  }), { message: "Hello Jarvis", mode: "general" });
+  assert.deepEqual(conversationChatPayload({
+    message: "Hello Jarvis",
+    mode: "general",
+    voiceMode: true,
+  }), { message: "Hello Jarvis", mode: "general", voice_mode: true });
+  assert.deepEqual(conversationChatPayload({
+    message: "What is in my notes?",
+    mode: "evidence",
+    voiceMode: true,
+  }), { message: "What is in my notes?", mode: "evidence", voice_mode: true });
+
+  assert.match(appJs, /voiceState = transitionVoiceState\(voiceState, "stopped", \{\s+replyText: value\.reply/);
+  assert.match(appJs, /\|\| voiceState\.status === "error"\) \{\s+voiceState = transitionVoiceState\(voiceState, "stopped", \{\s+replyText: value\.reply/);
+  assert.match(appJs, /const errPayload = await responseJson\(response\);\s+if \(!isVoiceOperationCurrent\(voiceGeneration, sessionToken, workspaceId\)\) return;/);
+  assert.match(appJs, /await audio\.play\(\);\s*\}\s*catch \(_error\) \{\s*if \(voiceAudioElement === audio && voiceGeneration === voiceState\.generation\)/);
 });

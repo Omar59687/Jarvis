@@ -1,0 +1,4 @@
+# M12-E browser automation: exact Python 3.14-compatible versions.
+# Install only the automation library and its required greenlet runtime.
+playwright==1.65.3
+greenlet==3.5.6
