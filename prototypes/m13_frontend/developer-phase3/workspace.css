@@ -92,3 +92,25 @@ body.rail-closed #rail { display: none; }
 .panel-actions { display: flex; flex-wrap: wrap; gap: .25rem; }
 @media (min-width: 62.001rem) { .wide-context { --context-width: clamp(22rem, 40vw, 54rem); } }
 @media (max-width: 62rem) { #panel-width { display: none; } }
+/* T3 Code Thread Details metrics and cursor-relative fallback layout. */
+[data-icon] { display: inline-grid; place-items: center; inline-size: 1.85rem; padding: .33rem; }
+[data-icon] svg { width: .95rem; height: .95rem; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+#send { border-radius: 50%; }
+#composer textarea { min-block-size: clamp(3rem, 8vh, 5rem); }
+#thread-details { inset: auto; inset-block-start: 3rem; inset-inline-end: .75rem; margin: 0; inline-size: min(17.5rem, calc(100% - 1.5rem)); max-block-size: min(var(--card-max, 28rem), calc(100dvh - 4rem)); overflow: auto; padding: .65rem .75rem; border-radius: .75rem; border: 1px solid var(--jarvis-control-border); color: var(--jarvis-text); background: var(--jarvis-surface); box-shadow: 0 .6rem 2rem #0007; font-size: .75rem; }
+#thread-details dl { margin: 0; }
+#thread-details dt { margin-block-start: .5rem; color: var(--jarvis-muted); }
+#thread-details dd { margin: .12rem 0 .45rem; overflow-wrap: anywhere; }
+.detail-actions { display: flex; flex-wrap: wrap; gap: .3rem; padding-block-start: .45rem; border-block-start: 1px solid var(--jarvis-border); }
+#rail footer { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; font-size: .6875rem; color: var(--jarvis-muted); }
+.prose ul { margin-block: .5rem .85rem; padding-inline-start: 1.5rem; }
+.prose li + li { margin-block-start: .25rem; }
+#thread-details.floating-card { inset-block-start: 3.25rem; inset-inline-end: .75rem; }
+@media (max-width: 47.5rem) {
+  #thread-details { inset-block-start: auto; inset-block-end: .75rem; }
+}
+#composer textarea { border: 0; background: transparent; resize: none; }
+#notice { pointer-events: none; inset-block: auto 1rem; }
+.conversation { background-image: repeating-radial-gradient(ellipse at 45% 41%, transparent 0 37px, #ffffff04 38px, transparent 39px 64px); }
+.project-actions { margin-block: .45rem; }
+.project-actions summary { cursor: pointer; }

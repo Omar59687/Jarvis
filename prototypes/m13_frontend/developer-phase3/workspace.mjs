@@ -1,3 +1,5 @@
+import {resolveThreadDetailsCardLayout} from './details-layout.mjs';
+import {inspectionMarkdown, renderFixtureMarkdown} from './conversation-fixture.mjs';
 import {sessions,mentions,replyFor,freshSession,readState} from './fixtures.mjs';
 const $=id=>document.getElementById(id);
 const storageKey='jarvis-m13-developer-preview';
@@ -18,12 +20,15 @@ function rail(){
 }
 function timeline(){
  $('timeline').innerHTML='<article class="turn user">'+(session.id==='atlas'?'<img src="capture.svg" width="440" height="170" alt="Synthetic launch preview showing date input 2031-04-12">':'')+html(session.request)+'</article>'+
- '<article class="turn prose"><p>Reviewed the synthetic snapshot using <code>$'+html(session.skill)+'</code>.</p><details class="event"><summary>Tool activity · Inspect source</summary><p><code dir="ltr">'+html(session.file)+'</code> · synthetic read result</p></details>'+
- '<h2>'+label('Proposed change','التغيير المقترح')+'</h2><p>'+html(session.plan)+'</p><button data-open-plan>Review exact plan</button> <small>'+html(thread.status)+'</small></article>'+
+ '<article class="turn prose">'+renderFixtureMarkdown(inspectionMarkdown(session),html)+
+ '<details class="event"><summary>Tool calls · 3</summary><p><code dir="ltr">'+html(session.file)+'</code> · Opened synthetic source</p><p>Compared expected fixture values</p><p>Prepared approval snapshot</p></details>'+
+ '<p>'+html(session.plan)+'</p>'+(['pending','interrupted'].includes(thread.status)?'<button data-open-plan>Review exact plan</button> ':'')+
+ '<small>'+html(thread.status)+'</small></article>'+
  (thread.status==='running'?'<article class="turn" role="status">Running simulated verification…</article>':'')+
- (thread.status==='verified'?'<article class="turn"><p>Demo verification completed. One file changed in the repair turn.</p><button data-panel="diff">View diff</button> <button data-panel="evidence">Evidence</button></article>':'')+
- thread.messages.map(m=>'<article class="turn '+(m.type==='user'?'user':'')+'" dir="auto">'+html(m.text)+'</article>').join('');
+ (thread.status==='verified'?'<article class="turn"><p>Demo verification completed.</p><details class="event" open><summary>Changed files (1) · +1 −1</summary><p><bdi>'+html(session.file)+'</bdi></p><button data-panel="diff">View diff</button> <button data-panel="evidence">Evidence</button></details></article>':'')+
+ thread.messages.map(m=>'<article class="turn '+(m.type==='user'?'user':'')+'" dir="auto">'+(m.attachment?'<img src="capture.svg" width="440" height="170" alt="Synthetic launch preview">':'')+html(m.text)+'</article>').join('');
  $('stop').hidden=thread.status!=='running';
+ $('detail-files').textContent=thread.status==='verified'?'1 file · +1 −1':'No changes';
 }
 function panels(){
  const p=thread.panel;
@@ -54,6 +59,8 @@ function panels(){
 }
 function render(){
  $('title').textContent=session.title;
+ $('detail-branch').textContent=session.branch;
+ $('attachment').setAttribute('aria-pressed',Boolean(thread.attachment));
  $('git').textContent=session.project+' / '+session.branch+' · synthetic worktree';
  $('model').selectedIndex=thread.model;$('mode').selectedIndex=thread.mode;$('draft').value=thread.draft;
  $('suggestions').hidden=true;
@@ -75,6 +82,7 @@ function complete(id){
  timers.delete(id);
  const t=state.threads[id];if(t.status!=='running')return;
  t.status='verified';save();
+ rail();
  if(state.active===id){timeline();panels();info('Simulated verification complete.');}
 }
 function decide(approved){
@@ -99,7 +107,8 @@ document.addEventListener('click',e=>{
  if(b.dataset.panel){
    const p=b.dataset.panel;
    if(p==='output'){thread.output=!thread.output;save();panels();(thread.output?$('output').querySelector('button'):document.querySelector('.titlebar [data-panel=output]')).focus();return;}
-   panelOpener=b;thread.panel=p;save();panels();$('context-title').focus();
+   const card=$('thread-details');if(card.matches(':popover-open'))card.hidePopover();
+   panelOpener=card.contains(b)?$('details-toggle'):b;thread.panel=p;save();panels();$('context-title').focus();
  }
  if(b.hasAttribute('data-close')){
    thread.panel=null;save();panels();
@@ -164,7 +173,8 @@ $('suggestions').onkeydown=e=>{
 };
 $('composer').onsubmit=e=>{
  e.preventDefault();const message=$('draft').value.trim();if(!message)return;
- thread.messages.push({type:'user',text:message});
+ thread.messages.push({type:'user',text:message,attachment:Boolean(thread.attachment)});
+ thread.attachment=false;$('attachment').setAttribute('aria-pressed','false');
  const command=message.split(/\s+/)[0];
  if(command==='/plan')openPlan();
  else if(command==='/evidence'){thread.panel='evidence';panels();$('context-title').focus();}
@@ -180,4 +190,34 @@ $('latest').onclick=()=>{$('scroll').scrollTop=$('scroll').scrollHeight;};
 document.addEventListener('keydown',e=>{
  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'&&!$('approval').open){e.preventDefault();setRail(true,true);}
 });
+const iconPaths={
+ terminal:'M3 4h18v16H3z M7 8l4 4-4 4 M13 16h4',
+ details:'M4 4h16v16H4z M4 9h16 M14 9v11',
+ attachment:'M9 15l6-6a3 3 0 014 4l-8 8a5 5 0 01-7-7l8-8',
+ send:'M12 19V5 M6 11l6-6 6 6'
+};
+document.querySelectorAll('[data-icon]').forEach(button=>{
+ button.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+iconPaths[button.dataset.icon]+'"/></svg>';
+});
+$('attachment').onclick=()=>{
+ thread.attachment=!thread.attachment;save();
+ $('attachment').setAttribute('aria-pressed',thread.attachment);
+ info(thread.attachment?'Synthetic image attached.':'Synthetic image removed.');
+};
+const sizeKey=storageKey+'-size';
+const updateSize=()=>{
+ const size=$('font-size').value;
+ document.documentElement.style.fontSize=size+'%';
+ localStorage.setItem(sizeKey,size);
+};
+$('font-size').value=['100','112.5','125'].includes(localStorage.getItem(sizeKey))?localStorage.getItem(sizeKey):'100';
+$('font-size').onchange=updateSize;
+updateSize();
+const conversation=document.querySelector('.conversation');
+new ResizeObserver(([{contentRect:{width,height}}])=>{
+ const cardWidth=17.5*parseFloat(getComputedStyle(document.documentElement).fontSize);
+ const fit=resolveThreadDetailsCardLayout({container:{width,height},width:cardWidth,lane:{padding:24,minChatWidth:440},frame:null});
+ $('thread-details').classList.toggle('floating-card',Boolean(fit));
+ if(fit)$('thread-details').style.setProperty('--card-max',fit.height+'px');
+}).observe(conversation);
 activate(state.active);language();
