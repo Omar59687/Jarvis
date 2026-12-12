@@ -134,3 +134,41 @@ dialog{width:min(490px,calc(100vw - 48px));box-sizing:border-box}
 .page-hidden :is(.nebula,.star-depth,.meteor){animation-play-state:paused}
 .reduce-motion :is(.nebula,.star-depth,.meteor){animation:none}
 @media(prefers-reduced-motion:reduce){.nebula,.star-depth,.meteor{animation:none}}
+
+/* Size chrome in CSS pixels so it adapts to the effective Windows viewport. */
+:root {
+ font-family: var(--jarvis-sans);
+ font-size: clamp(.8125rem, calc(.7rem + .19vw), 1rem);
+ --focus: var(--jarvis-focus);
+ --galaxy-gutter: clamp(.625rem, 1vw, 1.125rem);
+ --galaxy-rail: clamp(12rem, 17vw, 19.5rem);
+}
+#rail { box-sizing: border-box; inset-inline-start: var(--galaxy-gutter); width: var(--galaxy-rail); padding: .75rem; max-height: calc(100dvh - 9rem); }
+.legend, .presence { inset-inline-end: var(--galaxy-gutter); }
+.legend { width: clamp(8.25rem, 10vw, 11.25rem); padding: .65rem; max-height: 36dvh; overflow: auto; }
+.legend summary { cursor: pointer; }
+#fields label { grid-template-columns: minmax(0, 1fr) minmax(3rem, 37%) 2rem; }
+button, select, input { min-height: 1.85rem; }
+input[type=checkbox] { min-height: 0; }
+.camera { max-width: calc(100% - 2 * var(--galaxy-gutter)); }
+.dock { bottom: var(--galaxy-gutter); max-width: calc(100% - 2 * var(--galaxy-gutter)); }
+#composer { box-sizing: border-box; width: clamp(18rem, 34vw, 35.625rem); min-width: 0; }
+.round { flex: none; width: clamp(2.1rem, 3.25vw, 3.1875rem); height: clamp(2.1rem, 3.25vw, 3.1875rem); }
+@media (max-width: 62rem) {
+ .dock { flex-wrap: wrap; justify-content: center; width: min(33rem, calc(100% - 2 * var(--galaxy-gutter))); }
+ #composer { width: 100%; }
+ .presence { top: 40%; }
+}
+@media (max-width: 47.5rem), (max-height: 37.5rem) {
+ .camera { top: 3.5rem; }
+ .legend { width: 8.25rem; max-height: 30dvh; }
+ .presence { top: 38%; width: clamp(6.25rem, 17vw, 10rem); }
+ #core { width: min(100%, 8.25rem, 24dvh); }
+ #rail { inset-block: var(--galaxy-gutter); max-height: none; width: min(17rem, 78vw); z-index: 4; }
+ #reply { max-height: 12dvh; }
+}
+@media (max-width: 30rem) {
+ #composer { grid-template-columns: minmax(0, 1fr); }
+ #mode { justify-self: start; }
+ .legend { width: 6.75rem; }
+}

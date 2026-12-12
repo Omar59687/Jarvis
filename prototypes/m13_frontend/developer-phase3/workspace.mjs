@@ -18,8 +18,8 @@ function rail(){
 }
 function timeline(){
  $('timeline').innerHTML='<article class="turn user">'+(session.id==='atlas'?'<img src="capture.svg" width="440" height="170" alt="Synthetic launch preview showing date input 2031-04-12">':'')+html(session.request)+'</article>'+
- '<article class="turn"><p>Reviewed the synthetic snapshot using <code>$'+html(session.skill)+'</code>.</p><details class="event"><summary>Tool activity · Inspect source</summary><p><code dir="ltr">'+html(session.file)+'</code> · synthetic read result</p></details>'+
- '<p>'+html(session.plan)+'</p><button data-open-plan>Review exact plan</button> <small>'+html(thread.status)+'</small></article>'+
+ '<article class="turn prose"><p>Reviewed the synthetic snapshot using <code>$'+html(session.skill)+'</code>.</p><details class="event"><summary>Tool activity · Inspect source</summary><p><code dir="ltr">'+html(session.file)+'</code> · synthetic read result</p></details>'+
+ '<h2>'+label('Proposed change','التغيير المقترح')+'</h2><p>'+html(session.plan)+'</p><button data-open-plan>Review exact plan</button> <small>'+html(thread.status)+'</small></article>'+
  (thread.status==='running'?'<article class="turn" role="status">Running simulated verification…</article>':'')+
  (thread.status==='verified'?'<article class="turn"><p>Demo verification completed. One file changed in the repair turn.</p><button data-panel="diff">View diff</button> <button data-panel="evidence">Evidence</button></article>':'')+
  thread.messages.map(m=>'<article class="turn '+(m.type==='user'?'user':'')+'" dir="auto">'+html(m.text)+'</article>').join('');
@@ -45,7 +45,8 @@ function panels(){
  }else{
    content='<p>Active workspace · Atlas Lantern</p><button data-panel="evidence">Open source evidence</button>';
  }
- $('context').innerHTML='<header><h2 id="context-title" tabindex="-1">'+headings[p]+'</h2><button data-close>Close</button></header>'+content;
+ $('context').innerHTML='<header><h2 id="context-title" tabindex="-1">'+headings[p]+'</h2><div class="panel-actions"><button id="panel-width" aria-pressed="'+document.body.classList.contains('wide-context')+'">'+label('Expand','توسيع')+'</button><button data-close>'+label('Close','إغلاق')+'</button></div></header>'+content;
+ $('panel-width').onclick=e=>e.currentTarget.setAttribute('aria-pressed',document.body.classList.toggle('wide-context'));
  if(p==='diff')$('turn').value=thread.turn;
  }
  $('output').hidden=!thread.output;
@@ -91,7 +92,7 @@ document.addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b)return;
  if(b.dataset.session||b.dataset.review){
    activate(b.dataset.session||b.dataset.review);
-   if(matchMedia('(max-width:760px)').matches)document.body.classList.add('rail-closed');
+   if(railMedia.matches)setRail(false);
    if(b.dataset.review)openPlan();else $('draft').focus({preventScroll:true});
  }
  if(b.hasAttribute('data-open-plan'))openPlan();
@@ -105,11 +106,24 @@ document.addEventListener('click',e=>{
    (panelOpener?.isConnected?panelOpener:$('draft')).focus();
  }
 });
+$('context').addEventListener('keydown',e=>{
+ if(e.key==='Escape')$('context').querySelector('[data-close]')?.click();
+});
 $('context').onchange=e=>{if(e.target.id==='turn'){thread.turn=e.target.value;save();panels();$('turn').focus();}};
 $('search').oninput=rail;
-$('toggle-rail').onclick=()=>{const closed=document.body.classList.toggle('rail-closed');$('toggle-rail').setAttribute('aria-expanded',!closed);if(!closed)$('search').focus();};
-if(matchMedia('(max-width:760px)').matches)document.body.classList.add('rail-closed');
-$('toggle-rail').setAttribute('aria-expanded',!document.body.classList.contains('rail-closed'));
+const railMedia=matchMedia('(max-width: 47.5rem)');
+function setRail(open, restoreFocus=false){
+ document.body.classList.toggle('rail-closed',!open);
+ $('toggle-rail').setAttribute('aria-expanded',open);
+ if(restoreFocus)$(open?'search':'toggle-rail').focus();
+}
+$('toggle-rail').onclick=()=>setRail(document.body.classList.contains('rail-closed'),true);
+$('close-rail').onclick=()=>setRail(false,true);
+$('rail').addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&railMedia.matches)setRail(false,true);
+});
+railMedia.addEventListener('change',e=>setRail(!e.matches,$('rail').contains(document.activeElement)));
+setRail(!railMedia.matches);
 function language(){
  document.documentElement.dir=state.arabic?'rtl':'ltr';document.documentElement.lang=state.arabic?'ar':'en';
  document.querySelectorAll('[data-en]').forEach(e=>{e.textContent=label(e.dataset.en,e.dataset.en==='Synthetic preview'?'معاينة اصطناعية':'مساحة التطوير');});
@@ -164,6 +178,6 @@ $('scroll').onscroll=()=>{
 };
 $('latest').onclick=()=>{$('scroll').scrollTop=$('scroll').scrollHeight;};
 document.addEventListener('keydown',e=>{
- if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'&&!$('approval').open){e.preventDefault();document.body.classList.remove('rail-closed');$('toggle-rail').setAttribute('aria-expanded','true');$('search').focus();}
+ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'&&!$('approval').open){e.preventDefault();setRail(true,true);}
 });
 activate(state.active);language();

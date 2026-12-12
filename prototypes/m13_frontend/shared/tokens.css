@@ -1,0 +1,28 @@
+/* Nightly neutral palette and T3 Code font stacks. See SOURCE.md. */
+:root {
+  color-scheme: dark;
+  --jarvis-sans: -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+  --jarvis-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --jarvis-canvas: #000;
+  --jarvis-sidebar: #000;
+  --jarvis-chrome: #0a0a0a;
+  --jarvis-surface: #111;
+  --jarvis-hover: #141414;
+  --jarvis-selected: #1a1b1b;
+  --jarvis-message: #1e1e1e;
+  --jarvis-text: #f5f5f5;
+  --jarvis-muted: #a3a3a3;
+  --jarvis-border: #191919;
+  --jarvis-control-border: #353535;
+  --jarvis-focus: #9ed5de;
+  --jarvis-action: #204957;
+  --jarvis-action-hover: #2c5d6a;
+  --jarvis-amber: #d8ae66;
+  --jarvis-space-1: .25rem;
+  --jarvis-space-2: .5rem;
+  --jarvis-space-3: .75rem;
+  --jarvis-space-4: 1rem;
+  --jarvis-radius-control: .375rem;
+  --jarvis-radius-composer: 1rem;
+  --jarvis-reading: 46rem;
+}

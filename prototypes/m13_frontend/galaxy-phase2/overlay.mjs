@@ -66,7 +66,7 @@ $('search').onkeydown=e=>{
  if(e.key==='Escape'){$('nodes').hidden=true;$('result-count').hidden=true;}
  if(e.key==='ArrowDown'){$('nodes').querySelector('button')?.focus();e.preventDefault();}
 };
-const homeNarrow=matchMedia('(max-width:850px)');
+const homeNarrow=matchMedia('(max-width: 62rem), (max-height: 37.5rem)');
 function homeRail(open,moveFocus){$('rail').hidden=!open;$('rail-toggle').hidden=open;$('rail-toggle').setAttribute('aria-expanded',open);if(moveFocus)$(open?'search':'rail-toggle').focus();}
 $('rail-toggle').onclick=()=>homeRail(true,true);$('rail-close').onclick=()=>homeRail(false,true);
 homeNarrow.addEventListener('change',()=>homeRail(!homeNarrow.matches,false));homeRail(!homeNarrow.matches,false);
@@ -174,3 +174,13 @@ $('reduce').addEventListener('change',syncHomeMotion);
 reduced.addEventListener('change',syncHomeMotion);
 document.addEventListener('visibilitychange',syncHomeMotion);
 syncAtmosphere();syncHomeMotion();
+
+// Adjust projection only. Orbit, target, saved poses and both presets stay intact.
+function homeFrameViewport(){
+  const aspect = innerWidth / Math.max(1, innerHeight);
+  const camera = graph.camera();
+  camera.zoom = Math.min(1, aspect / 1.55);
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', homeFrameViewport);
+homeFrameViewport();
