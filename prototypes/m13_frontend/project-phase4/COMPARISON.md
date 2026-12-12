@@ -1,0 +1,7 @@
+# Reference and verification ledger
+
+- Owner screenshots: 091328 for project heading and properties, 091334 and the final board reference for quiet column guides and card rhythm, 091353 and 091409 for grouped list density, milestone close-up for diamond rows, and the issue/detail screenshots for flat sections and the trailing properties area.
+- Public interaction references: [projects](https://linear.app/docs/projects), [board and list](https://linear.app/docs/board-layout), [filters](https://linear.app/docs/filters), [milestones](https://linear.app/docs/project-milestones). Original UI implementation and synthetic content using shared Jarvis tokens. No Linear imagery, source or wallpaper is bundled.
+- Round 1: Captured Overview, pilot board and narrow inspector in Chromium. Overview resource controls were larger than the reference's text links. The filtered board had only one card per status, masking actual column density. Inspector retained the expected key/title/properties hierarchy and readable evidence status at 390px.
+- Round 2: Flattened resource links, lightened card and heading weights, and captured the full board. Jarvis deliberately displays revision-sensitive verification instead of predicted delivery charts. Native selects and a short synthetic task set remain visible differences.
+- Verification is headless Chromium CSS viewport testing. Windows DPI, owner visual acceptance and cross-frame live graph routing remain unverified.
