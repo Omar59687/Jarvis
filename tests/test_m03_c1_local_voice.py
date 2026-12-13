@@ -48,6 +48,13 @@ class FakeGenerator:
 
     def generate(self, prompt: str, model: str, *, system_prompt: str | None = None,
                  temperature: float = 0.3, max_output_tokens: int = 192):
+        if isinstance(system_prompt, str) and system_prompt.startswith("Classify one Jarvis user request"):
+            return GenerationResult(
+                model=model,
+                text='{"schema_version":1,"intent":"conversation","tool":null,"arguments":{},'
+                     '"clarification":null}',
+                done=True,
+            )
         self.calls.append((prompt, model, system_prompt, max_output_tokens))
         return GenerationResult(model=model, text=self.reply, done=True)
 

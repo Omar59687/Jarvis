@@ -36,7 +36,21 @@ class FakeGenerator:
         self.completed = threading.Event()
         self.block = False
 
-    def generate(self, prompt, model, *, system_prompt=None, max_output_tokens=192):
+    def generate(self, prompt, model, *, system_prompt=None, temperature=0.3, max_output_tokens=192):
+        if isinstance(system_prompt, str) and system_prompt.startswith("Classify one Jarvis user request"):
+            self.entered.set()
+            if self.block:
+                self.release.wait(timeout=4)
+            if self.error is not None:
+                self.completed.set()
+                raise self.error
+            self.completed.set()
+            return GenerationResult(
+                model=model,
+                text='{"schema_version":1,"intent":"conversation","tool":null,"arguments":{},'
+                     '"clarification":null}',
+                done=True,
+            )
         self.calls.append((prompt, model, system_prompt, max_output_tokens))
         self.entered.set()
         if self.block:
@@ -321,7 +335,8 @@ class M03B1LocalChatTests(unittest.TestCase):
         self.assertEqual(self.chat(cookie=cookie, csrf=csrf, message="Do not retain this failed turn")[0], 502)
         self.generator.error = None
         self.assertEqual(self.chat(cookie=cookie, csrf=csrf, message="Next turn")[0], 200)
-        self.assertNotIn("Do not retain this failed turn", self.generator.calls[1][0])
+        self.assertEqual(len(self.generator.calls), 1)
+        self.assertNotIn("Do not retain this failed turn", self.generator.calls[0][0])
 
     def test_duplicate_generation_is_rejected_and_chat_rate_is_bounded(self):
         cookie, csrf = self.pair()
@@ -334,7 +349,7 @@ class M03B1LocalChatTests(unittest.TestCase):
         self.assertTrue(self.generator.entered.wait(timeout=2))
         status, _, _ = self.chat(cookie=cookie, csrf=csrf, message="duplicate")
         self.assertEqual(status, 409)
-        self.assertEqual(len(self.generator.calls), 1)
+        self.assertEqual(len(self.generator.calls), 0)
         self.generator.release.set()
         first.join(timeout=5)
         self.assertFalse(first.is_alive())
@@ -432,6 +447,10 @@ class M03B1LocalChatTests(unittest.TestCase):
             def request(self, url, body, timeout, max_response_bytes):
                 payload = json.loads(body.decode("utf-8"))
                 self.requests.append((url, payload, timeout))
+                if payload.get("system_prompt", "").startswith("Classify one Jarvis user request"):
+                    response = ('{"schema_version":1,"intent":"conversation","tool":null,"arguments":{},'
+                                '"clarification":null}')
+                    return 200, json.dumps({"output": [{"type": "message", "content": response}]}).encode()
                 return 200, json.dumps({"output": [{"type": "message", "content": "I’m well, thanks."}]}).encode()
 
         transport = FakeBionicTransport()

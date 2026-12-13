@@ -667,3 +667,35 @@ permission before using workspace-scoped conversation history and again before
 returning a response. Workspace knowledge mode retains existing document and
 approved-memory RAG, permission checks, citation validation, and no-evidence
 abstention. No automatic intent classifier or model was added.
+
+### M13-A Natural-language intent routing (2026-12-12)
+
+**Confirmed:** M13-A adds a provider-neutral, strict JSON proposal contract to
+the existing authenticated general-chat path. Typed requests and speech
+transcripts use the same `/api/v1/chat` route and trusted dispatcher. The
+server supplies only current-workspace project, repository, and (when WRITE is
+present) approved-folder identifiers to the local intent classifier. The
+classifier is not an authorization authority and cannot select tools or
+resources outside that server-built allowlist.
+
+**Implemented:** A normal conversation continues through the existing response
+generation path. Authorized project reads and commit-pinned repository analysis
+call their existing services. Planning returns a reviewable, unapproved plan
+proposal without creating or executing a mission. Folder creation calls the
+existing approved-root prepare/preview path only; the exact digest-bound action
+is applied only through the existing authenticated click-confirm route. Ambiguous requests return a clarification and store a bounded, session-scoped
+`PendingIntent` (180s TTL, max 2 turns) that preserves pending action
+parameters across affirmative, negative, and corrective follow-ups, expires
+automatically, and clears on workspace switch, cancellation, or permission
+revocation; conversational confirmation prepares a preview only and never
+authorizes filesystem mutation. Malformed/unavailable tool proposals fail
+closed. Workspace permission checks, repository snapshot checks, strict
+citations, voice-action denial, M09 execution denial, M12-B delegation denial,
+and read-only GitHub policy remain unchanged.
+
+**Deferred:** This routing slice does not add arbitrary tools, project writes,
+repository edits, process execution, browser actions, GitHub writes, external
+delegation, skill execution, or autonomous workflow execution. The additional
+local intent-classification inference per general-chat turn is bounded by the
+configured provider timeout; performance measurement remains part of later
+acceptance.

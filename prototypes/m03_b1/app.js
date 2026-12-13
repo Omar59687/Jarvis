@@ -2,6 +2,7 @@ import { NODES, EDGES, connectedNodeIds, searchNodeIds, classifyNode, createFram
 import {
   chatInputPlaceholder,
   conversationChatPayload,
+  parseIntentResponse,
   memoryProposalPayload,
   memoryProposalError,
 } from "/chat-ui-state.mjs";
@@ -343,6 +344,12 @@ const CHAT_ERRORS = {
   model_not_installed: ["The configured model is unavailable. Check its name and local installation, then restart Jarvis.", "النموذج المضبوط غير متاح. تحقق من اسمه وتثبيته محليًا ثم أعد تشغيل جارفس."],
   model_unavailable: ["Could not reach the configured local model service. Check that it is running locally.", "تعذر الوصول إلى خدمة النموذج المحلية المضبوطة. تحقق من تشغيلها محليًا."],
   generation_timeout: ["Local model timed out. Try again when it is ready.", "انتهت مهلة النموذج المحلي. حاول مجددًا بعد جاهزيته."],
+  intent_routing_invalid: ["Jarvis could not safely classify this request. Rephrase it; no tool was called.", "تعذر على جارفس تصنيف الطلب بأمان. أعد صياغته؛ لم يتم استدعاء أي أداة."],
+  intent_capability_unavailable: ["That capability is not available through this assistant workflow.", "هذه الإمكانية غير متاحة عبر سير عمل المساعد."],
+  intent_resource_unavailable: ["That project, repository, or folder is not authorized in the selected workspace.", "هذا المشروع أو المستودع أو المجلد غير مصرح به في مساحة العمل المحددة."],
+  intent_resource_ambiguous: ["More than one authorized resource matches. Specify which project, repository, or folder you mean.", "تطابق أكثر من مورد مصرح به. حدّد المشروع أو المستودع أو المجلد المقصود."],
+  workspace_write_required: ["Folder creation requires write permission in this workspace.", "يتطلب إنشاء المجلد صلاحية الكتابة في مساحة العمل."],
+  folder_preview_rejected: ["Jarvis could not create a safe folder preview. No folder was changed.", "تعذر على جارفس إنشاء معاينة آمنة للمجلد. لم يتم تغيير أي مجلد."],
   rate_limited: ["Too many requests. Wait a moment before sending another message.", "طلبات كثيرة. انتظر قليلًا قبل إرسال رسالة أخرى."],
   chat_in_progress: ["A local response is already being generated.", "يجري إنشاء رد محلي بالفعل."],
   generation_failed: ["The local model could not complete this request.", "تعذر على النموذج المحلي إكمال هذا الطلب."],
@@ -4479,8 +4486,29 @@ async function sendChatMessage(message, { fromVoice = false, voiceGeneration = v
         || typeof value.reply !== "string" || !value.reply.trim() || value.reply.length > 16000) {
       throw new Error("invalid_response");
     }
+    const intentView = parseIntentResponse(value);
+    if (!intentView) throw new Error("invalid_response");
     pending.classList.remove("pending");
     pending.textContent = value.reply;
+    if (value.tool_result && typeof value.tool_result === "object") {
+      const detailText = JSON.stringify(value.tool_result, null, 2);
+      const details = document.createElement("pre");
+      details.className = "chat-entry assistant tool-result";
+      details.dir = "auto";
+      details.textContent = detailText.length > 12000
+        ? `${detailText.slice(0, 12000)}\n[truncated]`
+        : detailText;
+      chatTranscript.append(details);
+      chatTranscript.scrollTop = chatTranscript.scrollHeight;
+    }
+    if (intentView.actionPreview) {
+      applyPendingActionPreview(
+        intentView.actionPreview.preview,
+        intentView.actionPreview.file_preview,
+      );
+      document.querySelector("#personal-assistant-panel")
+        ?.scrollIntoView({ block: "nearest" });
+    }
     loadIntelligenceStatus();
     if (activeWorkspaceId) {
       latestEvidenceResponse = value;

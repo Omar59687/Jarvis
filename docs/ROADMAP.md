@@ -216,6 +216,17 @@ by this closure. See [M12-E acceptance and closure evidence](M12E_PERSONAL_ASSIS
 
 ### M13 — Production Readiness
 
+**M13-A (first implementation slice):** Natural-language intent, typed
+tool-routing, and bounded pending-intent clarification are implemented and
+owner-accepted on `feature/m13-a-intent-tool-routing` (PR review and merge
+pending). It reuses existing authenticated project, repository,
+mission-planning, and approved-folder preview services. No arbitrary model tool
+invocation, pre-approval mutation, production execution, external delegation,
+or GitHub write is enabled. See
+[M13-A intent and tool routing](M13A_INTENT_TOOL_ROUTING.md) for the dependency
+order, acceptance requirements, owner acceptance evidence, and remaining
+limitations.
+
 - **Confirmed Jarvis V1 product requirement:** Complete frontend redesign before V1 release, replacing the current dashboard/VS Code/companion interaction model with a unified, accessible conversational engineering workflow. The user should describe a project goal in ordinary language; Jarvis should guide project/task understanding, show grounded plans and scope for review, request only necessary approvals, and report progress/results conversationally. Do not require users to manually enter project IDs, task keys, source paths, or protected test paths. This is a product/UI requirement, not authorization to weaken backend permission checks or execute work without approval.
 - Unified startup and shutdown.
 - Windows installer and onboarding.

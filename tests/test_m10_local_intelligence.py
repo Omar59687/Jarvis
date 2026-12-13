@@ -166,6 +166,13 @@ class ScriptedProvider:
 
     def generate(self, prompt: str, model: str, *, system_prompt: str | None = None,
                  temperature: float = 0.3, max_output_tokens: int = 192) -> GenerationResult:
+        if isinstance(system_prompt, str) and system_prompt.startswith("Classify one Jarvis user request"):
+            return GenerationResult(
+                model=model,
+                text='{"schema_version":1,"intent":"conversation","tool":null,"arguments":{},'
+                     '"clarification":null}',
+                done=True,
+            )
         if self.delay:
             time.sleep(self.delay)
         self.calls.append({"prompt": prompt, "model": model, "system_prompt": system_prompt})
