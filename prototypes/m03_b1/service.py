@@ -4792,6 +4792,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
     def _build_turn_intelligence(
         self, prompt: str, reply: str, *, has_workspace_evidence: bool,
         outcome: str | None = None, abstained: bool = False,
+        expected_output: OutputStructure | None = None,
     ) -> dict[str, object]:
         routing = self.server.intelligence_router.route(
             prompt,
@@ -4802,8 +4803,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         validation = self.server.answer_validator.validate(
             reply,
             expected_output=(
-                OutputStructure.CITATIONS if has_workspace_evidence
-                else routing.classification.output_structure
+                expected_output if expected_output is not None
+                else (OutputStructure.CITATIONS if has_workspace_evidence
+                      else routing.classification.output_structure)
             ),
         )
         uncertainty = list(validation.unresolved_uncertainty)
@@ -5109,6 +5111,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     self._json(503, {"error": "conversation_memory_unavailable"})
                     return
             orchestrator_result = None
+            single_call_fallback = False
             if chat_mode == "general":
                 if self.server.intent_router is not None:
                     dispatcher = self.server.intent_dispatcher
@@ -5180,7 +5183,9 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                         return
                     proposal = None
                     if (pending is not None and followup_kind == "affirmative"
-                            and pending.candidate_tool is not None):
+                            and IntentProposalParser.has_complete_candidate(
+                                pending.candidate_tool, pending.candidate_arguments,
+                            )):
                         # Clear before validation/dispatch so a revoked or failed
                         # candidate can never be replayed or resurrected.
                         self.server.sessions.clear_pending_intent(session_id)
@@ -5203,6 +5208,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                             catalog,
                             conversation_context=recent_turns,
                             pending_intent=pending,
+                            voice_mode=voice_mode,
                         )
                     if not self._chat_workspace_is_current(
                         session_id, workspace_id, history_generation,
@@ -5215,6 +5221,39 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     if proposal.intent is IntentKind.CONVERSATION:
                         if pending is not None:
                             self.server.sessions.clear_pending_intent(session_id)
+                        if proposal.reply is not None:
+                            single_validation = self.server.answer_validator.validate(
+                                proposal.reply,
+                                expected_output=OutputStructure.FREE_TEXT,
+                            )
+                            if not single_validation.has_fixable_errors:
+                                self._build_turn_intelligence(
+                                    message.strip(), proposal.reply,
+                                    has_workspace_evidence=False,
+                                    outcome="general_single_call",
+                                    abstained=False,
+                                    expected_output=OutputStructure.FREE_TEXT,
+                                )
+                                single_payload: dict[str, object] = {
+                                    "reply": proposal.reply,
+                                    "model": self.server.model,
+                                    "provider": self.server.provider_name,
+                                    "mode": "general",
+                                }
+                                if workspace_id is not None:
+                                    single_payload["workspace_id"] = workspace_id
+                                self._deliver_chat_turn(
+                                    session_id=session_id, record=record,
+                                    workspace_id=workspace_id,
+                                    expected_history_generation=history_generation,
+                                    user_text=message.strip(),
+                                    assistant_text=proposal.reply,
+                                    persistent_state=persistent_state,
+                                    chat_owner=chat_owner,
+                                    payload=single_payload,
+                                )
+                                return
+                            single_call_fallback = True
                     if proposal.intent is not IntentKind.CONVERSATION:
                         if record.actor_id is None:
                             self._json(409, {"error": "workspace_selection_required"})
@@ -5343,6 +5382,7 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     message.strip(),
                     raw_context=history_context,
                     system_prompt=f"{system_prompt} {reply_language_guidance(message)}",
+                    expected_output=OutputStructure.FREE_TEXT,
                     temperature=None,
                     max_output_tokens=None,
                     raise_provider_errors=True,
@@ -5531,7 +5571,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 except UnicodeEncodeError:
                     self._json(502, {"error": "generation_failed"})
                 else:
-                    self.server._last_intelligence_turn = orchestrator_result.to_dashboard_dict()
+                    turn_dict = orchestrator_result.to_dashboard_dict()
+                    if single_call_fallback:
+                        budget_info = turn_dict.get("inference_budget")
+                        if isinstance(budget_info, dict):
+                            budget_info["used_calls"] = int(budget_info.get("used_calls", 0)) + 1
+                            budget_info["correction_attempts"] = int(budget_info.get("correction_attempts", 0)) + 1
+                    self.server._last_intelligence_turn = turn_dict
                     self._deliver_chat_turn(
                         session_id=session_id, record=record, workspace_id=workspace_id,
                         expected_history_generation=history_generation,

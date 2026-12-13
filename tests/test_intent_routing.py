@@ -241,6 +241,101 @@ class IntentProposalParserTests(unittest.TestCase):
             "voice-test",
         )
 
+    def test_parser_accepts_optional_reply_only_for_conversation_and_rejects_on_tools(self):
+        conv = IntentProposalParser.parse(json.dumps({
+            "schema_version": 1,
+            "intent": "conversation",
+            "tool": None,
+            "arguments": {},
+            "clarification": None,
+            "reply": "Hello! How can I help?",
+        }), self.catalog)
+        self.assertIs(conv.intent, IntentKind.CONVERSATION)
+        self.assertEqual(conv.reply, "Hello! How can I help?")
+        self.assertEqual(set(conv.to_dict()), {"schema_version", "intent", "tool", "arguments", "clarification"})
+
+        # Null reply on a tool proposal is accepted; non-null reply on a tool proposal is rejected.
+        tool_null = IntentProposalParser.parse(json.dumps({
+            "schema_version": 1,
+            "intent": "information_retrieval",
+            "tool": "project.list",
+            "arguments": {},
+            "clarification": None,
+            "reply": None,
+        }), self.catalog)
+        self.assertIs(tool_null.tool, ToolName.PROJECT_LIST)
+        self.assertIsNone(tool_null.reply)
+
+        for bad_payload in (
+            {
+                "schema_version": 1, "intent": "information_retrieval",
+                "tool": "project.list", "arguments": {}, "clarification": None,
+                "reply": "Should not be allowed on tool calls",
+            },
+            {
+                "schema_version": 1, "intent": "conversation",
+                "tool": None, "arguments": {}, "clarification": None,
+                "reply": "x" * 4001,
+            },
+            {
+                "schema_version": 1, "intent": "conversation",
+                "tool": None, "arguments": {}, "clarification": None,
+                "reply": "bad\x00reply",
+            },
+        ):
+            with self.assertRaises(IntentRoutingError):
+                IntentProposalParser.parse(json.dumps(bad_payload), self.catalog)
+
+    def test_missing_required_tool_argument_converts_to_clarification_without_weakening_auth(self):
+        missing_path = IntentProposalParser.parse(json.dumps({
+            "schema_version": 1,
+            "intent": "action",
+            "tool": "personal.folder.create_preview",
+            "arguments": {"root_id": "c" * 32, "relative_path": None},
+            "clarification": None,
+        }), self.catalog)
+        self.assertIs(missing_path.intent, IntentKind.ACTION)
+        self.assertIsNone(missing_path.tool)
+        self.assertEqual(dict(missing_path.arguments), {})
+        self.assertIn("Approved", missing_path.clarification or "")
+
+        missing_path_with_model_clarification = IntentProposalParser.parse(json.dumps({
+            "schema_version": 1,
+            "intent": "action",
+            "tool": "personal.folder.create_preview",
+            "arguments": {"root_id": "c" * 32, "relative_path": None},
+            "clarification": "What should the new folder be named?",
+            "reply": None,
+        }), self.catalog)
+        self.assertIs(missing_path_with_model_clarification.intent, IntentKind.ACTION)
+        self.assertIsNone(missing_path_with_model_clarification.tool)
+        self.assertEqual(
+            missing_path_with_model_clarification.clarification,
+            "What should the new folder inside 'Approved' be named?",
+        )
+
+        missing_goal = IntentProposalParser.parse(json.dumps({
+            "schema_version": 1,
+            "intent": "planning",
+            "tool": "mission.plan",
+            "arguments": {"goal": "   "},
+            "clarification": None,
+        }), self.catalog)
+        self.assertIs(missing_goal.intent, IntentKind.PLANNING)
+        self.assertIsNone(missing_goal.tool)
+        self.assertTrue(missing_goal.clarification)
+
+        # Unauthorized root_id MUST still fail closed with resource_not_authorized!
+        with self.assertRaises(IntentRoutingError) as err:
+            IntentProposalParser.parse(json.dumps({
+                "schema_version": 1,
+                "intent": "action",
+                "tool": "personal.folder.create_preview",
+                "arguments": {"root_id": "d" * 32, "relative_path": None},
+                "clarification": None,
+            }), self.catalog)
+        self.assertEqual(err.exception.code, "resource_not_authorized")
+
 
 if __name__ == "__main__":
     unittest.main()
