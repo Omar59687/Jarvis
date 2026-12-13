@@ -27,6 +27,19 @@ from jarvis_core.llamacpp import LlamaServerClient, LlamaServerLifecycleAdapter,
 from jarvis_core.lmstudio import LMStudioBionicClient
 from jarvis_core.answer_validation import AnswerValidator
 from jarvis_core.intelligence_router import IntelligenceRouter, OutputStructure
+from jarvis_core.intent_routing import (
+    IntentCatalog,
+    IntentKind,
+    IntentProposalParser,
+    IntentRouter,
+    IntentRoutingError,
+    MAX_PENDING_INTENT_TURNS,
+    PENDING_INTENT_TTL_SECONDS,
+    PendingIntent,
+    classify_clarification_followup,
+    extract_pending_candidate,
+)
+from jarvis_core.intent_tool_dispatcher import IntentToolDispatcher
 from jarvis_core.model_lifecycle import (
     BionicLifecycleAdapter,
     CoordinatedModelProvider,
@@ -497,6 +510,7 @@ class SessionRecord:
     chat_generation: int = 0
     chat_owner: int | None = None
     turn_revision: int = 0
+    pending_intent: PendingIntent | None = None
 
 
 class SessionStore:
@@ -686,6 +700,7 @@ class SessionStore:
                     and record.persistent_memory_revision != memory_revision):
                 record.conversation_turns.clear()
                 record.persistent_conversation_id = None
+                record.pending_intent = None
                 record.history_generation += 1
                 record.turn_revision += 1
             record.persistent_memory_revision = memory_revision if enabled else None
@@ -701,8 +716,58 @@ class SessionStore:
                     record.conversation_turns.clear()
                     record.persistent_conversation_id = None
                     record.persistent_memory_revision = None
+                    record.pending_intent = None
                     record.history_generation += 1
                     record.turn_revision += 1
+
+    def get_pending_intent(
+        self, session_id: str, expected_workspace_id: str | None,
+        expected_history_generation: int,
+    ) -> PendingIntent | None:
+        now = self._clock()
+        with self._lock:
+            key = self._key(session_id)
+            record = self._records.get(key)
+            if record is None or self._expired(record, now):
+                self._records.pop(key, None)
+                return None
+            pending = record.pending_intent
+            if pending is None:
+                return None
+            if (expected_workspace_id is None
+                    or record.active_workspace_id != expected_workspace_id
+                    or record.history_generation != expected_history_generation
+                    or pending.workspace_id != expected_workspace_id
+                    or pending.history_generation != expected_history_generation
+                    or now >= pending.expires_at
+                    or pending.turns_remaining <= 0):
+                record.pending_intent = None
+                return None
+            return pending
+
+    def set_pending_intent(
+        self, session_id: str, expected_workspace_id: str | None,
+        expected_history_generation: int, pending: PendingIntent | None,
+    ) -> bool:
+        now = self._clock()
+        with self._lock:
+            key = self._key(session_id)
+            record = self._records.get(key)
+            if record is None or self._expired(record, now):
+                self._records.pop(key, None)
+                return False
+            if (record.active_workspace_id != expected_workspace_id
+                    or record.history_generation != expected_history_generation):
+                record.pending_intent = None
+                return False
+            record.pending_intent = pending
+            return True
+
+    def clear_pending_intent(self, session_id: str) -> None:
+        with self._lock:
+            record = self._records.get(self._key(session_id))
+            if record is not None:
+                record.pending_intent = None
 
     def begin_voice(self, session_id: str) -> tuple[str, SessionRecord | None]:
         now = self._clock()
@@ -741,6 +806,7 @@ class SessionStore:
                 record.conversation_turns.clear()
                 record.persistent_conversation_id = None
                 record.persistent_memory_revision = None
+                record.pending_intent = None
                 record.history_generation += 1
                 record.turn_revision += 1
             record.active_workspace_id = workspace_id
@@ -760,6 +826,7 @@ class SessionStore:
                 record.conversation_turns.clear()
                 record.persistent_conversation_id = None
                 record.persistent_memory_revision = None
+                record.pending_intent = None
                 record.history_generation += 1
                 record.turn_revision += 1
             record.active_workspace_id = None
@@ -839,6 +906,11 @@ class LocalChatServer(ThreadingHTTPServer):
             validator=self.answer_validator,
             coordinator=self.model_lifecycle,
             budget=ReasoningBudget(max_inference_calls=3, max_output_tokens=1536),
+        )
+        self.intent_router = (
+            IntentRouter(generator, model)
+            if generator is not None and isinstance(model, str) and model.strip()
+            else None
         )
         self._last_intelligence_turn: dict[str, object] | None = None
         self.actor_id = configured_actor
@@ -1010,6 +1082,22 @@ class LocalChatServer(ThreadingHTTPServer):
         self.personal_workflows = (
             PersonalMissionWorkflowAdapter(self.missions, MissionPlanningService())
             if self.missions is not None else None
+        )
+        self.intent_dispatcher = (
+            IntentToolDispatcher(
+                configured_database,
+                self.projects,
+                self.developer,
+                self.m12d.repository_intelligence,
+                self.personal_files,
+                self.personal_assistant,
+                self.personal_workflows.planner,
+            )
+            if (configured_database is not None and self.projects is not None
+                and self.developer is not None and self.m12d is not None
+                and self.personal_files is not None and self.personal_assistant is not None
+                and self.personal_workflows is not None)
+            else None
         )
         if configured_database is not None and configured_actor is not None:
             with configured_database._connection() as connection:
@@ -5022,6 +5110,230 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     return
             orchestrator_result = None
             if chat_mode == "general":
+                if self.server.intent_router is not None:
+                    dispatcher = self.server.intent_dispatcher
+                    catalog = (
+                        dispatcher.catalog(record.actor_id, workspace_id)
+                        if dispatcher is not None
+                        else IntentCatalog({}, {}, {})
+                    )
+                    recent_turns: list[dict[str, str]] = []
+                    if conversation_json and conversation_json != "[]":
+                        try:
+                            parsed_turns = json.loads(conversation_json)
+                            if isinstance(parsed_turns, list):
+                                for pair in parsed_turns:
+                                    if not isinstance(pair, dict):
+                                        continue
+                                    if isinstance(pair.get("user"), str):
+                                        recent_turns.append({"role": "user", "text": pair["user"]})
+                                    if isinstance(pair.get("assistant"), str):
+                                        recent_turns.append({"role": "assistant", "text": pair["assistant"]})
+                        except json.JSONDecodeError:
+                            recent_turns = []
+                    pending = self.server.sessions.get_pending_intent(
+                        session_id, workspace_id, history_generation,
+                    )
+                    followup_kind = (
+                        classify_clarification_followup(message.strip())
+                        if pending is not None else "other"
+                    )
+                    if pending is not None and followup_kind == "negative":
+                        self.server.sessions.clear_pending_intent(session_id)
+                        reply = "Cancelled. No action preview was prepared."
+                        self._build_turn_intelligence(
+                            message.strip(), reply,
+                            has_workspace_evidence=False,
+                            outcome="intent_tool_result",
+                            abstained=False,
+                        )
+                        self._deliver_chat_turn(
+                            session_id=session_id, record=record,
+                            workspace_id=workspace_id,
+                            expected_history_generation=history_generation,
+                            user_text=message.strip(), assistant_text=reply,
+                            persistent_state=persistent_state,
+                            chat_owner=chat_owner,
+                            payload={
+                                "reply": reply,
+                                "model": self.server.model,
+                                "provider": self.server.provider_name,
+                                "workspace_id": workspace_id,
+                                "intent_proposal": {
+                                    "schema_version": 1,
+                                    "intent": pending.intent.value,
+                                    "tool": None,
+                                    "arguments": {},
+                                    "clarification": None,
+                                },
+                                "tool_proposal": {
+                                    "schema_version": 1,
+                                    "intent": pending.intent.value,
+                                    "tool": None,
+                                    "arguments": {},
+                                    "clarification": None,
+                                    "status": "cancelled",
+                                },
+                                "mode": "general",
+                            },
+                        )
+                        return
+                    proposal = None
+                    if (pending is not None and followup_kind == "affirmative"
+                            and pending.candidate_tool is not None):
+                        # Clear before validation/dispatch so a revoked or failed
+                        # candidate can never be replayed or resurrected.
+                        self.server.sessions.clear_pending_intent(session_id)
+                        try:
+                            proposal = IntentProposalParser.validate_candidate(
+                                pending.intent,
+                                pending.candidate_tool,
+                                pending.candidate_arguments,
+                                catalog,
+                            )
+                        except IntentRoutingError as exc:
+                            if exc.code == "resource_not_authorized":
+                                self._json(403, {"error": "intent_resource_unavailable"})
+                            else:
+                                self._json(409, {"error": "intent_resource_unavailable"})
+                            return
+                    if proposal is None:
+                        proposal = self.server.intent_router.propose(
+                            message.strip(),
+                            catalog,
+                            conversation_context=recent_turns,
+                            pending_intent=pending,
+                        )
+                    if not self._chat_workspace_is_current(
+                        session_id, workspace_id, history_generation,
+                    ):
+                        return
+                    if workspace_id is not None and record.actor_id is not None:
+                        self.server.database.require_access(
+                            record.actor_id, workspace_id, Permission.READ,
+                        )
+                    if proposal.intent is IntentKind.CONVERSATION:
+                        if pending is not None:
+                            self.server.sessions.clear_pending_intent(session_id)
+                    if proposal.intent is not IntentKind.CONVERSATION:
+                        if record.actor_id is None:
+                            self._json(409, {"error": "workspace_selection_required"})
+                            return
+                        if workspace_id is None:
+                            self._json(409, {"error": "workspace_selection_required"})
+                            return
+                        if proposal.clarification is not None:
+                            now = self.server.sessions._clock()
+                            next_turns = (
+                                (pending.turns_remaining - 1)
+                                if pending is not None else MAX_PENDING_INTENT_TURNS
+                            )
+                            if next_turns > 0:
+                                cand_tool, cand_args = extract_pending_candidate(
+                                    proposal, message.strip(), catalog,
+                                )
+                                next_pending = PendingIntent(
+                                    workspace_id=workspace_id,
+                                    history_generation=history_generation,
+                                    intent=proposal.intent,
+                                    original_message=(
+                                        pending.original_message if pending is not None else message.strip()
+                                    ),
+                                    clarification=proposal.clarification,
+                                    created_at=pending.created_at if pending is not None else now,
+                                    expires_at=(
+                                        pending.expires_at if pending is not None
+                                        else now + PENDING_INTENT_TTL_SECONDS
+                                    ),
+                                    turns_remaining=next_turns,
+                                    candidate_tool=cand_tool,
+                                    candidate_arguments=cand_args,
+                                )
+                                self.server.sessions.set_pending_intent(
+                                    session_id, workspace_id, history_generation, next_pending,
+                                )
+                            else:
+                                self.server.sessions.clear_pending_intent(session_id)
+                            reply = proposal.clarification
+                            intent_payload = {
+                                "model": self.server.model,
+                                "provider": self.server.provider_name,
+                                "workspace_id": workspace_id,
+                                "intent_proposal": proposal.to_dict(),
+                                "tool_proposal": {
+                                    **proposal.to_dict(),
+                                    "status": "clarification_required",
+                                },
+                            }
+                        else:
+                            self.server.sessions.clear_pending_intent(session_id)
+                            if dispatcher is None:
+                                self._json(503, {"error": "intent_capability_unavailable"})
+                                return
+                            try:
+                                dispatch_result = dispatcher.dispatch(
+                                    proposal, actor_id=record.actor_id,
+                                    workspace_id=workspace_id, message=message.strip(),
+                                    catalog=catalog,
+                                )
+                                reply, intent_payload = (
+                                    dispatch_result.reply, dispatch_result.payload,
+                                )
+                            except PermissionError as exc:
+                                code = str(exc) if str(exc) == "workspace_write_required" else "action_unavailable"
+                                self._json(403, {"error": code})
+                                return
+                            except AccessDenied:
+                                self.server.database.require_access(
+                                    record.actor_id, workspace_id, Permission.READ,
+                                )
+                                self._json(404, {"error": "intent_resource_unavailable"})
+                                return
+                            except IntentRoutingError as exc:
+                                if exc.code == "resource_not_authorized":
+                                    self._json(403, {"error": "intent_resource_unavailable"})
+                                elif exc.code == "tool_invalid":
+                                    self._json(422, {"error": "intent_capability_unavailable"})
+                                else:
+                                    self._json(502, {"error": "intent_routing_invalid"})
+                                return
+                            except PersonalFolderError:
+                                self._json(400, {"error": "folder_preview_rejected"})
+                                return
+                            except StaleRepository:
+                                self._json(409, {"error": "repository_index_stale"})
+                                return
+                        if (workspace_id is not None and record.actor_id is not None
+                                and self.server.database is not None):
+                            self.server.database.require_access(
+                                record.actor_id, workspace_id, Permission.READ,
+                            )
+                        if not self._chat_workspace_is_current(
+                            session_id, workspace_id, history_generation,
+                        ):
+                            return
+                        self._build_turn_intelligence(
+                            message.strip(), reply,
+                            has_workspace_evidence=False,
+                            outcome="intent_tool_result",
+                            abstained=False,
+                        )
+                        self._deliver_chat_turn(
+                            session_id=session_id, record=record,
+                            workspace_id=workspace_id,
+                            expected_history_generation=history_generation,
+                            user_text=message.strip(), assistant_text=reply,
+                            persistent_state=persistent_state,
+                            chat_owner=chat_owner,
+                            payload={
+                                "reply": reply,
+                                "model": self.server.model,
+                                "provider": self.server.provider_name,
+                                **intent_payload,
+                                "mode": "general",
+                            },
+                        )
+                        return
                 system_prompt = self.server.voice_service.system_prompt_for_chat(
                     GENERAL_CHAT_SYSTEM_PROMPT,
                     voice_mode=voice_mode,
@@ -5116,6 +5428,17 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if current is not None and current.active_workspace_id == workspace_id:
                 self.server.sessions.clear_active_workspace(session_id)
             self._json(404, {"error": "workspace_unavailable"})
+        except IntentRoutingError as exc:
+            if exc.code == "resource_not_authorized":
+                self._json(403, {"error": "intent_resource_unavailable"})
+            elif exc.code == "resource_ambiguous":
+                self._json(409, {"error": "intent_resource_ambiguous"})
+            elif exc.code == "tool_invalid":
+                self._json(422, {"error": "intent_capability_unavailable"})
+            elif exc.code in {"provider_unavailable", "provider_response_invalid"}:
+                self._json(502, {"error": "generation_failed"})
+            else:
+                self._json(502, {"error": "intent_routing_invalid"})
         except (SearchIndexUnavailable, FTS5Unavailable, MemorySearchUnavailable):
             self._json(503, {"error": "evidence_unavailable"})
         except (ProviderModelUnavailable, OllamaModelUnavailable):

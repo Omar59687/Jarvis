@@ -23,6 +23,11 @@ class FakeProvider:
 
     def generate(self, prompt, model, *, system_prompt=None, temperature=0.3,
                  max_output_tokens=192):
+        if isinstance(system_prompt, str) and system_prompt.startswith("Classify one Jarvis user request"):
+            return GenerationResult(
+                model, '{"schema_version":1,"intent":"conversation","tool":null,"arguments":{},'
+                       '"clarification":null}', True,
+            )
         self.calls.append((prompt, model, system_prompt, temperature, max_output_tokens))
         if self.on_generate:
             self.on_generate()
