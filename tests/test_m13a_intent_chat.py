@@ -570,6 +570,86 @@ class M13AIntentChatTests(unittest.TestCase):
         self.assertEqual(res3["reply"], "No pending action.")
         self.assertFalse(target.exists())
 
+    def test_ordinary_conversation_completes_in_single_model_call_with_telemetry(self):
+        self.provider.responses.append(json.dumps({
+            "schema_version": 1,
+            "intent": "conversation",
+            "tool": None,
+            "arguments": {},
+            "clarification": None,
+            "reply": "Hello! I am ready to help.",
+        }))
+        st, body, _ = self._chat("Hello Jarvis", voice_mode=True)
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["reply"], "Hello! I am ready to help.")
+        self.assertNotIn("tool_proposal", body)
+        self.assertEqual(len(self.provider.calls), 1)
+
+        st_info, info, _ = self.request("GET", "/api/v1/intelligence/status")
+        self.assertEqual(st_info, 200)
+        self.assertEqual(info["last_turn"]["inference_budget"]["used_calls"], 1)
+        self.assertEqual(info["last_turn"]["validation_status"], "valid")
+
+    def test_single_call_conversation_with_arithmetic_error_falls_back_to_reasoning_repair(self):
+        self.provider.responses.extend((
+            json.dumps({
+                "schema_version": 1,
+                "intent": "conversation",
+                "tool": None,
+                "arguments": {},
+                "clarification": None,
+                "reply": "6 * 7 = 48.",
+            }),
+            "6 * 7 = 42.",
+        ))
+        st, body, _ = self._chat("Calculate 6 * 7")
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["reply"], "6 * 7 = 42.")
+        self.assertEqual(len(self.provider.calls), 2)
+        st_info, info, _ = self.request("GET", "/api/v1/intelligence/status")
+        self.assertEqual(st_info, 200)
+        self.assertEqual(info["last_turn"]["inference_budget"]["used_calls"], 2)
+        self.assertEqual(info["last_turn"]["inference_budget"]["correction_attempts"], 1)
+
+    def test_free_text_chat_mentioning_json_does_not_trigger_json_repair_retries(self):
+        self.provider.responses.extend((
+            route("conversation", None, {}),
+            "JSON is a lightweight text format for structured data exchange.",
+        ))
+        st, body, _ = self._chat("What is JSON and why do developers use it?")
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["reply"], "JSON is a lightweight text format for structured data exchange.")
+        # 1 intent classification + 1 prose answer, 0 spurious JSON repair retries.
+        self.assertEqual(len(self.provider.calls), 2)
+        st_info, info, _ = self.request("GET", "/api/v1/intelligence/status")
+        self.assertEqual(st_info, 200)
+        self.assertEqual(info["last_turn"]["inference_budget"]["correction_attempts"], 0)
+        self.assertEqual(info["last_turn"]["validation_status"], "valid")
+
+    def test_missing_required_folder_name_returns_clarification_and_resolves_followup_to_preview(self):
+        target = Path(self.approved_root.canonical_path) / "demo-folder"
+        self.provider.responses.extend((
+            route(
+                "action", "personal.folder.create_preview",
+                {"root_id": self.approved_root.id, "relative_path": None},
+            ),
+            route(
+                "action", "personal.folder.create_preview",
+                {"root_id": self.approved_root.id, "relative_path": "demo-folder"},
+            ),
+        ))
+        st1, res1, _ = self._chat("Create a new folder inside approved.")
+        self.assertEqual(st1, 200, res1)
+        self.assertEqual(res1["tool_proposal"]["status"], "clarification_required")
+        self.assertIn("approved", res1["reply"])
+        self.assertFalse(target.exists())
+
+        st2, res2, _ = self._chat("Name it demo-folder.")
+        self.assertEqual(st2, 200, res2)
+        self.assertEqual(res2["tool_proposal"]["status"], "approval_required")
+        self.assertEqual(res2["action_preview"]["file_preview"]["relative_path"], "demo-folder")
+        self.assertFalse(target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
