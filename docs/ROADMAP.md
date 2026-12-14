@@ -240,6 +240,18 @@ GitHub write gates remain unchanged. See
 acceptance evidence, optimized Bionic measurements, and differential review
 results.
 
+**M13-C1 (repository-aware engineering foundation):** Read-only,
+commit-pinned, task-revision-bound `engineering.plan` workflow step with
+validated, digest-bound `read_only_context_paths` / `writable_paths` /
+`creatable_paths`, symbol grounding, 8192-token Qwen context budgeting, and
+evidence-grounded test-framework guidance is implemented and owner-accepted on
+`feature/m13-c-local-engineering` (PR review and merge pending). Model-proposed
+scopes do not grant execution authorization, `REQ-FX-1` remained unconfirmed
+during acceptance and does not implicitly authorize C2 execution, and M09
+production execution gates remain preserved. M13-C2 remains unimplemented and
+gated behind its mandatory containment and security review. See
+[M13-C1 repository-aware engineering foundation](M13C1_ENGINEERING_FOUNDATION.md).
+
 - **Confirmed Jarvis V1 product requirement:** Complete frontend redesign before V1 release, replacing the current dashboard/VS Code/companion interaction model with a unified, accessible conversational engineering workflow. The user should describe a project goal in ordinary language; Jarvis should guide project/task understanding, show grounded plans and scope for review, request only necessary approvals, and report progress/results conversationally. Do not require users to manually enter project IDs, task keys, source paths, or protected test paths. This is a product/UI requirement, not authorization to weaken backend permission checks or execute work without approval.
 - Unified startup and shutdown.
 - Windows installer and onboarding.
