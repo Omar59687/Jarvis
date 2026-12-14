@@ -729,3 +729,28 @@ attempt with no fallback, `False` before approval / `True` afterward, and
 `9,754.5 MB` to `5,002.6–5,229.4 MB`. Production execution, external
 delegation, voice-action authorization, and GitHub write gates remain disabled.
 See [M13-B durable workflow supervisor](M13B_WORKFLOW_SUPERVISOR.md).
+
+### M13-C1 Repository-Aware Engineering Foundation (2026-12-14)
+
+**Confirmed:** M13-C1 extends existing local engineering planning and the M13-B
+`WorkflowSupervisor` to produce task-specific, commit-pinned,
+task-revision-bound, digest-bound engineering plans with separate
+`read_only_context_paths`, `writable_paths`, and `creatable_paths` while
+remaining strictly read-only regarding target repositories. Model-proposed
+scopes never grant execution authorization.
+
+**Implemented:** Added `ProposedFileScope`, `RepositoryEngineeringPlan`,
+`REPOSITORY_ENGINEERING_PLAN_RESPONSE_FORMAT`, and
+`parse_repository_engineering_plan(...)` in `jarvis_core/python_engineering.py`,
+plus `EngineeringPlanStepExecutor` (`step_kind="engineering.plan"`) in
+`jarvis_core/workflow_executors.py` and workflow routing in
+`jarvis_core/workflow_supervisor.py` (zero new database tables or services).
+Owner browser acceptance passed (`Workflow ID: 510b977616c5a3ed3814719973fffdf6`,
+real Qwen3.5-4B, 1 engineering planning attempt, 8192 context tokens, 1540
+estimated input tokens), and post-correction live re-acceptance passed
+(`Workflow ID: 8d2f3e4661571a95d7a214f273f80175`, 4/4 steps, `python -m unittest`,
+no protected-test edit recommendations, clean target repo, M09 gate
+`blocked_gated`). `REQ-FX-1` remained unconfirmed (`status="proposed"`) during
+acceptance and must not implicitly authorize M13-C2 execution. M13-C2 remains
+blocked pending its mandatory containment and security review. See
+[M13-C1 repository-aware engineering foundation](M13C1_ENGINEERING_FOUNDATION.md).

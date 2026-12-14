@@ -11,7 +11,8 @@ from threading import Event
 import ast
 import hashlib
 import json
-from typing import Any
+import re
+from typing import Any, Mapping
 
 from .answer_validation import check_python_syntax_only, extract_json_payload
 from .coding_agents import AgentChange, AgentProposal, AgentTaskInput, CodingTaskService
@@ -47,6 +48,24 @@ SAFE_PLANNING_MODEL_ERROR_CODES = frozenset({
     "engineering_evidence_digest_mismatch",
     "engineering_input_limit",
     "task_cancelled",
+    "proposed_scope_invalid",
+    "proposed_scope_path_invalid",
+    "proposed_scope_duplicate_path",
+    "proposed_scope_overlap",
+    "proposed_scope_protected_path",
+    "proposed_scope_path_not_in_snapshot",
+    "creatable_path_already_exists",
+    "proposed_scope_empty",
+    "relevant_file_invalid",
+    "relevant_file_not_in_snapshot",
+    "relevant_symbol_invalid",
+    "relevant_symbol_path_not_in_snapshot",
+    "relevant_symbol_not_in_snapshot",
+    "implementation_changes_missing",
+    "implementation_change_invalid",
+    "implementation_change_outside_scope",
+    "testing_strategy_invalid",
+    "acceptance_conditions_missing",
 })
 ENGINEERING_PLAN_RESPONSE_FORMAT: dict[str, Any] = {
     "type": "json_schema",
@@ -510,10 +529,509 @@ def validate_proposed_python_changes(proposal: AgentProposal) -> dict[str, Any]:
     }
 
 
+MAX_REPO_PLAN_SCOPE_PATHS = 20
+MAX_REPO_PLAN_FILES = 15
+MAX_REPO_PLAN_SYMBOLS = 20
+MAX_REPO_PLAN_CHANGES = 12
+MAX_REPO_PLAN_ITEMS = 12
+_PROTECTED_SCOPE_PARTS = frozenset({
+    ".github", "eval", "holdouts", "tests", "test", "verification", "verifications",
+})
+_REPO_PLAN_TOP_KEYS = frozenset({
+    "schema_version",
+    "summary",
+    "relevant_files",
+    "relevant_symbols",
+    "requirements",
+    "acceptance_criteria",
+    "proposed_scope",
+    "implementation_changes",
+    "testing_strategy",
+    "acceptance_conditions",
+    "risks",
+})
+_SCOPE_KEYS = frozenset({"read_only_context_paths", "writable_paths", "creatable_paths"})
+_RELEVANT_FILE_KEYS = frozenset({"path", "reason"})
+_RELEVANT_SYMBOL_KEYS = frozenset({"path", "symbol", "kind"})
+_CHANGE_KEYS = frozenset({"path", "operation", "summary", "symbols"})
+_TESTING_KEYS = frozenset({"test_targets", "verification_steps"})
+_HEX40_OR_64_RE = re.compile(r"[0-9a-f]{40}\Z|[0-9a-f]{64}\Z")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+REPOSITORY_ENGINEERING_PLAN_RESPONSE_FORMAT: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "repository_engineering_plan",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "schema_version": {"type": "integer", "enum": [1]},
+                "summary": {"type": "string", "minLength": 1},
+                "relevant_files": {
+                    "type": "array",
+                    "maxItems": MAX_REPO_PLAN_FILES,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "minLength": 1},
+                            "reason": {"type": "string", "minLength": 1},
+                        },
+                        "required": ["path", "reason"],
+                        "additionalProperties": False,
+                    },
+                },
+                "relevant_symbols": {
+                    "type": "array",
+                    "maxItems": MAX_REPO_PLAN_SYMBOLS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "minLength": 1},
+                            "symbol": {"type": "string", "minLength": 1},
+                            "kind": {"type": "string", "minLength": 1},
+                        },
+                        "required": ["path", "symbol", "kind"],
+                        "additionalProperties": False,
+                    },
+                },
+                "requirements": {
+                    "type": "array",
+                    "maxItems": MAX_REPO_PLAN_ITEMS,
+                    "items": {"type": "string", "minLength": 1},
+                },
+                "acceptance_criteria": {
+                    "type": "array",
+                    "maxItems": MAX_REPO_PLAN_ITEMS,
+                    "items": {"type": "string", "minLength": 1},
+                },
+                "proposed_scope": {
+                    "type": "object",
+                    "properties": {
+                        "read_only_context_paths": {
+                            "type": "array",
+                            "maxItems": MAX_REPO_PLAN_SCOPE_PATHS,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "writable_paths": {
+                            "type": "array",
+                            "maxItems": MAX_REPO_PLAN_SCOPE_PATHS,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "creatable_paths": {
+                            "type": "array",
+                            "maxItems": MAX_REPO_PLAN_SCOPE_PATHS,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                    },
+                    "required": ["read_only_context_paths", "writable_paths", "creatable_paths"],
+                    "additionalProperties": False,
+                },
+                "implementation_changes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_REPO_PLAN_CHANGES,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "minLength": 1},
+                            "operation": {"type": "string", "enum": ["modify", "create"]},
+                            "summary": {"type": "string", "minLength": 1},
+                            "symbols": {
+                                "type": "array",
+                                "maxItems": 10,
+                                "items": {"type": "string", "minLength": 1},
+                            },
+                        },
+                        "required": ["path", "operation", "summary", "symbols"],
+                        "additionalProperties": False,
+                    },
+                },
+                "testing_strategy": {
+                    "type": "object",
+                    "properties": {
+                        "test_targets": {
+                            "type": "array",
+                            "maxItems": MAX_ENGINEERING_TEST_TARGETS,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "verification_steps": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_REPO_PLAN_ITEMS,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                    },
+                    "required": ["test_targets", "verification_steps"],
+                    "additionalProperties": False,
+                },
+                "acceptance_conditions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_REPO_PLAN_ITEMS,
+                    "items": {"type": "string", "minLength": 1},
+                },
+                "risks": {
+                    "type": "array",
+                    "maxItems": MAX_ENGINEERING_RISKS,
+                    "items": {"type": "string", "minLength": 1},
+                },
+            },
+            "required": sorted(_REPO_PLAN_TOP_KEYS),
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+@dataclass(frozen=True)
+class ProposedFileScope:
+    """Validated, digest-bound proposed file scope. Never grants execution authorization."""
+
+    repository_id: str
+    commit_sha: str
+    snapshot_sha256: str
+    read_only_context_paths: tuple[str, ...]
+    writable_paths: tuple[str, ...]
+    creatable_paths: tuple[str, ...]
+    read_only_digests: tuple[tuple[str, str], ...]
+    writable_digests: tuple[tuple[str, str], ...]
+    scope_sha256: str
+    authorization_granted: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "authorization_granted": False,
+            "execution_authorized": False,
+            "repository_id": self.repository_id,
+            "commit_sha": self.commit_sha,
+            "snapshot_sha256": self.snapshot_sha256,
+            "read_only_context_paths": [
+                {"path": path, "content_sha256": digest}
+                for path, digest in self.read_only_digests
+            ],
+            "writable_paths": [
+                {"path": path, "content_sha256": digest}
+                for path, digest in self.writable_digests
+            ],
+            "creatable_paths": [
+                {"path": path, "exists_in_snapshot": False}
+                for path in self.creatable_paths
+            ],
+            "scope_sha256": self.scope_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class RepositoryEngineeringPlan:
+    """Task-specific, commit-pinned, digest-bound engineering plan (read-only)."""
+
+    summary: str
+    relevant_files: tuple[dict[str, str], ...]
+    relevant_symbols: tuple[dict[str, str], ...]
+    requirements: tuple[str, ...]
+    acceptance_criteria: tuple[str, ...]
+    proposed_scope: ProposedFileScope
+    implementation_changes: tuple[dict[str, Any], ...]
+    testing_strategy: dict[str, tuple[str, ...]]
+    acceptance_conditions: tuple[str, ...]
+    risks: tuple[str, ...]
+    plan_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "summary": self.summary,
+            "relevant_files": [dict(item) for item in self.relevant_files],
+            "relevant_symbols": [dict(item) for item in self.relevant_symbols],
+            "requirements": list(self.requirements),
+            "acceptance_criteria": list(self.acceptance_criteria),
+            "proposed_scope": self.proposed_scope.to_dict(),
+            "implementation_changes": [
+                {
+                    "path": item["path"],
+                    "operation": item["operation"],
+                    "summary": item["summary"],
+                    "symbols": list(item["symbols"]),
+                }
+                for item in self.implementation_changes
+            ],
+            "testing_strategy": {
+                "test_targets": list(self.testing_strategy["test_targets"]),
+                "verification_steps": list(self.testing_strategy["verification_steps"]),
+            },
+            "acceptance_conditions": list(self.acceptance_conditions),
+            "risks": list(self.risks),
+            "plan_sha256": self.plan_sha256,
+        }
+
+
+def _is_protected_scope_path(path: str) -> bool:
+    parts = [part.casefold() for part in path.replace("\\", "/").split("/")]
+    name = parts[-1] if parts else ""
+    return (
+        any(part in _PROTECTED_SCOPE_PARTS for part in parts)
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name in {"conftest.py", "pytest.ini", "tox.ini"}
+    )
+
+
+def _canonical_plan_sha256(payload: object) -> str:
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _validate_scope_path_list(raw: object, *, limit: int = MAX_REPO_PLAN_SCOPE_PATHS) -> tuple[str, ...]:
+    if type(raw) is not list or len(raw) > limit:
+        raise EngineeringModelError("proposed_scope_invalid")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text = _bounded_text(item, 240, "proposed_scope_path_invalid")
+        try:
+            canonical = CodingTaskService._proposal_path(text)
+        except (ValueError, TypeError):
+            raise EngineeringModelError("proposed_scope_path_invalid") from None
+        folded = canonical.casefold()
+        if folded in seen:
+            raise EngineeringModelError("proposed_scope_duplicate_path")
+        seen.add(folded)
+        out.append(canonical)
+    return tuple(sorted(out))
+
+
+def parse_repository_engineering_plan(
+    text: str,
+    *,
+    repository_id: str,
+    commit_sha: str,
+    snapshot_sha256: str,
+    indexed_digests: Mapping[str, str],
+    indexed_symbols: Mapping[str, frozenset[str] | set[str]],
+) -> RepositoryEngineeringPlan:
+    """Parse and strictly validate a repository-aware engineering plan against a commit snapshot.
+
+    Model-proposed scopes are validated and digest-bound but never grant execution authorization.
+    """
+    if (not isinstance(repository_id, str) or not repository_id.strip()
+            or not isinstance(commit_sha, str) or not _HEX40_OR_64_RE.fullmatch(commit_sha)
+            or not isinstance(snapshot_sha256, str) or not _HEX64_RE.fullmatch(snapshot_sha256)):
+        raise EngineeringModelError("engineering_input_invalid")
+    value = _parse_json(text, set(_REPO_PLAN_TOP_KEYS))
+    if type(value.get("schema_version")) is not int or value["schema_version"] != 1:
+        raise EngineeringModelError("model_output_schema_invalid")
+    summary = _bounded_text(value["summary"], MAX_ENGINEERING_SUMMARY_CHARS, "plan_summary_invalid")
+
+    # 1. Validate proposed_scope (disjoint, canonical, snapshot-bound, protected-path enforced)
+    raw_scope = value["proposed_scope"]
+    if type(raw_scope) is not dict or set(raw_scope) != _SCOPE_KEYS:
+        raise EngineeringModelError("proposed_scope_invalid")
+    ro_paths = _validate_scope_path_list(raw_scope["read_only_context_paths"])
+    writable_paths = _validate_scope_path_list(raw_scope["writable_paths"])
+    creatable_paths = _validate_scope_path_list(raw_scope["creatable_paths"])
+
+    ro_set, wr_set, cr_set = set(ro_paths), set(writable_paths), set(creatable_paths)
+    ro_fold = {p.casefold() for p in ro_paths}
+    wr_fold = {p.casefold() for p in writable_paths}
+    cr_fold = {p.casefold() for p in creatable_paths}
+    if (ro_fold & wr_fold) or (ro_fold & cr_fold) or (wr_fold & cr_fold):
+        raise EngineeringModelError("proposed_scope_overlap")
+    if any(_is_protected_scope_path(p) for p in writable_paths + creatable_paths):
+        raise EngineeringModelError("proposed_scope_protected_path")
+    if any(p not in indexed_digests for p in ro_paths + writable_paths):
+        raise EngineeringModelError("proposed_scope_path_not_in_snapshot")
+    indexed_fold = {p.casefold() for p in indexed_digests}
+    if any(p.casefold() in indexed_fold for p in creatable_paths):
+        raise EngineeringModelError("creatable_path_already_exists")
+    if not writable_paths and not creatable_paths:
+        raise EngineeringModelError("proposed_scope_empty")
+
+    ro_digests = tuple((p, str(indexed_digests[p])) for p in ro_paths)
+    wr_digests = tuple((p, str(indexed_digests[p])) for p in writable_paths)
+    scope_material = {
+        "repository_id": repository_id,
+        "commit_sha": commit_sha,
+        "snapshot_sha256": snapshot_sha256,
+        "read_only_context_paths": [{"path": p, "content_sha256": d} for p, d in ro_digests],
+        "writable_paths": [{"path": p, "content_sha256": d} for p, d in wr_digests],
+        "creatable_paths": [{"path": p, "exists_in_snapshot": False} for p in creatable_paths],
+    }
+    scope = ProposedFileScope(
+        repository_id=repository_id,
+        commit_sha=commit_sha,
+        snapshot_sha256=snapshot_sha256,
+        read_only_context_paths=ro_paths,
+        writable_paths=writable_paths,
+        creatable_paths=creatable_paths,
+        read_only_digests=ro_digests,
+        writable_digests=wr_digests,
+        scope_sha256=_canonical_plan_sha256(scope_material),
+        authorization_granted=False,
+    )
+
+    # 2. Validate relevant_files (grounded in commit-pinned snapshot)
+    raw_files = value["relevant_files"]
+    if type(raw_files) is not list or len(raw_files) > MAX_REPO_PLAN_FILES:
+        raise EngineeringModelError("relevant_file_invalid")
+    relevant_files: list[dict[str, str]] = []
+    seen_rel_files: set[str] = set()
+    for item in raw_files:
+        if type(item) is not dict or set(item) != _RELEVANT_FILE_KEYS:
+            raise EngineeringModelError("relevant_file_invalid")
+        raw_p = _bounded_text(item["path"], 240, "relevant_file_invalid")
+        try:
+            canon_p = CodingTaskService._proposal_path(raw_p)
+        except (ValueError, TypeError):
+            raise EngineeringModelError("relevant_file_invalid") from None
+        if canon_p not in indexed_digests:
+            raise EngineeringModelError("relevant_file_not_in_snapshot")
+        if canon_p in seen_rel_files:
+            raise EngineeringModelError("relevant_file_invalid")
+        seen_rel_files.add(canon_p)
+        reason = _bounded_text(item["reason"], 300, "relevant_file_invalid")
+        relevant_files.append({"path": canon_p, "reason": reason})
+
+    # 3. Validate relevant_symbols (grounded in indexed symbols for that file)
+    raw_symbols = value["relevant_symbols"]
+    if type(raw_symbols) is not list or len(raw_symbols) > MAX_REPO_PLAN_SYMBOLS:
+        raise EngineeringModelError("relevant_symbol_invalid")
+    relevant_symbols: list[dict[str, str]] = []
+    for item in raw_symbols:
+        if type(item) is not dict or set(item) != _RELEVANT_SYMBOL_KEYS:
+            raise EngineeringModelError("relevant_symbol_invalid")
+        raw_p = _bounded_text(item["path"], 240, "relevant_symbol_invalid")
+        try:
+            canon_p = CodingTaskService._proposal_path(raw_p)
+        except (ValueError, TypeError):
+            raise EngineeringModelError("relevant_symbol_invalid") from None
+        if canon_p not in indexed_digests:
+            raise EngineeringModelError("relevant_symbol_path_not_in_snapshot")
+        sym = _bounded_text(item["symbol"], 200, "relevant_symbol_invalid")
+        kind = _bounded_text(item["kind"], 60, "relevant_symbol_invalid")
+        known_syms = indexed_symbols.get(canon_p, frozenset())
+        if sym not in known_syms:
+            raise EngineeringModelError("relevant_symbol_not_in_snapshot")
+        relevant_symbols.append({"path": canon_p, "symbol": sym, "kind": kind})
+
+    # 4. Validate requirements, acceptance_criteria, acceptance_conditions, risks
+    def _string_list(key: str, *, min_items: int, max_items: int, max_chars: int, missing_code: str = "plan_list_invalid") -> tuple[str, ...]:
+        raw_list = value[key]
+        if type(raw_list) is not list or len(raw_list) > max_items:
+            raise EngineeringModelError("plan_list_invalid")
+        if len(raw_list) < min_items:
+            raise EngineeringModelError(missing_code)
+        return tuple(_bounded_text(entry, max_chars, "plan_item_invalid") for entry in raw_list)
+
+    requirements = _string_list("requirements", min_items=0, max_items=MAX_REPO_PLAN_ITEMS, max_chars=400)
+    acceptance_criteria = _string_list("acceptance_criteria", min_items=0, max_items=MAX_REPO_PLAN_ITEMS, max_chars=400)
+    acceptance_conditions = _string_list(
+        "acceptance_conditions",
+        min_items=1,
+        max_items=MAX_REPO_PLAN_ITEMS,
+        max_chars=400,
+        missing_code="acceptance_conditions_missing",
+    )
+    risks = _string_list("risks", min_items=0, max_items=MAX_ENGINEERING_RISKS, max_chars=MAX_ENGINEERING_RISK_CHARS)
+
+    # 5. Validate implementation_changes against proposed_scope
+    raw_changes = value["implementation_changes"]
+    if type(raw_changes) is not list or len(raw_changes) > MAX_REPO_PLAN_CHANGES:
+        raise EngineeringModelError("implementation_change_invalid")
+    if not raw_changes:
+        raise EngineeringModelError("implementation_changes_missing")
+    changes: list[dict[str, Any]] = []
+    for item in raw_changes:
+        if type(item) is not dict or set(item) != _CHANGE_KEYS:
+            raise EngineeringModelError("implementation_change_invalid")
+        raw_p = _bounded_text(item["path"], 240, "implementation_change_invalid")
+        try:
+            canon_p = CodingTaskService._proposal_path(raw_p)
+        except (ValueError, TypeError):
+            raise EngineeringModelError("implementation_change_invalid") from None
+        op = item["operation"]
+        if op not in {"modify", "create"}:
+            raise EngineeringModelError("implementation_change_invalid")
+        if op == "modify" and canon_p not in wr_set:
+            raise EngineeringModelError("implementation_change_outside_scope")
+        if op == "create" and canon_p not in cr_set:
+            raise EngineeringModelError("implementation_change_outside_scope")
+        change_summary = _bounded_text(item["summary"], 400, "implementation_change_invalid")
+        raw_syms = item["symbols"]
+        if type(raw_syms) is not list or len(raw_syms) > 10:
+            raise EngineeringModelError("implementation_change_invalid")
+        syms = tuple(_bounded_text(s, 160, "implementation_change_invalid") for s in raw_syms)
+        changes.append({"path": canon_p, "operation": op, "summary": change_summary, "symbols": syms})
+
+    # 6. Validate testing_strategy
+    raw_testing = value["testing_strategy"]
+    if type(raw_testing) is not dict or set(raw_testing) != _TESTING_KEYS:
+        raise EngineeringModelError("testing_strategy_invalid")
+    raw_targets = raw_testing["test_targets"]
+    raw_vsteps = raw_testing["verification_steps"]
+    if (type(raw_targets) is not list or len(raw_targets) > MAX_ENGINEERING_TEST_TARGETS
+            or type(raw_vsteps) is not list or not 1 <= len(raw_vsteps) <= MAX_REPO_PLAN_ITEMS):
+        raise EngineeringModelError("testing_strategy_invalid")
+    test_targets: list[str] = []
+    for t in raw_targets:
+        text_t = _bounded_text(t, MAX_ENGINEERING_TEST_TARGET_CHARS, "testing_strategy_invalid")
+        parts = text_t.split("::")
+        if len(parts) > 3:
+            raise EngineeringModelError("testing_strategy_invalid")
+        try:
+            canon_t = CodingTaskService._proposal_path(parts[0])
+        except (ValueError, TypeError):
+            raise EngineeringModelError("testing_strategy_invalid") from None
+        if len(parts) > 1:
+            if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,120}", seg) for seg in parts[1:]):
+                raise EngineeringModelError("testing_strategy_invalid")
+            canon_t = "::".join([canon_t, *parts[1:]])
+        test_targets.append(canon_t)
+    verification_steps = tuple(
+        _bounded_text(step, 400, "testing_strategy_invalid") for step in raw_vsteps
+    )
+    testing_strategy = {
+        "test_targets": tuple(dict.fromkeys(test_targets)),
+        "verification_steps": verification_steps,
+    }
+
+    plan_digest = _canonical_plan_sha256({
+        "summary": summary,
+        "relevant_files": relevant_files,
+        "relevant_symbols": relevant_symbols,
+        "requirements": list(requirements),
+        "acceptance_criteria": list(acceptance_criteria),
+        "proposed_scope": scope.to_dict(),
+        "implementation_changes": [
+            {**c, "symbols": list(c["symbols"])} for c in changes
+        ],
+        "testing_strategy": {
+            "test_targets": list(testing_strategy["test_targets"]),
+            "verification_steps": list(testing_strategy["verification_steps"]),
+        },
+        "acceptance_conditions": list(acceptance_conditions),
+        "risks": list(risks),
+    })
+    return RepositoryEngineeringPlan(
+        summary=summary,
+        relevant_files=tuple(relevant_files),
+        relevant_symbols=tuple(relevant_symbols),
+        requirements=requirements,
+        acceptance_criteria=acceptance_criteria,
+        proposed_scope=scope,
+        implementation_changes=tuple(changes),
+        testing_strategy=testing_strategy,
+        acceptance_conditions=acceptance_conditions,
+        risks=risks,
+        plan_sha256=plan_digest,
+    )
+
+
 __all__ = [
     "DEFAULT_ENGINEERING_MODEL", "ENGINEERING_MODELS",
     "ENGINEERING_PLAN_RESPONSE_FORMAT", "EngineeringModelError",
     "EngineeringPlan", "LocalPythonEngineeringAdapter",
-    "SAFE_PLANNING_MODEL_ERROR_CODES", "StaticPythonAnalysis",
-    "analyze_python_source", "validate_proposed_python_changes",
+    "ProposedFileScope", "REPOSITORY_ENGINEERING_PLAN_RESPONSE_FORMAT",
+    "RepositoryEngineeringPlan", "SAFE_PLANNING_MODEL_ERROR_CODES",
+    "StaticPythonAnalysis", "analyze_python_source",
+    "parse_repository_engineering_plan", "validate_proposed_python_changes",
 ]
