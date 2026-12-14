@@ -148,6 +148,7 @@ class InstalledModelInfo:
     params_string: str | None = None
     size_bytes: int | None = None
     max_context_length: int | None = None
+    loaded_context_length: int | None = None
 
     @property
     def is_llm(self) -> bool:
@@ -168,6 +169,7 @@ class InstalledModelInfo:
             "params_string": self.params_string,
             "size_bytes": self.size_bytes,
             "max_context_length": self.max_context_length,
+            "loaded_context_length": self.loaded_context_length,
         }
 
 
@@ -407,6 +409,7 @@ class BionicLifecycleAdapter:
             raw_type = str(entry.get("type") or "unknown").lower()
             model_type = "embeddings" if "embed" in raw_type else (raw_type if raw_type in {"llm", "vlm"} else "unknown")
             loaded_raw = entry.get("loaded_instances")
+            loaded_ctx: int | None = None
             if isinstance(loaded_raw, list):
                 instances: list[str] = []
                 for inst in loaded_raw:
@@ -414,6 +417,11 @@ class BionicLifecycleAdapter:
                         instances.append(inst.strip())
                     elif isinstance(inst, dict) and isinstance(inst.get("id"), str):
                         instances.append(inst["id"].strip())
+                        inst_cfg = inst.get("config")
+                        if isinstance(inst_cfg, dict) and loaded_ctx is None:
+                            raw_ctx = inst_cfg.get("context_length")
+                            if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0:
+                                loaded_ctx = int(raw_ctx)
                 loaded_instances = tuple(instances)
                 state = "loaded" if loaded_instances else "not_loaded"
             else:
@@ -434,6 +442,7 @@ class BionicLifecycleAdapter:
                     params_string=str(entry["params_string"]) if entry.get("params_string") else None,
                     size_bytes=int(size_val) if isinstance(size_val, int) and not isinstance(size_val, bool) else None,
                     max_context_length=int(ctx_val) if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) else None,
+                    loaded_context_length=loaded_ctx,
                 )
             )
         return tuple(models)
@@ -554,6 +563,23 @@ class ModelLifecycleCoordinator:
         """Return the latest recorded hardware telemetry snapshot without blocking."""
         with self._lock:
             return self._last_telemetry
+
+    def active_context_length(self, model_id: str | None = None) -> int | None:
+        """Return the active loaded context length reported by the runtime, if known."""
+        with self._lock:
+            target = model_id or self._active_model or self._default_model
+            if not self._last_models and self._backend is not None:
+                try:
+                    self.refresh_status(timeout=3.0)
+                except Exception:
+                    return None
+            for info in self._last_models:
+                if target and info.model_id == target and info.loaded_context_length:
+                    return info.loaded_context_length
+            for info in self._last_models:
+                if info.is_llm and info.is_loaded and info.loaded_context_length:
+                    return info.loaded_context_length
+            return None
 
     def refresh_status(self, *, timeout: float = 10.0) -> dict[str, Any]:
         """Inspect provider residency and hardware telemetry without mutating models."""

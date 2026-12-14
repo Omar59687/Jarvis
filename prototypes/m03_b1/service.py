@@ -36,10 +36,17 @@ from jarvis_core.intent_routing import (
     MAX_PENDING_INTENT_TURNS,
     PENDING_INTENT_TTL_SECONDS,
     PendingIntent,
+    ToolName,
     classify_clarification_followup,
     extract_pending_candidate,
 )
 from jarvis_core.intent_tool_dispatcher import IntentToolDispatcher
+from jarvis_core.workflow_executors import build_default_workflow_registry
+from jarvis_core.workflow_supervisor import (
+    LogicalAgentScheduler,
+    WorkflowError,
+    WorkflowSupervisor,
+)
 from jarvis_core.model_lifecycle import (
     BionicLifecycleAdapter,
     CoordinatedModelProvider,
@@ -111,7 +118,7 @@ from jarvis_core.personal_browser import PersonalBrowserError, PlaywrightBrowser
 from jarvis_core.personal_files import ApprovedFolderMutationAdapter, PersonalFolderError
 from jarvis_core.windows_notifications import WindowsReminderNotifier
 from jarvis_core.missions import MissionService
-from jarvis_core.mission_planning import MissionPlanningService
+from jarvis_core.mission_planning import MissionPlanningConfig, MissionPlanningService
 from jarvis_core.project_intelligence import (
     ProjectConflictError,
     ProjectIntelligenceError,
@@ -1079,8 +1086,21 @@ class LocalChatServer(ThreadingHTTPServer):
                 daemon=True,
             )
         self.missions = MissionService(configured_database, self.orchestration) if configured_database else None
+        planner_timeout = min(300.0, max(120.0, float(provider_timeout)))
+        self.mission_planner = MissionPlanningService(
+            provider=generator,
+            model=model if isinstance(model, str) and model.strip() else None,
+            repositories=self.developer,
+            config=MissionPlanningConfig(
+                context_window_tokens=8192,
+                reserved_output_tokens=2048,
+                max_output_tokens=2048,
+                planning_timeout_seconds=planner_timeout,
+                max_attempts=2,
+            ),
+        )
         self.personal_workflows = (
-            PersonalMissionWorkflowAdapter(self.missions, MissionPlanningService())
+            PersonalMissionWorkflowAdapter(self.missions, self.mission_planner)
             if self.missions is not None else None
         )
         self.intent_dispatcher = (
@@ -1099,6 +1119,31 @@ class LocalChatServer(ThreadingHTTPServer):
                 and self.personal_workflows is not None)
             else None
         )
+        self.workflow_supervisor = (
+            WorkflowSupervisor(
+                database=configured_database,
+                registry=build_default_workflow_registry(
+                    database=configured_database,
+                    intent_dispatcher=self.intent_dispatcher,
+                    mission_planner=self.personal_workflows.planner,
+                    assistant=self.personal_assistant,
+                    folder_adapter=self.personal_files,
+                    action_dispatcher=self.personal_action_dispatcher,
+                    model_lifecycle=self.model_lifecycle,
+                ),
+                intent_dispatcher=self.intent_dispatcher,
+                provider=generator,
+                model=model,
+                scheduler=LogicalAgentScheduler(self.model_lifecycle),
+                clock=clock,
+            )
+            if self.intent_dispatcher is not None and configured_database is not None
+            else None
+        )
+        if self.workflow_supervisor is not None:
+            recovered_wf = self.workflow_supervisor.recover_after_restart()
+            if recovered_wf["recovered_runs"]:
+                LOGGER.info("Startup recovery quarantined %d workflow run(s)", recovered_wf["recovered_runs"])
         if configured_database is not None and configured_actor is not None:
             with configured_database._connection() as connection:
                 recovery_scopes = connection.execute(
@@ -1559,6 +1604,11 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 return
             self._tasks_get(path, query)
             return
+        if path == f"{API_PREFIX}/workflows" or path.startswith(f"{API_PREFIX}/workflows/"):
+            if self._reject_foreign_origin_if_present():
+                return
+            self._workflows_get(path, query)
+            return
         if path == f"{API_PREFIX}/projects" or path.startswith(f"{API_PREFIX}/projects/"):
             if self._reject_foreign_origin_if_present():
                 return
@@ -1601,6 +1651,13 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "not_found"})
                 return
             self._m12d_post(path)
+            return
+        if path.startswith(f"{API_PREFIX}/workflows/"):
+            if query:
+                self._discard_bounded_request_body(8192)
+                self._json(404, {"error": "not_found"})
+                return
+            self._workflows_post(path)
             return
         if path.startswith(f"{API_PREFIX}/personal/"):
             if query:
@@ -4057,6 +4114,96 @@ class LocalChatHandler(BaseHTTPRequestHandler):
         except Exception:
             self._json(400, {"error": "personal_assistant_request_rejected"})
 
+    def _workflows_get(self, path: str, query: str) -> None:
+        del query
+        context = self._authenticated_workspace(write=False)
+        if context is None:
+            return
+        _, _, actor, workspace = context
+        supervisor = self.server.workflow_supervisor
+        if supervisor is None:
+            self._json(503, {"error": "workflow_supervisor_unavailable"})
+            return
+        try:
+            if path == f"{API_PREFIX}/workflows":
+                self._json(200, {"workflows": supervisor.list_runs(actor, workspace)})
+                return
+            run_match = re.fullmatch(rf"{re.escape(API_PREFIX)}/workflows/([0-9a-f]{{32}})", path)
+            if run_match:
+                run_id = run_match.group(1)
+                self._json(200, {
+                    "workflow": supervisor.get_run(actor, workspace, run_id),
+                    "events": supervisor.events(actor, workspace, run_id),
+                })
+                return
+            self._json(404, {"error": "not_found"})
+        except AccessDenied:
+            self._json(403, {"error": "workspace_access_denied"})
+        except WorkflowError as exc:
+            self._json(exc.status_code, {"error": exc.code})
+
+    def _workflows_post(self, path: str) -> None:
+        context = self._authenticated_workspace(write=True)
+        if context is None:
+            self._discard_bounded_request_body(8192)
+            return
+        _, _, actor, workspace = context
+        supervisor = self.server.workflow_supervisor
+        if supervisor is None:
+            self._discard_bounded_request_body(8192)
+            self._json(503, {"error": "workflow_supervisor_unavailable"})
+            return
+        value = self._read_json(8192)
+        if value is None:
+            return
+        try:
+            if path == f"{API_PREFIX}/workflows/from-message":
+                if set(value) - {"goal", "idempotency_key", "auto_run"} or not isinstance(value.get("goal"), str):
+                    raise WorkflowError("workflow_goal_invalid", status_code=400)
+                run = supervisor.create_from_goal(
+                    actor, workspace, value["goal"],
+                    idempotency_key=value.get("idempotency_key") if isinstance(value.get("idempotency_key"), str) else None,
+                    auto_run=bool(value.get("auto_run", True)),
+                )
+                self._json(201, {"workflow": run})
+                return
+            approve_match = re.fullmatch(
+                rf"{re.escape(API_PREFIX)}/workflows/([0-9a-f]{{32}})/steps/([0-9a-f]{{32}})/approve", path,
+            )
+            if approve_match:
+                if set(value) != {"sha256", "confirmed"}:
+                    raise WorkflowError("approval_confirmation_required", status_code=400)
+                run = supervisor.approve_step(
+                    actor, workspace, approve_match.group(1), approve_match.group(2),
+                    sha256=str(value.get("sha256", "")),
+                    confirmed=value.get("confirmed") is True,
+                    auto_continue=True,
+                )
+                self._json(200, {"workflow": run})
+                return
+            action_match = re.fullmatch(
+                rf"{re.escape(API_PREFIX)}/workflows/([0-9a-f]{{32}})/(advance|pause|resume|cancel)", path,
+            )
+            if action_match:
+                run_id, op = action_match.group(1), action_match.group(2)
+                if op == "advance":
+                    run = supervisor.run_until_pause(actor, workspace, run_id)
+                elif op == "pause":
+                    run = supervisor.pause(actor, workspace, run_id)
+                elif op == "resume":
+                    run = supervisor.resume(actor, workspace, run_id)
+                else:
+                    run = supervisor.cancel(actor, workspace, run_id)
+                self._json(200, {"workflow": run})
+                return
+            self._json(404, {"error": "not_found"})
+        except AccessDenied:
+            self._json(403, {"error": "workspace_access_denied"})
+        except WorkflowError as exc:
+            self._json(exc.status_code, {"error": exc.code})
+        except (ProviderError, OllamaError):
+            self._json(502, {"error": "workflow_planner_failed"})
+
     def _personal_assistant_post(self, path: str) -> None:
         context = self._authenticated_workspace(write=True)
         if context is None:
@@ -4157,7 +4304,12 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             if cancel_match:
                 if value:
                     raise ValueError("invalid cancellation request")
-                assistant.cancel_action(actor, workspace, cancel_match.group(1))
+                action_id = cancel_match.group(1)
+                if (self.server.workflow_supervisor is not None
+                        and self.server.workflow_supervisor.is_action_workflow_linked(action_id)):
+                    self._json(409, {"error": "workflow_action_requires_workflow_approval"})
+                    return
+                assistant.cancel_action(actor, workspace, action_id)
                 self._json(200, {"cancelled": True})
                 return
             action_match = re.fullmatch(
@@ -4170,6 +4322,10 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                     self._json(409, {"error": "personal_action_unavailable_or_confirmation_required"})
                     return
                 action_id = action_match.group(1)
+                if (self.server.workflow_supervisor is not None
+                        and self.server.workflow_supervisor.is_action_workflow_linked(action_id)):
+                    self._json(409, {"error": "workflow_action_requires_workflow_approval"})
+                    return
                 digest = value.get("sha256")
                 if not isinstance(digest, str):
                     raise ValueError("invalid action digest")
@@ -5303,6 +5459,57 @@ class LocalChatHandler(BaseHTTPRequestHandler):
                                     **proposal.to_dict(),
                                     "status": "clarification_required",
                                 },
+                            }
+                        elif proposal.intent is IntentKind.WORKFLOW and proposal.tool is ToolName.WORKFLOW_RUN:
+                            self.server.sessions.clear_pending_intent(session_id)
+                            supervisor = self.server.workflow_supervisor
+                            if supervisor is None:
+                                self._json(503, {"error": "workflow_supervisor_unavailable"})
+                                return
+                            goal_text = proposal.arguments["goal"] if pending is not None else message.strip()
+                            try:
+                                run = supervisor.create_from_goal(
+                                    record.actor_id, workspace_id, goal_text, auto_run=True,
+                                )
+                            except AccessDenied:
+                                self._json(403, {"error": "workspace_access_denied"})
+                                return
+                            except WorkflowError as exc:
+                                self._json(exc.status_code, {"error": exc.code})
+                                return
+                            except (ProviderError, OllamaError):
+                                self._json(502, {"error": "workflow_planner_failed"})
+                                return
+                            steps_list = run.get("steps") or []
+                            done_count = sum(1 for s in steps_list if s.get("state") == "succeeded")
+                            arabic = IntentToolDispatcher._is_arabic(message)
+                            wf_state = run.get("state")
+                            if wf_state == "awaiting_approval":
+                                reply = (
+                                    f"تم تنفيذ {done_count} من أصل {len(steps_list)} خطوات، وسير العمل بانتظار موافقتك الموثّقة في لوحة سير العمل قبل أي تعديل."
+                                    if arabic else
+                                    f"Completed {done_count} of {len(steps_list)} workflow steps. Awaiting your authenticated approval in the Workflow Supervisor panel before applying consequential changes."
+                                )
+                            elif wf_state == "completed":
+                                reply = (
+                                    f"اكتمل سير العمل بنجاح ({done_count}/{len(steps_list)} خطوات)."
+                                    if arabic else
+                                    f"Workflow completed ({done_count}/{len(steps_list)} steps succeeded)."
+                                )
+                            else:
+                                reply = (
+                                    f"حالة سير العمل الآن: {wf_state} ({done_count}/{len(steps_list)} خطوات مكتملة)."
+                                    if arabic else
+                                    f"Workflow state is {wf_state} ({done_count}/{len(steps_list)} steps succeeded)."
+                                )
+                            intent_payload = {
+                                "workspace_id": workspace_id,
+                                "intent_proposal": proposal.to_dict(),
+                                "tool_proposal": {
+                                    **proposal.to_dict(),
+                                    "status": "workflow_dispatched",
+                                },
+                                "workflow": run,
                             }
                         else:
                             self.server.sessions.clear_pending_intent(session_id)

@@ -43,10 +43,10 @@ export function parseIntentResponse(value) {
   if (!proposal || typeof proposal !== "object" || Array.isArray(proposal)
       || Object.keys(proposal).sort().join(",") !== proposalKeys.join(",")
       || proposal.schema_version !== 1
-      || !["conversation", "information_retrieval", "planning", "action"].includes(proposal.intent)
+      || !["conversation", "information_retrieval", "planning", "action", "workflow"].includes(proposal.intent)
       || !(proposal.tool === null || [
         "workspace.current", "project.list", "project.get", "repository.analyze", "mission.plan",
-        "personal.folder.create_preview",
+        "personal.folder.create_preview", "workflow.run",
       ].includes(proposal.tool))
       || !proposal.arguments || typeof proposal.arguments !== "object"
       || Array.isArray(proposal.arguments)
@@ -74,7 +74,7 @@ export function parseIntentResponse(value) {
       || !argumentsMatch
       || toolProposal.clarification !== proposal.clarification
       || !["executed_read_only", "proposal_only", "approval_required",
-        "clarification_required", "cancelled"].includes(toolProposal.status)) {
+        "clarification_required", "cancelled", "workflow_dispatched"].includes(toolProposal.status)) {
     return null;
   }
   if (toolProposal.status === "clarification_required") {
@@ -126,6 +126,14 @@ export function parseIntentResponse(value) {
       return null;
     }
     return { proposal, toolProposal, actionPreview };
+  }
+  if (proposal.tool === "workflow.run") {
+    if (toolProposal.status !== "workflow_dispatched" || actionPreview !== undefined
+        || !value.workflow || typeof value.workflow !== "object" || Array.isArray(value.workflow)
+        || typeof value.workflow.id !== "string" || !Array.isArray(value.workflow.steps)) {
+      return null;
+    }
+    return { proposal, toolProposal, actionPreview: null, workflow: value.workflow };
   }
   if (actionPreview !== undefined || toolProposal.status === "approval_required") return null;
   if (proposal.tool === "mission.plan") {

@@ -4509,6 +4509,11 @@ async function sendChatMessage(message, { fromVoice = false, voiceGeneration = v
       document.querySelector("#personal-assistant-panel")
         ?.scrollIntoView({ block: "nearest" });
     }
+    if (intentView.workflow) {
+      window.dispatchEvent(new CustomEvent("jarvis:workflow-updated", { detail: intentView.workflow }));
+      document.querySelector("#workflow-supervisor-panel")
+        ?.scrollIntoView({ block: "nearest" });
+    }
     loadIntelligenceStatus();
     if (activeWorkspaceId) {
       latestEvidenceResponse = value;
@@ -5100,4 +5105,136 @@ initGalaxy().catch(() => useFallback());
       setExtStatus(`Cancel failed: ${err.message}`);
     }
   });
+})();
+
+// ---- M13-B Workflow Supervisor Panel (minimal functional controls, no visual redesign) ----
+(function initWorkflowSupervisorPanel() {
+  const form = document.getElementById("wf-goal-form");
+  const goalInput = document.getElementById("wf-goal-input");
+  const refreshBtn = document.getElementById("wf-refresh");
+  const approveBtn = document.getElementById("wf-approve-btn");
+  const cancelBtn = document.getElementById("wf-cancel-btn");
+  const statusEl = document.getElementById("wf-status");
+  const detailsEl = document.getElementById("wf-details");
+  if (!form || !goalInput || !refreshBtn) return;
+
+  let currentWorkflow = null;
+
+  function setWfStatus(msg) {
+    if (statusEl) statusEl.textContent = msg;
+  }
+
+  function pendingApprovalStep(wf) {
+    if (!wf || !Array.isArray(wf.steps)) return null;
+    return wf.steps.find((s) => s.state === "awaiting_approval" && s.approval_sha256) || null;
+  }
+
+  function renderWorkflow(wf) {
+    currentWorkflow = wf || null;
+    const stepToApprove = pendingApprovalStep(wf);
+    if (approveBtn) approveBtn.disabled = !stepToApprove;
+    if (cancelBtn) cancelBtn.disabled = !wf || ["completed", "failed", "cancelled"].includes(wf.state);
+    if (detailsEl) {
+      detailsEl.textContent = wf
+        ? JSON.stringify({
+            id: wf.id,
+            state: wf.state,
+            goal: wf.goal,
+            steps: (wf.steps || []).map((s) => ({
+              id: s.id,
+              step_key: s.step_key,
+              step_kind: s.step_kind,
+              state: s.state,
+              approval_sha256: s.approval_sha256,
+              result: s.result,
+              error_code: s.error_code,
+            })),
+          }, null, 2)
+        : "";
+    }
+  }
+
+  async function wfApi(method, url, body) {
+    const headers = { "Content-Type": "application/json" };
+    if (method !== "GET" && typeof csrfToken === "string" && csrfToken) {
+      headers["X-Jarvis-CSRF"] = csrfToken;
+    }
+    const res = await fetch(url, {
+      method,
+      headers,
+      credentials: "same-origin",
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  refreshBtn.addEventListener("click", async () => {
+    try {
+      const data = await wfApi("GET", "/api/v1/workflows");
+      const latest = (data.workflows || [])[0] || null;
+      renderWorkflow(latest);
+      setWfStatus(latest ? `Workflow ${latest.state} (${(latest.steps || []).length} steps)` : "No workflows yet.");
+    } catch (err) {
+      setWfStatus(`Refresh failed: ${err.message}`);
+    }
+  });
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const goal = goalInput.value.trim();
+    if (!goal) return;
+    setWfStatus("Planning and running workflow...");
+    try {
+      const data = await wfApi("POST", "/api/v1/workflows/from-message", { goal });
+      renderWorkflow(data.workflow);
+      setWfStatus(`Workflow state: ${data.workflow.state}`);
+    } catch (err) {
+      setWfStatus(`Workflow failed: ${err.message}`);
+    }
+  });
+
+  approveBtn.addEventListener("click", async () => {
+    const step = pendingApprovalStep(currentWorkflow);
+    if (!currentWorkflow || !step) return;
+    setWfStatus("Approving step and continuing workflow...");
+    try {
+      const data = await wfApi(
+        "POST",
+        `/api/v1/workflows/${currentWorkflow.id}/steps/${step.id}/approve`,
+        { sha256: step.approval_sha256, confirmed: true },
+      );
+      renderWorkflow(data.workflow);
+      setWfStatus(`Approved ${step.step_key}; workflow state: ${data.workflow.state}`);
+    } catch (err) {
+      setWfStatus(`Approval failed: ${err.message}`);
+    }
+  });
+
+  cancelBtn.addEventListener("click", async () => {
+    if (!currentWorkflow) return;
+    try {
+      const data = await wfApi("POST", `/api/v1/workflows/${currentWorkflow.id}/cancel`, {});
+      renderWorkflow(data.workflow);
+      setWfStatus(`Workflow state: ${data.workflow.state}`);
+    } catch (err) {
+      setWfStatus(`Cancel failed: ${err.message}`);
+    }
+  });
+
+  window.addEventListener("jarvis:workflow-updated", (event) => {
+    const wf = event.detail;
+    if (!wf) return;
+    renderWorkflow(wf);
+    setWfStatus(`Workflow state: ${wf.state}`);
+  });
+
+  const wsSelect = document.getElementById("workspace-select");
+  if (wsSelect) {
+    wsSelect.addEventListener("change", () => {
+      renderWorkflow(null);
+      setWfStatus("Workspace changed. Click Refresh to load workflows.");
+    });
+  }
 })();

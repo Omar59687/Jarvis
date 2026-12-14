@@ -487,6 +487,23 @@
           </div>
         </div>
       </section>
+      <section id="workflow-supervisor-panel" class="proactivity-panel" aria-labelledby="workflow-supervisor-heading">
+        <div class="memory-heading">
+          <span class="eyebrow" id="workflow-supervisor-heading" data-en="WORKFLOW SUPERVISOR (M13-B)" data-ar="مشرف سير العمل (M13-B)">WORKFLOW SUPERVISOR (M13-B)</span>
+          <button id="wf-refresh" class="small-action" type="button" data-en="Refresh" data-ar="تحديث">Refresh</button>
+        </div>
+        <form id="wf-goal-form" class="proactivity-controls">
+          <label class="proactivity-field"><span class="eyebrow" data-en="WORKFLOW GOAL" data-ar="هدف سير العمل">WORKFLOW GOAL</span>
+            <input id="wf-goal-input" maxlength="2000" required autocomplete="off" placeholder="Describe a multi-step workflow goal...">
+          </label>
+          <button id="wf-start-btn" class="small-action" type="submit" data-en="Start Workflow" data-ar="بدء سير العمل">Start Workflow</button>
+          <button id="wf-approve-btn" class="small-action" type="button" disabled data-en="Approve Step" data-ar="الموافقة على الخطوة">Approve Step</button>
+          <button id="wf-cancel-btn" class="small-action" type="button" disabled data-en="Cancel Workflow" data-ar="إلغاء سير العمل">Cancel Workflow</button>
+        </form>
+        <p id="wf-status" class="proactivity-status" role="status" aria-live="polite">No active workflow.</p>
+        <pre id="wf-details" class="proactivity-preview"></pre>
+      </section>
+
       <section id="external-delegation-panel" class="proactivity-panel" aria-labelledby="external-delegation-heading">
         <div class="memory-heading">
           <span class="eyebrow" id="external-delegation-heading" data-en="EXTERNAL AGENT DELEGATION (M12-B)" data-ar="تفويض الوكلاء الخارجيين (M12-B)">EXTERNAL AGENT DELEGATION (M12-B)</span>

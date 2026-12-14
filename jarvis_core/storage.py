@@ -20,7 +20,7 @@ from typing import Iterator, Protocol, Sequence
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 REQUIRED_BACKUP_COLUMNS = {
     "workspaces": {"id", "name", "kind", "created_at"},
     "workspace_permissions": {
@@ -1723,6 +1723,70 @@ DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
     version=28,
     statements=(
         "ALTER TABLE personal_assistant_actions ADD COLUMN ephemeral_payload INTEGER NOT NULL DEFAULT 0 CHECK(ephemeral_payload IN (0,1))",
+    ),
+))
+
+DEFAULT_MIGRATIONS = (*DEFAULT_MIGRATIONS, Migration(
+    version=29,
+    statements=(
+        """CREATE TABLE workflow_runs (
+            id TEXT PRIMARY KEY CHECK(length(id) = 32),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            principal_id TEXT NOT NULL CHECK(length(trim(principal_id)) BETWEEN 1 AND 128),
+            idempotency_key TEXT NOT NULL CHECK(length(trim(idempotency_key)) BETWEEN 1 AND 128),
+            request_sha256 TEXT NOT NULL CHECK(length(request_sha256) = 64),
+            goal TEXT NOT NULL CHECK(length(trim(goal)) BETWEEN 1 AND 2000),
+            state TEXT NOT NULL CHECK(state IN (
+                'planned','running','awaiting_approval','paused','interrupted','completed','failed','cancelled'
+            )),
+            generation INTEGER NOT NULL DEFAULT 1 CHECK(generation >= 1),
+            inference_calls_used INTEGER NOT NULL DEFAULT 0 CHECK(inference_calls_used >= 0),
+            max_inference_calls INTEGER NOT NULL DEFAULT 12 CHECK(max_inference_calls BETWEEN 1 AND 64),
+            max_duration_seconds REAL NOT NULL DEFAULT 300.0 CHECK(max_duration_seconds BETWEEN 1.0 AND 1800.0),
+            error_code TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            completed_at TEXT,
+            UNIQUE(workspace_id, principal_id, idempotency_key)
+        )""",
+        """CREATE TABLE workflow_steps (
+            id TEXT PRIMARY KEY CHECK(length(id) = 32),
+            run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+            step_key TEXT NOT NULL CHECK(length(trim(step_key)) BETWEEN 1 AND 64),
+            step_kind TEXT NOT NULL CHECK(length(trim(step_kind)) BETWEEN 1 AND 64),
+            arguments_json TEXT NOT NULL,
+            depends_on_json TEXT NOT NULL,
+            idempotent INTEGER NOT NULL CHECK(idempotent IN (0,1)),
+            requires_approval INTEGER NOT NULL CHECK(requires_approval IN (0,1)),
+            state TEXT NOT NULL CHECK(state IN (
+                'pending','ready','running','awaiting_approval','succeeded','failed',
+                'blocked_upstream','blocked_gated','cancelled','interrupted','interrupted_uncertain'
+            )),
+            lease_generation INTEGER NOT NULL DEFAULT 0 CHECK(lease_generation >= 0),
+            attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+            max_attempts INTEGER NOT NULL DEFAULT 2 CHECK(max_attempts BETWEEN 1 AND 5),
+            personal_action_id TEXT,
+            approval_sha256 TEXT,
+            linked_entity_id TEXT,
+            result_json TEXT,
+            error_code TEXT,
+            started_at TEXT,
+            finished_at TEXT,
+            updated_at TEXT NOT NULL,
+            UNIQUE(run_id, step_key)
+        )""",
+        """CREATE TABLE workflow_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+            step_id TEXT,
+            event_type TEXT NOT NULL CHECK(length(trim(event_type)) BETWEEN 1 AND 64),
+            detail_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX workflow_runs_workspace_idx ON workflow_runs(workspace_id,principal_id,created_at DESC)",
+        "CREATE INDEX workflow_steps_run_idx ON workflow_steps(run_id,state)",
+        "CREATE INDEX workflow_steps_action_idx ON workflow_steps(personal_action_id) WHERE personal_action_id IS NOT NULL",
+        "CREATE INDEX workflow_events_run_idx ON workflow_events(run_id,id)",
     ),
 ))
 
