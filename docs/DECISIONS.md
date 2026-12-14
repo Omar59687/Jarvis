@@ -699,3 +699,33 @@ delegation, skill execution, or autonomous workflow execution. The additional
 local intent-classification inference per general-chat turn is bounded by the
 configured provider timeout; performance measurement remains part of later
 acceptance.
+
+### M13-B Durable WorkflowSupervisor and natural-language workflow routing (2026-12-14)
+
+**Confirmed:** Multi-step natural-language requests in General conversation route
+through `IntentRouter` (`IntentKind.WORKFLOW` / `ToolName.WORKFLOW_RUN`) into a
+single SQLite-backed `WorkflowSupervisor` (`jarvis_core/workflow_supervisor.py`,
+schema v29) reusing existing trusted domain services and the existing
+authenticated click-approval UI. Single-call ordinary conversation and direct
+single-step routing remain preserved.
+
+**Implemented:** `DevelopmentPlanStepExecutor` connects `MissionPlanningService`
+to the configured local provider/model and `DeveloperRepositoryService` with
+bounded project and commit-pinned repository evidence, accounts for
+`inference_calls_used`, aligns context budgets and output reserves to the live
+loaded model context (`ModelLifecycleCoordinator.active_context_length()`,
+defaulting to `8192`), and fails closed whenever deterministic fallback occurs.
+Consequential steps (`folder.create`) pause at `awaiting_approval`, block
+standalone personal-action bypass (`HTTP 409`), apply only after authenticated
+workflow click approval with atomic `lease_generation` fencing, and
+automatically continue downstream steps. Startup recovery quarantines in-flight
+steps without replaying uncertain side effects, and terminal runs prune
+in-memory cancellation events. Owner acceptance confirmed natural-language
+routing from General conversation, real Qwen3.5-4B 16-step planning in 1
+attempt with no fallback, `False` before approval / `True` afterward, and
+`completed` final status; optimized Bionic settings (`ctx=8192`, `parallel=1`,
+`q8_0` KV cache, `ctx-checkpoints=0`, `mmap` without `mlock`) reduced VRAM from
+`6,631 MiB` to `4,320–4,330 MiB` and `llama-server.exe` private commit from
+`9,754.5 MB` to `5,002.6–5,229.4 MB`. Production execution, external
+delegation, voice-action authorization, and GitHub write gates remain disabled.
+See [M13-B durable workflow supervisor](M13B_WORKFLOW_SUPERVISOR.md).

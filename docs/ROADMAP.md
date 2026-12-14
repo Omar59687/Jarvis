@@ -227,6 +227,19 @@ or GitHub write is enabled. See
 order, acceptance requirements, owner acceptance evidence, and remaining
 limitations.
 
+**M13-B (second implementation slice):** Durable single-lifecycle
+`WorkflowSupervisor` (schema v29), real local-model `development.plan` with
+fail-closed fallback rejection, automatic multi-step routing from normal chat
+(`IntentKind.WORKFLOW` / `ToolName.WORKFLOW_RUN`) into the existing approval UI,
+and live model-context budget alignment (`8192` default + dynamic
+`loaded_context_length`) are implemented and owner-accepted on
+`feature/m13-b-workflow-supervisor` (PR review and merge pending). Existing
+production execution, external delegation, voice-action authorization, and
+GitHub write gates remain unchanged. See
+[M13-B durable workflow supervisor](M13B_WORKFLOW_SUPERVISOR.md) for owner
+acceptance evidence, optimized Bionic measurements, and differential review
+results.
+
 - **Confirmed Jarvis V1 product requirement:** Complete frontend redesign before V1 release, replacing the current dashboard/VS Code/companion interaction model with a unified, accessible conversational engineering workflow. The user should describe a project goal in ordinary language; Jarvis should guide project/task understanding, show grounded plans and scope for review, request only necessary approvals, and report progress/results conversationally. Do not require users to manually enter project IDs, task keys, source paths, or protected test paths. This is a product/UI requirement, not authorization to weaken backend permission checks or execute work without approval.
 - Unified startup and shutdown.
 - Windows installer and onboarding.

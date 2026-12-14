@@ -336,6 +336,41 @@ class IntentProposalParserTests(unittest.TestCase):
             }), self.catalog)
         self.assertEqual(err.exception.code, "resource_not_authorized")
 
+    def test_parser_accepts_workflow_run_and_rejects_mismatched_workflow_shapes(self):
+        proposal = IntentProposalParser.parse(json.dumps({
+            "schema_version": 1,
+            "intent": "workflow",
+            "tool": "workflow.run",
+            "arguments": {"goal": "Inspect Atlas, analyze repo, plan, create folder, confirm workspace."},
+            "clarification": None,
+            "reply": None,
+        }), self.catalog)
+        self.assertIs(proposal.intent, IntentKind.WORKFLOW)
+        self.assertIs(proposal.tool, ToolName.WORKFLOW_RUN)
+        self.assertIn("Inspect Atlas", proposal.arguments["goal"])
+
+        missing_goal = IntentProposalParser.parse(json.dumps({
+            "schema_version": 1,
+            "intent": "workflow",
+            "tool": "workflow.run",
+            "arguments": {"goal": "  "},
+            "clarification": None,
+            "reply": None,
+        }), self.catalog)
+        self.assertIs(missing_goal.intent, IntentKind.WORKFLOW)
+        self.assertIsNone(missing_goal.tool)
+        self.assertTrue(missing_goal.clarification)
+
+        with self.assertRaises(IntentRoutingError):
+            IntentProposalParser.parse(json.dumps({
+                "schema_version": 1,
+                "intent": "action",
+                "tool": "workflow.run",
+                "arguments": {"goal": "Multi-step"},
+                "clarification": None,
+                "reply": None,
+            }), self.catalog)
+
 
 if __name__ == "__main__":
     unittest.main()
