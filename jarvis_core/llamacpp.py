@@ -422,6 +422,7 @@ class LlamaServerLifecycleAdapter:
             meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
             size_val = meta.get("size")
             ctx_val = meta.get("n_ctx_train")
+            loaded_ctx_val = meta.get("n_ctx")
             models.append(
                 InstalledModelInfo(
                     model_id=model_id,
@@ -431,6 +432,13 @@ class LlamaServerLifecycleAdapter:
                     loaded_instances=loaded_instances,
                     size_bytes=int(size_val) if isinstance(size_val, int) and not isinstance(size_val, bool) else None,
                     max_context_length=int(ctx_val) if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) else None,
+                    loaded_context_length=(
+                        int(loaded_ctx_val)
+                        if status_val == "loaded"
+                        and isinstance(loaded_ctx_val, int)
+                        and not isinstance(loaded_ctx_val, bool)
+                        else None
+                    ),
                 )
             )
         return tuple(models)

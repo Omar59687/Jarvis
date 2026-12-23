@@ -58,7 +58,7 @@ _SAFE_TAR_IMPORT = (
     " os.chmod(path,0o600)\")"
 )
 def _readonly_import_script(root: str) -> str:
-    if root not in {"/verification", "/verification-code"}:
+    if root not in {"/verification", "/verification-code", "/readonly-context"}:
         raise EngineeringRuntimeError("readonly_import_root_invalid")
     return (
         _SAFE_TAR_IMPORT
@@ -113,22 +113,51 @@ def _validate_snapshot(task: AgentTaskInput) -> bytes:
     all_sources = (*task.indexed_sources, *task.verification_sources)
     if len(all_sources) > MAX_SOURCE_FILES:
         raise EngineeringRuntimeError("source_snapshot_file_limit")
-    if task.writable_paths is not None:
-        source_paths = {source.relative_path for source in task.indexed_sources}
-        if (type(task.writable_paths) is not tuple or not task.writable_paths
-                or len(task.writable_paths) > MAX_SOURCE_FILES
-                or len(set(task.writable_paths)) != len(task.writable_paths)
+    source_paths = {source.relative_path for source in task.indexed_sources}
+    source_fold = {p.casefold() for p in source_paths}
+    creatable = task.creatable_paths
+    read_only = task.read_only_context_paths
+    if type(creatable) is not tuple or len(creatable) > MAX_SOURCE_FILES:
+        raise EngineeringRuntimeError("creatable_scope_invalid")
+    if type(read_only) is not tuple or len(read_only) > MAX_SOURCE_FILES:
+        raise EngineeringRuntimeError("read_only_scope_invalid")
+    if creatable:
+        if (len({p.casefold() for p in creatable}) != len(creatable)
+                or any(not _safe_repo_path(path) or path.casefold() in source_fold
+                       or _forbidden_snapshot_path(path) for path in creatable)):
+            raise EngineeringRuntimeError("creatable_scope_invalid")
+        if any(_is_verification_asset(path) for path in creatable):
+            raise EngineeringRuntimeError("verification_asset_write_scope_rejected")
+    if read_only:
+        if (len({p.casefold() for p in read_only}) != len(read_only)
                 or any(not _safe_repo_path(path) or path not in source_paths
+                       or _forbidden_snapshot_path(path) for path in read_only)):
+            raise EngineeringRuntimeError("read_only_scope_invalid")
+    if task.writable_paths is not None:
+        if (type(task.writable_paths) is not tuple or (not task.writable_paths and not creatable)
+                or len(task.writable_paths) > MAX_SOURCE_FILES
+                or len({p.casefold() for p in task.writable_paths}) != len(task.writable_paths)
+                or any(not _safe_repo_path(path) or path not in source_paths
+                       or _forbidden_snapshot_path(path)
                        for path in task.writable_paths)):
             raise EngineeringRuntimeError("writable_scope_invalid")
         if any(_is_verification_asset(path) for path in task.writable_paths):
             raise EngineeringRuntimeError("verification_asset_write_scope_rejected")
+        wr_fold = {p.casefold() for p in task.writable_paths}
+        cr_fold = {p.casefold() for p in creatable}
+        ro_fold = {p.casefold() for p in read_only}
+        if (wr_fold & cr_fold) or (wr_fold & ro_fold) or (cr_fold & ro_fold):
+            raise EngineeringRuntimeError("scope_overlap")
+        ro_set = set(read_only)
         if any(
             source.relative_path not in task.writable_paths
+            and source.relative_path not in ro_set
             and not _is_verification_asset(source.relative_path)
             for source in task.indexed_sources
         ):
             raise EngineeringRuntimeError("unclassified_read_only_snapshot_asset")
+    elif read_only:
+        raise EngineeringRuntimeError("read_only_scope_invalid")
     if any(
         not _is_verification_asset(source.relative_path)
         or _forbidden_snapshot_path(source.relative_path)
@@ -225,6 +254,7 @@ class RestrictedDockerBackend:
         self._container_id: str | None = None
         self._task_id: str | None = None
         self._allowed_paths: set[str] = set()
+        self._readonly_context_entries: tuple[ArtifactEntry, ...] = ()
         self._limits: ResourceLimits | None = None
         self._last_report: DockerContainmentReport | None = None
         self._execution_attestation: dict[str, object] | None = None
@@ -322,7 +352,7 @@ class RestrictedDockerBackend:
             if cpu_quota <= 0:
                 raise EngineeringRuntimeError("container_cpu_config_invalid")
             if not all(k in tmpfs for k in (
-                "/workspace", "/tmp", "/verification", "/verification-code"
+                "/workspace", "/tmp", "/verification", "/verification-code", "/readonly-context"
             )):
                 raise EngineeringRuntimeError("container_storage_config_invalid")
             workspace_size = re.search(r"(?:^|,)size=(\d+)(?:,|$)", tmpfs["/workspace"])
@@ -351,6 +381,16 @@ class RestrictedDockerBackend:
                     or code_options.get("gid") != "0"
                     or code_options.get("mode") != "755"):
                 raise EngineeringRuntimeError("verification_code_storage_invalid")
+            ro_size = re.search(r"(?:^|,)size=(\d+)(?:,|$)", tmpfs["/readonly-context"])
+            ro_options = {
+                item.split("=", 1)[0]: item.split("=", 1)[1]
+                for item in tmpfs["/readonly-context"].split(",") if "=" in item
+            }
+            if (ro_size is None or int(ro_size.group(1)) > 16 * 1024 * 1024
+                    or ro_options.get("uid") != "0"
+                    or ro_options.get("gid") != "0"
+                    or ro_options.get("mode") != "755"):
+                raise EngineeringRuntimeError("readonly_context_storage_invalid")
             return DockerContainmentReport(
                 container_id, self.image.rsplit("@", 1)[1], 65532,
                 host["NetworkMode"], bool(host["ReadonlyRootfs"]),
@@ -381,23 +421,43 @@ class RestrictedDockerBackend:
                 set(task.writable_paths) if task.writable_paths is not None
                 else {source.relative_path for source in task.indexed_sources}
             )
+            ro_paths = set(task.read_only_context_paths)
             writable_sources = tuple(
                 source for source in task.indexed_sources
                 if source.relative_path in writable_paths
             )
+            readonly_sources = tuple(
+                source for source in task.indexed_sources
+                if source.relative_path in ro_paths
+            )
+            readonly_context_entries = tuple(
+                ArtifactEntry(source.relative_path, source.content.encode("utf-8"))
+                for source in readonly_sources
+            )
             verification_sources = tuple(
                 task.verification_sources
                 + tuple(source for source in task.indexed_sources
-                        if source.relative_path not in writable_paths)
+                        if source.relative_path not in writable_paths
+                        and source.relative_path not in ro_paths)
             )
-            workspace_archive = _validate_snapshot(replace(
-                task, indexed_sources=writable_sources, verification_sources=(),
-                writable_paths=None
-            ))
+            workspace_archive = (
+                _validate_snapshot(replace(
+                    task, indexed_sources=writable_sources, verification_sources=(),
+                    writable_paths=None, creatable_paths=(), read_only_context_paths=(),
+                ))
+                if writable_sources else None
+            )
+            readonly_archive = (
+                _validate_snapshot(replace(
+                    task, indexed_sources=readonly_sources, verification_sources=(),
+                    writable_paths=None, creatable_paths=(), read_only_context_paths=(),
+                ))
+                if readonly_sources else None
+            )
             verification_archive = (
                 _validate_snapshot(replace(
                     task, indexed_sources=(), verification_sources=verification_sources,
-                    writable_paths=None
+                    writable_paths=None, creatable_paths=(), read_only_context_paths=(),
                 ))
                 if verification_sources else None
             )
@@ -418,6 +478,7 @@ class RestrictedDockerBackend:
                 "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16777216,uid=65532,gid=65532,mode=700",
                 "--tmpfs", "/verification:rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
                 "--tmpfs", "/verification-code:rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
+                "--tmpfs", "/readonly-context:rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
                 "--env", "PYTHONDONTWRITEBYTECODE=1",
                 "--log-driver", "local", "--log-opt", "max-size=1m", "--log-opt", "max-file=2",
                 "--entrypoint", "python", self.image,
@@ -429,13 +490,26 @@ class RestrictedDockerBackend:
             self._container_id, self._task_id, self._limits = container_id, task.task_id, limits
             self._task_label_digest = hashlib.sha256(task.task_id.encode("utf-8")).hexdigest()
             self._allowed_paths = (
-                set(task.writable_paths) if task.writable_paths is not None
-                else {s.relative_path for s in task.indexed_sources}
-            )
+                (set(task.writable_paths) | set(task.creatable_paths))
+                if task.writable_paths is not None
+                else ({s.relative_path for s in task.indexed_sources} | set(task.creatable_paths))
+            ) - ro_paths
+            self._readonly_context_entries = readonly_context_entries
             try:
                 self._last_report = self._inspect_and_validate(container_id, limits, task.task_id)
                 self._cli(["start", container_id], timeout=30, output_limit=4096)
-                self._import_archive(container_id, workspace_archive)
+                if workspace_archive is not None:
+                    self._import_archive(container_id, workspace_archive)
+                if readonly_archive is not None:
+                    self._import_archive(
+                        container_id, readonly_archive, readonly_root="/readonly-context"
+                    )
+                else:
+                    self._cli([
+                        "exec", "--user", "0:0", container_id,
+                        "python", "-I", "-c",
+                        "import os; os.chmod('/readonly-context',0o555)",
+                    ], timeout=15, output_limit=4096)
                 if verification_archive is not None:
                     self._import_archive(
                         container_id, verification_archive, readonly_root="/verification"
@@ -449,6 +523,7 @@ class RestrictedDockerBackend:
                 self._verify_read_only_verification_assets(
                     container_id, tuple(source.relative_path for source in verification_sources),
                     code_snapshot=False,
+                    readonly_context_paths=tuple(source.relative_path for source in readonly_sources),
                 )
                 report = self._last_report
                 if report is None:
@@ -528,9 +603,12 @@ class RestrictedDockerBackend:
                 max_files=MAX_SOURCE_FILES, max_file_bytes=262144,
                 max_total_bytes=MAX_ARTIFACT_BYTES,
             )
+            # Merge host-verified immutable read-only sibling sources (never read back from
+            # writable /workspace) with validated writable/creatable artifacts into root-owned
+            # /verification-code/workspace (dirs 0555, files 0444).
             copied = tuple(
                 ArtifactEntry(f"workspace/{entry.path}", entry.content)
-                for entry in entries
+                for entry in (*self._readonly_context_entries, *entries)
             )
             clear_snapshot = (
                 "import os,shutil; root='/verification-code'; "
@@ -575,13 +653,15 @@ class RestrictedDockerBackend:
     def _verify_read_only_verification_assets(
         self, container_id: str, relative_paths: tuple[str, ...], *,
         code_snapshot: bool,
+        readonly_context_paths: tuple[str, ...] = (),
     ) -> None:
         probe = (
-            "import json,os,stat,sys; root='/verification'; code='/verification-code'; "
-            "paths=json.loads(sys.argv[1]); check_code=(sys.argv[2]=='1'); "
+            "import json,os,stat,sys; root='/verification'; code='/verification-code'; ro='/readonly-context'; "
+            "paths=json.loads(sys.argv[1]); check_code=(sys.argv[2]=='1'); ro_paths=json.loads(sys.argv[3]); "
             "mode=lambda p: stat.S_IMODE(os.stat(p,follow_symlinks=False).st_mode); "
             "assert os.stat(root,follow_symlinks=False).st_uid==0 and mode(root)&0o222==0; "
             "assert os.stat(code,follow_symlinks=False).st_uid==0 and mode(code)&0o022==0; "
+            "assert os.stat(ro,follow_symlinks=False).st_uid==0 and mode(ro)&0o222==0; "
             "exec(\"if check_code:\\n"
             " code_root=os.path.join(code,'workspace')\\n"
             " if not os.path.isdir(code_root): raise ValueError('verification_code_missing')\\n"
@@ -590,23 +670,25 @@ class RestrictedDockerBackend:
             "  for filename in filenames:\\n"
             "   candidate=os.path.join(dirpath,filename)\\n"
             "   if os.stat(candidate,follow_symlinks=False).st_uid!=0 or mode(candidate)&0o222: raise ValueError('mutable_code_file')\") ; "
-            "exec(\"for rel in paths:\\n"
-            " if not isinstance(rel,str) or not rel or rel.startswith('/') or any(p in ('','.','..') for p in rel.split('/')): raise ValueError('path')\\n"
-            " path=os.path.join(root,rel)\\n"
-            " if os.path.commonpath((root,os.path.abspath(path)))!=root: raise ValueError('escape')\\n"
-            " current=root\\n"
-            " for part in rel.split('/'):\\n"
-            "  current=os.path.join(current,part)\\n"
-            "  st=os.stat(current,follow_symlinks=False)\\n"
-            "  if st.st_uid!=0 or mode(current)&0o222: raise ValueError('mutable_verification_asset')\\n"
-            "  if os.path.islink(current): raise ValueError('symlink')\\n"
-            "  if current!=path and mode(current)&0o111==0: raise ValueError('directory_not_searchable')\\n"
-            " if not stat.S_ISREG(os.stat(path,follow_symlinks=False).st_mode): raise ValueError('not_regular')\")"
+            "exec(\"for base_dir, rel_list in ((root, paths), (ro, ro_paths)):\\n"
+            " for rel in rel_list:\\n"
+            "  if not isinstance(rel,str) or not rel or rel.startswith('/') or any(p in ('','.','..') for p in rel.split('/')): raise ValueError('path')\\n"
+            "  path=os.path.join(base_dir,rel)\\n"
+            "  if os.path.commonpath((base_dir,os.path.abspath(path)))!=base_dir: raise ValueError('escape')\\n"
+            "  current=base_dir\\n"
+            "  for part in rel.split('/'):\\n"
+            "   current=os.path.join(current,part)\\n"
+            "   st=os.stat(current,follow_symlinks=False)\\n"
+            "   if st.st_uid!=0 or mode(current)&0o222: raise ValueError('mutable_readonly_asset')\\n"
+            "   if os.path.islink(current): raise ValueError('symlink')\\n"
+            "   if current!=path and mode(current)&0o111==0: raise ValueError('directory_not_searchable')\\n"
+            "  if not stat.S_ISREG(os.stat(path,follow_symlinks=False).st_mode): raise ValueError('not_regular')\")"
         )
         encoded_paths = json.dumps(list(relative_paths), separators=(",", ":"))
+        encoded_ro = json.dumps(list(readonly_context_paths), separators=(",", ":"))
         self._cli(
             ["exec", container_id, "python", "-I", "-c", probe, encoded_paths,
-             "1" if code_snapshot else "0"],
+             "1" if code_snapshot else "0", encoded_ro],
             timeout=15, output_limit=4096,
         )
 
@@ -630,13 +712,26 @@ class RestrictedDockerBackend:
             )
             argv = ["python", "-I", "-B", "-c", compile_script, source_path]
         elif request.command is PythonCommand.UNITTEST:
+            selector = ""
+            if request.arguments:
+                # Restrict to validated test selectors only; never interpreted as a shell command.
+                if not request.arguments[0].startswith("test"):
+                    raise EngineeringRuntimeError("command_arguments_invalid")
+                selector = request.arguments[0]
             test_script = (
                 "import json,os,sys,unittest; "
                 "root='/verification' if os.listdir('/verification') else '/workspace'; "
                 "code='/verification-code/workspace' if root=='/verification' else '/workspace'; "
                 "sys.path.insert(0,code); "
+                "src=os.path.join(code,'src'); "
+                "sys.path.insert(0,src) if os.path.isdir(src) else None; "
+                "sys.path.insert(1,'/readonly-context') if root!= '/verification' and os.path.isdir('/readonly-context') else None; "
+                "sys.path.insert(2,'/readonly-context/src') if root!= '/verification' and os.path.isdir('/readonly-context/src') else None; "
+                "sys.path.insert(0,root) if root!=code else None; "
                 "sys.exit(2) if not os.path.isdir(code) else None; "
-                "suite=unittest.defaultTestLoader.discover(root,pattern='test*.py',top_level_dir=root); "
+                "loader=unittest.defaultTestLoader; "
+                "suite=(loader.loadTestsFromName(sys.argv[1]) if len(sys.argv)>1 and sys.argv[1] "
+                "else loader.discover(root,pattern='test*.py',top_level_dir=root)); "
                 "result=unittest.TextTestRunner(verbosity=2).run(suite); "
                 "passed=result.wasSuccessful() and result.testsRun>0; "
                 "print('JARVIS_TEST_RESULT:'+json.dumps({'tests_run':result.testsRun,"
@@ -644,12 +739,7 @@ class RestrictedDockerBackend:
                 "'passed':passed},sort_keys=True,separators=(',',':'))); "
                 "sys.exit(0 if passed else 1)"
             )
-            if request.arguments:
-                # Restrict to the fixed discovery suite. A caller-provided
-                # module name is validated but never interpreted as a command.
-                if not request.arguments[0].startswith("test"):
-                    raise EngineeringRuntimeError("command_arguments_invalid")
-            argv = ["python", "-I", "-B", "-c", test_script]
+            argv = ["python", "-I", "-B", "-c", test_script] + ([selector] if selector else [])
         else:
             raise EngineeringRuntimeError("command_invalid")
         process = subprocess.Popen(
@@ -901,6 +991,7 @@ class RestrictedDockerBackend:
             self._task_id = None
             self._task_label_digest = None
             self._allowed_paths = set()
+            self._readonly_context_entries = ()
             self._limits = None
             if quarantine:
                 self._last_report = None

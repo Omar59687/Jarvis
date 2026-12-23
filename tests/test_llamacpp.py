@@ -261,6 +261,21 @@ class TestLlamaServerClient(unittest.TestCase):
 
 
 class TestLlamaServerLifecycleAndGuards(unittest.TestCase):
+    def test_loaded_context_uses_runtime_n_ctx_not_training_context(self) -> None:
+        opener = _FakeLifecycleOpener([{
+            "id": "qwen3.5-4b",
+            "status": {"value": "loaded"},
+            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            "context_length": 262144,
+            "meta": {"n_ctx": 8192, "n_ctx_train": 262144},
+        }])
+        models = LlamaServerLifecycleAdapter(
+            "http://127.0.0.1:1236", opener=opener
+        ).list_models()
+
+        self.assertEqual(models[0].loaded_context_length, 8192)
+        self.assertEqual(models[0].max_context_length, 262144)
+
     def test_lifecycle_load_switch_and_unload_verification(self) -> None:
         opener = _FakeLifecycleOpener([
             {

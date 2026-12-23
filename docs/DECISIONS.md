@@ -751,6 +751,41 @@ estimated input tokens), and post-correction live re-acceptance passed
 (`Workflow ID: 8d2f3e4661571a95d7a214f273f80175`, 4/4 steps, `python -m unittest`,
 no protected-test edit recommendations, clean target repo, M09 gate
 `blocked_gated`). `REQ-FX-1` remained unconfirmed (`status="proposed"`) during
-acceptance and must not implicitly authorize M13-C2 execution. M13-C2 remains
-blocked pending its mandatory containment and security review. See
+acceptance and must not implicitly authorize M13-C2 execution. See
 [M13-C1 repository-aware engineering foundation](M13C1_ENGINEERING_FOUNDATION.md).
+
+### M13-C2 Autonomous Engineering — Offline Implementation (2026-12-23)
+
+**Confirmed:** Extend the existing `EngineeringJobService`,
+`RestrictedDockerBackend`, `LocalPythonEngineeringAdapter`, and
+`WorkflowSupervisor` architecture to execute bounded, commit-pinned,
+patch-only local engineering jobs after authenticated human approval while
+preserving the default-off M09 production gate (`HTTP 423
+real_execution_disabled`). Canonical repositories must remain unmodified;
+automatic promotion, external delegation, and GitHub writes remain disabled.
+
+**Implemented:** Added `LocalEngineeringStepExecutor`
+(`step_kind="local_engineering"`, gated on both `execution_enabled=True` AND a
+pinned `execution_scope`), extended snapshot and authorization digests for
+`creatable_paths`, `read_only_context_paths`, and `implement_before_test`,
+added root-owned read-only `/readonly-context` tmpfs isolation alongside
+`/verification` and `/verification-code` with full `_inspect_and_validate()`
+checking and `close()` state clearing, enforced casefolded cross-list
+disjointness and forbidden-path rejection across `save_plan()` and
+`_validate_snapshot()`, added paginated protected-test discovery covering all
+`verification/*` files (failing closed past 50 protected files), required at
+least one confirmed project requirement, failed closed on forbidden or unknown
+context paths, pinned optional `creatable_paths`/`read_only_context_paths`/
+`implement_before_test` in `_enforce_execution_scope()`, and decoded artifact
+bytes as strict UTF-8 when generating unified diffs.
+
+**Open gates (production execution remains strictly disabled):** Default
+workflow wiring keeps `GatedCapabilityExecutor("local_engineering",
+gate_code="production_execution_disabled")` active (`HTTP 423`). Live Docker
+Desktop Linux engine acceptance, live Qwen3.5-4B end-to-end execution
+acceptance, and independent human security review of the Docker Desktop/WSL2
+host boundary remain required before production activation. Note that
+`tests/test_docker_execution.py::DockerBackendUnitTests::test_start_imports_protected_verification_archive_into_readonly_verification_root`
+requires its mocked `Tmpfs` map to include `"/readonly-context"` to match the
+hardened `_inspect_and_validate()` contract. See
+[M13-C2 autonomous engineering](M13C2_AUTONOMOUS_ENGINEERING.md).

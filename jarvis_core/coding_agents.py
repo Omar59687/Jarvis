@@ -360,6 +360,8 @@ class AgentTaskInput:
     max_diff_bytes: int
     writable_paths: tuple[str, ...] | None = None
     verification_sources: tuple[IndexedSourceInput, ...] = ()
+    creatable_paths: tuple[str, ...] = ()
+    read_only_context_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

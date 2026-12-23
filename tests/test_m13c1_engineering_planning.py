@@ -27,6 +27,7 @@ from jarvis_core.personal_files import ApprovedFolderMutationAdapter
 from jarvis_core.project_intelligence import ProjectIntelligenceService
 from jarvis_core.python_engineering import (
     EngineeringModelError,
+    REPOSITORY_ENGINEERING_PLAN_RESPONSE_FORMAT,
     parse_repository_engineering_plan,
 )
 from jarvis_core.repository_intelligence import RepositoryIntelligenceService
@@ -674,10 +675,79 @@ class EngineeringPlanWorkflowTests(unittest.TestCase):
         run = self.supervisor.create_run("alice", self.workspace.id, "Malformed model output", specs, idempotency_key="bad-model-1")
         run = self.supervisor.run_until_pause("alice", self.workspace.id, run["id"])
         self.assertEqual(run["state"], "failed")
+        self.assertEqual(run["error_code"], "model_output_schema_invalid")
         by_key = {s["step_key"]: s for s in run["steps"]}
         self.assertEqual(by_key["s1"]["state"], "failed")
         self.assertEqual(by_key["s1"]["error_code"], "model_output_schema_invalid")
         self.assertEqual(by_key["s2"]["state"], "blocked_upstream")
+
+    def test_failed_run_surfaces_unindexed_relevant_file_reason(self) -> None:
+        invalid_plan = _valid_plan_payload()
+        invalid_plan["relevant_files"].append({
+            "path": "src/new_module.py",
+            "reason": "Proposed new implementation file",
+        })
+        response = json.dumps(invalid_plan)
+        self.provider.responses.extend([response, response])
+        specs = (
+            WorkflowStepSpec(
+                "s1",
+                "engineering.plan",
+                {"repository_id": self.repo.id, "goal": "Create a new module"},
+                (),
+            ),
+        )
+
+        run = self.supervisor.create_run(
+            "alice", self.workspace.id, "Unindexed relevant file", specs,
+            idempotency_key="unindexed-relevant-file",
+        )
+        run = self.supervisor.run_until_pause("alice", self.workspace.id, run["id"])
+
+        self.assertEqual(run["state"], "failed")
+        self.assertEqual(run["error_code"], "relevant_file_not_in_snapshot")
+        self.assertEqual(run["steps"][0]["error_code"], "relevant_file_not_in_snapshot")
+        events = self.supervisor.events("alice", self.workspace.id, run["id"])
+        failed_event = next(event for event in events if event["event_type"] == "step.failed")
+        self.assertEqual(failed_event["detail"]["error_code"], "relevant_file_not_in_snapshot")
+
+    def test_unindexed_new_file_retry_guides_model_to_creatable_scope(self) -> None:
+        invalid_plan = _valid_plan_payload()
+        invalid_plan["relevant_files"].append({
+            "path": "src/new_module.py",
+            "reason": "New module to create",
+        })
+        self.provider.responses.extend([
+            json.dumps(invalid_plan),
+            json.dumps(_valid_plan_payload()),
+        ])
+        specs = (
+            WorkflowStepSpec(
+                "s1",
+                "engineering.plan",
+                {"repository_id": self.repo.id, "goal": "Create a new helper module"},
+                (),
+            ),
+        )
+
+        run = self.supervisor.create_run(
+            "alice", self.workspace.id, "Repair new-file classification", specs,
+            idempotency_key="repair-new-file-classification",
+        )
+        run = self.supervisor.run_until_pause("alice", self.workspace.id, run["id"])
+
+        self.assertEqual(run["state"], "completed")
+        self.assertEqual(run["steps"][0]["state"], "succeeded")
+        self.assertEqual(len(self.provider.calls), 2)
+        repair_prompt = self.provider.calls[1][0]
+        self.assertIn("relevant_file_not_in_snapshot", repair_prompt)
+        self.assertIn("creatable_paths", repair_prompt)
+        self.assertIn("remove every unindexed/new path", repair_prompt.lower())
+        system_prompt = self.provider.calls[1][2]["system_prompt"]
+        self.assertIn("Classify paths by snapshot existence", system_prompt)
+        schema = REPOSITORY_ENGINEERING_PLAN_RESPONSE_FORMAT["json_schema"]["schema"]
+        self.assertIn("existing files only", schema["properties"]["relevant_files"]["description"].lower())
+        self.assertIn("proposed new", schema["properties"]["proposed_scope"]["properties"]["creatable_paths"]["description"].lower())
 
     def test_context_budget_bounds_large_repo_and_fails_closed_when_window_too_small(self) -> None:
         # Add many large files to exceed max_context_chars and verify trimming keeps input <= budget

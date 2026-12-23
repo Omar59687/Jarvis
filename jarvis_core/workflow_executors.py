@@ -6,6 +6,7 @@ HTTP 423 stubs for gated capabilities deferred to later M13 packages.
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import inspect
 import json
@@ -13,9 +14,20 @@ import math
 import re
 import secrets
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .developer import DeveloperRepositoryService, RepositoryError
+from .engineering_jobs import (
+    EngineeringJobError,
+    EngineeringJobService,
+    _FORBIDDEN_SCOPE_PARTS,
+    _source_set_digest,
+    _test_source_path,
+)
+from .engineering_runtime import (
+    ExecutionBackend,
+    ResourceLimits,
+)
 from .intent_routing import (
     IntentCatalog,
     IntentKind,
@@ -35,8 +47,10 @@ from .personal_files import ApprovedFolderMutationAdapter
 from .project_intelligence import ProjectIntelligenceService
 from .python_engineering import (
     EngineeringModelError,
+    LocalPythonEngineeringAdapter,
     REPOSITORY_ENGINEERING_PLAN_RESPONSE_FORMAT,
     SAFE_PLANNING_MODEL_ERROR_CODES,
+    _is_protected_scope_path,
     parse_repository_engineering_plan,
 )
 from .repository_intelligence import RepositoryIntelligenceService
@@ -66,11 +80,14 @@ _ENGINEERING_PLAN_SYSTEM_PROMPT = (
     "execution is authorized, and never propose modifying or creating protected test, verification, "
     "eval, or .github paths. Separate read_only_context_paths (existing files to read only), "
     "writable_paths (existing non-protected files to modify), and creatable_paths (new non-protected "
-    "files not yet in the repository). These three lists MUST be strictly disjoint: never put a "
+    "files not yet in the repository). Classify paths by snapshot existence, not by whether the "
+    "request mentions them: a requested file absent from indexed_files is proposed in creatable_paths "
+    "and implementation_changes with operation 'create', and MUST be omitted from relevant_files "
+    "and relevant_symbols. These three lists MUST be strictly disjoint: never put a "
     "creatable file in writable_paths or a writable file in read_only_context_paths. All "
     "relevant_files, relevant_symbols, read_only_context_paths, and writable_paths must ONLY contain "
     "existing files from the provided commit-pinned repository snapshot (never put new creatable files "
-    "in relevant_files or writable_paths, and never put tests/* files in writable_paths or creatable_paths; "
+    "in relevant_files, relevant_symbols, or writable_paths, and never put tests/* files in writable_paths or creatable_paths; "
     "put existing test files only in read_only_context_paths). Every relevant_symbols entry must match an "
     "exact indexed symbol name in that file. Every entry in implementation_changes must use operation "
     "'modify' (path in writable_paths) or 'create' (path in creatable_paths). Every entry in "
@@ -718,7 +735,12 @@ class EngineeringPlanStepExecutor:
         _REPAIR_HINTS = {
             "proposed_scope_protected_path": "Never place tests/*, verification/*, eval/*, or .github/* in writable_paths or creatable_paths; place existing test files only in read_only_context_paths.",
             "proposed_scope_overlap": "read_only_context_paths, writable_paths, and creatable_paths must be strictly disjoint.",
-            "relevant_file_not_in_snapshot": "relevant_files must only list existing indexed files from the snapshot, never new creatable files.",
+            "relevant_file_not_in_snapshot": (
+                "Classify paths by snapshot existence. Remove every unindexed/new path from relevant_files "
+                "and relevant_symbols. Put a proposed new non-protected file only in proposed_scope.creatable_paths "
+                "and add its implementation_changes entry with operation='create'. Keep relevant_files limited "
+                "to exact paths present in repository.indexed_files. Do not relax snapshot validation."
+            ),
             "testing_strategy_invalid": "test_targets must be plain relative file paths (no '::' node selectors) and verification_steps must be non-empty.",
         }
 
@@ -934,6 +956,457 @@ class ConsequentialFolderStepExecutor:
         )
 
 
+MIN_ENGINEERING_FREE_RAM_BYTES = 2 * 1024 * 1024 * 1024   # 2 GiB
+MIN_ENGINEERING_FREE_VRAM_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+
+
+class LocalEngineeringStepExecutor:
+    """Approval-gated M13-C2 local engineering executor delegating to EngineeringJobService.
+
+    Cannot be activated by a bare boolean: requires an explicitly configured
+    `EngineeringJobService` with `execution_enabled=True` AND a pinned
+    `execution_scope`. Otherwise fails closed with `blocked_gated`
+    (`production_execution_disabled`).
+    """
+
+    step_kind = "local_engineering"
+    idempotent = False
+    requires_approval = True
+    required_permission = Permission.WRITE
+
+    def __init__(
+        self,
+        *,
+        database: Database,
+        projects: ProjectIntelligenceService,
+        repositories: DeveloperRepositoryService,
+        engineering_jobs: EngineeringJobService | None = None,
+        model_adapter: LocalPythonEngineeringAdapter | None = None,
+        backend: ExecutionBackend | None = None,
+        model_lifecycle: ModelLifecycleCoordinator | None = None,
+        limits: ResourceLimits | None = None,
+        resource_admission: Callable[[], dict[str, object]] | None = None,
+    ) -> None:
+        self._database = database
+        self._projects = projects
+        self._repositories = repositories
+        self._jobs = engineering_jobs
+        self._model_adapter = model_adapter
+        self._backend = backend
+        self._model_lifecycle = model_lifecycle
+        self._limits = limits or ResourceLimits(
+            wall_seconds=120,
+            cpu_seconds=60,
+            memory_bytes=512 * 1024 * 1024,
+            process_count=32,
+            writable_bytes=64 * 1024 * 1024,
+            output_bytes=256 * 1024,
+        )
+        self._limits.validate()
+        if self._limits.memory_bytes > 512 * 1024 * 1024 or self._limits.process_count > 32:
+            raise ValueError("m13c2 container resource limits exceed 512 MiB / 32 PID caps")
+        self._resource_admission = resource_admission
+
+    def _is_execution_gated_open(self) -> bool:
+        return (
+            self._jobs is not None
+            and self._jobs.execution_enabled is True
+            and isinstance(self._jobs.execution_scope, dict)
+            and bool(self._jobs.execution_scope)
+        )
+
+    def validate_arguments(self, arguments: Mapping[str, Any], catalog: IntentCatalog) -> dict[str, str]:
+        if set(arguments) != {"goal"} or not isinstance(arguments.get("goal"), str) or not arguments["goal"].strip():
+            raise IntentRoutingError("arguments_invalid")
+        return {"goal": arguments["goal"].strip()[:MAX_INTENT_GOAL_CHARS]}
+
+    @staticmethod
+    def _extract_plan_binding(prior_results: Mapping[str, dict[str, object]]) -> dict[str, Any] | None:
+        for prior_data in reversed(list(prior_results.values())):
+            if not isinstance(prior_data, Mapping):
+                continue
+            plan = prior_data.get("plan")
+            binding = prior_data.get("binding")
+            if isinstance(plan, Mapping) and isinstance(binding, Mapping) and isinstance(plan.get("proposed_scope"), Mapping):
+                return {"plan": plan, "binding": binding}
+        return None
+
+    def _check_engineering_resources(self) -> tuple[bool, dict[str, object]]:
+        if self._resource_admission is not None:
+            try:
+                info = self._resource_admission()
+                return True, dict(info) if isinstance(info, Mapping) else {}
+            except Exception:
+                return False, {}
+        if self._model_lifecycle is None:
+            return False, {}
+        snap = self._model_lifecycle.current_telemetry()
+        if snap is None and hasattr(self._model_lifecycle, "refresh_status"):
+            self._model_lifecycle.refresh_status()
+            snap = self._model_lifecycle.current_telemetry()
+        if (snap is None or snap.ram_free_bytes is None or snap.vram_free_bytes is None
+                or snap.ram_free_bytes < MIN_ENGINEERING_FREE_RAM_BYTES
+                or snap.vram_free_bytes < MIN_ENGINEERING_FREE_VRAM_BYTES):
+            return False, {}
+        return True, {
+            "ram_free_bytes": snap.ram_free_bytes,
+            "vram_free_bytes": snap.vram_free_bytes,
+            "min_free_ram_bytes": MIN_ENGINEERING_FREE_RAM_BYTES,
+            "min_free_vram_bytes": MIN_ENGINEERING_FREE_VRAM_BYTES,
+        }
+
+    def _prepare_validated_context(
+        self, context: StepExecutionContext,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        self._database.require_access(context.actor_id, context.workspace_id, Permission.WRITE)
+        found = self._extract_plan_binding(context.prior_results)
+        if found is None:
+            return None, "engineering_plan_required"
+        plan, binding = found["plan"], found["binding"]
+        scope = plan["proposed_scope"]
+        repo_id = binding.get("repository_id")
+        commit_sha = binding.get("commit_sha")
+        project_id = binding.get("project_id")
+        task_key = binding.get("task_key")
+        task_revision = binding.get("task_revision")
+        if (not isinstance(repo_id, str) or not isinstance(commit_sha, str)
+                or not _COMMIT_SHA_RE.fullmatch(commit_sha)):
+            return None, "engineering_binding_invalid"
+
+        try:
+            repo = self._repositories._repository(context.actor_id, context.workspace_id, repo_id)
+            self._repositories._ensure_current(context.actor_id, context.workspace_id, repo)
+        except RepositoryError:
+            return None, "repository_snapshot_stale"
+        if repo.head_commit != commit_sha:
+            return None, "repository_snapshot_stale"
+
+        task_obj = None
+        if isinstance(project_id, str) and project_id:
+            reqs = self._projects.list_requirements(
+                context.actor_id, project_id, workspace_id=context.workspace_id
+            )
+            if not reqs or any(r.status != "confirmed" for r in reqs):
+                return None, "project_requirement_unconfirmed"
+            if isinstance(task_key, str) and task_key:
+                tasks = self._projects.list_tasks(
+                    context.actor_id, project_id, workspace_id=context.workspace_id
+                )
+                task_obj = next((t for t in tasks if t.task_key == task_key), None)
+                if task_obj is None or task_obj.current_task_revision() != task_revision:
+                    return None, "project_task_revision_stale"
+
+        ok_res, res_info = self._check_engineering_resources()
+        if not ok_res:
+            return None, "engineering_resource_admission_failed"
+
+        writable_paths = tuple(sorted(
+            str(item["path"]) for item in (scope.get("writable_paths") or []) if isinstance(item, Mapping)
+        ))
+        creatable_paths = tuple(sorted(
+            str(item["path"]) for item in (scope.get("creatable_paths") or []) if isinstance(item, Mapping)
+        ))
+        raw_ro_paths = tuple(sorted(
+            str(item["path"]) for item in (scope.get("read_only_context_paths") or []) if isinstance(item, Mapping)
+        ))
+        if any(
+            any(part in _FORBIDDEN_SCOPE_PARTS for part in p.replace("\\", "/").casefold().split("/"))
+            for p in raw_ro_paths
+        ):
+            return None, "forbidden_context_path_rejected"
+        wr_fold = {p.casefold() for p in writable_paths}
+        cr_fold = {p.casefold() for p in creatable_paths}
+        ro_fold = {p.casefold() for p in raw_ro_paths}
+        if (wr_fold & cr_fold) or (wr_fold & ro_fold) or (cr_fold & ro_fold):
+            return None, "scope_overlap"
+        protected_ro = tuple(p for p in raw_ro_paths if _is_protected_scope_path(p))
+        non_protected_ro = tuple(p for p in raw_ro_paths if not _is_protected_scope_path(p))
+
+        return {
+            "repo": repo,
+            "repo_id": repo_id,
+            "commit_sha": commit_sha,
+            "project_id": project_id,
+            "task_obj": task_obj,
+            "plan": plan,
+            "binding": dict(binding),
+            "writable_paths": writable_paths,
+            "creatable_paths": creatable_paths,
+            "read_only_context_paths": non_protected_ro,
+            "protected_context_paths": protected_ro,
+            "resource_admission": res_info,
+        }, None
+
+    def execute(self, context: StepExecutionContext) -> StepOutcome:
+        if not self._is_execution_gated_open():
+            return StepOutcome(status="blocked_gated", error_code="production_execution_disabled")
+        assert self._jobs is not None
+        if self._model_adapter is None or self._backend is None:
+            return StepOutcome(status="failed", error_code="engineering_backend_unavailable")
+        prepared, err = self._prepare_validated_context(context)
+        if err is not None or prepared is None:
+            return StepOutcome(status="failed", error_code=err or "engineering_prepare_failed")
+
+        repo_id = prepared["repo_id"]
+        commit_sha = prepared["commit_sha"]
+        writable_paths: tuple[str, ...] = prepared["writable_paths"]
+        creatable_paths: tuple[str, ...] = prepared["creatable_paths"]
+        ro_paths: tuple[str, ...] = prepared["read_only_context_paths"]
+        plan = prepared["plan"]
+        task_obj = prepared["task_obj"]
+
+        job = self._jobs.create(
+            context.actor_id, context.workspace_id, repo_id, commit_sha, context.arguments["goal"]
+        )
+        coding_task = self._jobs.tasks.get_task(context.actor_id, str(job["coding_task_id"]))
+        protected_paths: list[str] = []
+        offset = 0
+        page_size = 200
+        with self._database._connection() as conn:
+            while True:
+                rows = conn.execute(
+                    "SELECT relative_path FROM developer_files "
+                    "WHERE workspace_id=? AND repository_id=? AND commit_sha=? "
+                    "ORDER BY relative_path LIMIT ? OFFSET ?",
+                    (context.workspace_id, repo_id, commit_sha, page_size, offset),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    rel_path = str(row["relative_path"])
+                    if _test_source_path(rel_path):
+                        protected_paths.append(rel_path)
+                        if len(protected_paths) > 50:
+                            self._jobs.fail_planning(
+                                context.actor_id, str(job["id"]), "protected_test_suite_limit_exceeded"
+                            )
+                            return StepOutcome(status="failed", error_code="protected_test_suite_limit_exceeded")
+                if len(rows) < page_size:
+                    break
+                offset += page_size
+        protected_paths = sorted(set(protected_paths))
+        if not protected_paths:
+            self._jobs.fail_planning(context.actor_id, str(job["id"]), "protected_test_suite_unavailable")
+            return StepOutcome(status="failed", error_code="protected_test_suite_unavailable")
+        protected_ro_paths: tuple[str, ...] = prepared["protected_context_paths"]
+        discovered_protected_fold = {p.casefold() for p in protected_paths}
+        if any(p.casefold() not in discovered_protected_fold for p in protected_ro_paths):
+            self._jobs.fail_planning(context.actor_id, str(job["id"]), "protected_test_path_rejected")
+            return StepOutcome(status="failed", error_code="protected_context_path_invalid")
+
+        base_sources = tuple(
+            self._jobs.tasks._indexed_source(context.actor_id, coding_task, p)
+            for p in sorted(set(writable_paths) | set(ro_paths))
+        )
+        protected_sources = tuple(
+            self._jobs.tasks._indexed_source(context.actor_id, coding_task, p)
+            for p in protected_paths
+        )
+
+        job_plan: dict[str, Any] = {
+            "summary": str(plan.get("summary") or context.arguments["goal"])[:1000],
+            "steps": [
+                f"{c.get('operation', 'modify')} {c.get('path', '')}: {c.get('summary', '')}"[:500]
+                for c in (plan.get("implementation_changes") or [])[:8]
+                if isinstance(c, Mapping)
+            ] or ["Apply planned implementation changes"],
+            "risks": [str(r)[:500] for r in (plan.get("risks") or [])[:8]],
+            "test_targets": [
+                str(t)[:200] for t in ((plan.get("testing_strategy") or {}).get("test_targets") or [])[:8]
+            ],
+            "model_selection": {
+                "selected_model": self._model_adapter.model,
+                "execution_preference": "local_only",
+                "route": {"reason": "m13c2_workflow_engineering", "escalated": False},
+            },
+        }
+        if task_obj is not None and isinstance(prepared["project_id"], str):
+            job_plan["project_binding"] = {
+                "project_id": prepared["project_id"],
+                "task_key": task_obj.task_key,
+                "task_title": task_obj.title,
+                "task_description": task_obj.description,
+                "task_revision": task_obj.current_task_revision(),
+                "acceptance_criteria": list(task_obj.acceptance_criteria),
+                "criterion_command_map": {},
+                "allowed_paths": list(writable_paths),
+                "creatable_paths": list(creatable_paths),
+                "read_only_context_paths": list(ro_paths),
+                "implement_before_test": True,
+                "repository_id": repo_id,
+                "base_commit": commit_sha,
+                "protected_test_sha256": _source_set_digest(protected_sources),
+                "protected_test_count": len(protected_sources),
+                "protected_test_paths": protected_paths,
+                "implementation_base_sha256": _source_set_digest(base_sources),
+            }
+        try:
+            saved = self._jobs.save_plan(context.actor_id, str(job["id"]), job_plan)
+        except (EngineeringJobError, ValueError) as exc:
+            self._jobs.fail_planning(context.actor_id, str(job["id"]), "engineering_plan_invalid")
+            return StepOutcome(status="failed", error_code=str(exc)[:96])
+
+        return StepOutcome(
+            status="awaiting_approval",
+            personal_action_id=str(saved["id"]),
+            linked_entity_id=str(saved["id"]),
+            approval_sha256=str(saved["plan_sha256"]),
+            result={
+                "summary": (
+                    f"Awaiting authenticated approval for engineering job {saved['id'][:12]} on "
+                    f"{prepared['repo'].name}@{commit_sha[:12]} (patch-only)."
+                ),
+                "engineering_job_id": saved["id"],
+                "binding": prepared["binding"],
+                "writable_paths": list(writable_paths),
+                "creatable_paths": list(creatable_paths),
+                "read_only_context_paths": list(ro_paths),
+                "resource_admission": prepared["resource_admission"],
+                "patch_only": True,
+                "canonical_repository_modified": False,
+                "trusted_completion": False,
+            },
+        )
+
+    def apply_approval(self, context: StepExecutionContext, *, action_id: str, sha256: str) -> StepOutcome:
+        if not self._is_execution_gated_open():
+            return StepOutcome(status="blocked_gated", error_code="production_execution_disabled")
+        assert self._jobs is not None
+        if self._model_adapter is None or self._backend is None:
+            return StepOutcome(status="failed", error_code="engineering_backend_unavailable")
+        prepared, err = self._prepare_validated_context(context)
+        if err is not None or prepared is None:
+            return StepOutcome(status="failed", error_code=err or "engineering_prepare_failed")
+
+        try:
+            self._jobs.approve(context.actor_id, context.workspace_id, action_id, sha256)
+            final_job = self._jobs.execute_authorized(
+                context.actor_id, context.workspace_id, action_id, self._backend, self._model_adapter
+            )
+        except EngineeringJobError as exc:
+            return StepOutcome(status="failed", error_code=str(exc)[:96])
+
+        if final_job.get("state") != "completed":
+            execution_evidence = []
+            for item in (final_job.get("results") or [])[:8]:
+                if not isinstance(item, Mapping):
+                    continue
+                attestation = item.get("backend_attestation")
+                exceptions = []
+                for line in str(item.get("stderr") or "").splitlines():
+                    match = re.match(
+                        r"^\s*(TypeError|AttributeError|ImportError|NameError|SyntaxError)(?::\s*(.*))?$",
+                        line,
+                    )
+                    if match:
+                        exception = {"type": match.group(1)}
+                        if match.group(2) and match.group(1) in {"TypeError", "AttributeError"}:
+                            exception["message"] = match.group(2)[:240]
+                        exceptions.append(exception)
+                execution_evidence.append({
+                    "phase": item.get("phase"),
+                    "command_id": item.get("command_id"),
+                    "exit_code": item.get("exit_code"),
+                    "test_outcome": item.get("test_outcome"),
+                    "exceptions": exceptions[:12],
+                    "backend_attestation": (
+                        {
+                            "backend": attestation.get("backend"),
+                            "cleanup_verified": attestation.get("cleanup_verified"),
+                            "tested_code_snapshot_immutable_observed": attestation.get(
+                                "tested_code_snapshot_immutable_observed"
+                            ),
+                            "verification_assets_immutable_observed": attestation.get(
+                                "verification_assets_immutable_observed"
+                            ),
+                        }
+                        if isinstance(attestation, Mapping)
+                        else None
+                    ),
+                })
+            return StepOutcome(
+                status="failed",
+                linked_entity_id=str(final_job["id"]),
+                error_code="independent_verification_failed",
+                result={
+                    "summary": f"Engineering job {final_job['id'][:12]} failed independent verification.",
+                    "engineering_job_id": final_job["id"],
+                    "engineering_job_state": final_job.get("state"),
+                    "engineering_progress": final_job.get("progress"),
+                    "cleanup_state": final_job.get("cleanup_state"),
+                    "patch_only": True,
+                    "canonical_repository_modified": False,
+                    "trusted_completion": False,
+                    "execution_evidence": execution_evidence,
+                },
+            )
+
+        repo_id = prepared["repo_id"]
+        commit_sha = prepared["commit_sha"]
+        creatable_paths = set(prepared["creatable_paths"])
+        stored_artifacts = self._jobs.artifacts(context.actor_id, context.workspace_id, action_id)
+        with self._database._connection() as conn:
+            rows = conn.execute(
+                "SELECT relative_path, content FROM developer_files "
+                "WHERE workspace_id=? AND repository_id=? AND commit_sha=?",
+                (context.workspace_id, repo_id, commit_sha),
+            ).fetchall()
+        base_by_path = {str(row["relative_path"]): str(row["content"]) for row in rows}
+
+        artifacts_meta: list[dict[str, str]] = []
+        unified_diffs: list[str] = []
+        for item in sorted(stored_artifacts, key=lambda a: str(a["path"])):
+            path = str(item["path"])
+            raw_content = item["content"]
+            try:
+                new_text = (
+                    raw_content.decode("utf-8", errors="strict")
+                    if isinstance(raw_content, (bytes, bytearray))
+                    else str(raw_content)
+                )
+            except UnicodeDecodeError:
+                return StepOutcome(
+                    status="failed",
+                    linked_entity_id=str(final_job["id"]),
+                    error_code="engineering_artifact_encoding_invalid",
+                )
+            old_text = base_by_path.get(path, "")
+            op = "create" if path in creatable_paths else "modify"
+            artifacts_meta.append({
+                "path": path,
+                "sha256": str(item["sha256"]),
+                "operation": op,
+            })
+            diff_lines = list(difflib.unified_diff(
+                old_text.splitlines(keepends=True),
+                new_text.splitlines(keepends=True),
+                fromfile=f"a/{path}" if op == "modify" else "/dev/null",
+                tofile=f"b/{path}",
+            ))
+            unified_diffs.append("".join(diff_lines)[:4000])
+
+        artifact_set_sha256 = EngineeringPlanStepExecutor._sha256_json(
+            [(a["path"], a["sha256"]) for a in artifacts_meta]
+        )
+        return StepOutcome(
+            status="succeeded",
+            linked_entity_id=str(final_job["id"]),
+            error_code=None,
+            result={
+                "summary": f"Completed engineering job {final_job['id'][:12]} with {len(artifacts_meta)} validated patch artifact(s).",
+                "engineering_job_id": final_job["id"],
+                "engineering_job_state": final_job["state"],
+                "patch_only": True,
+                "canonical_repository_modified": False,
+                "trusted_completion": False,
+                "binding": prepared["binding"],
+                "artifacts": artifacts_meta,
+                "artifact_set_sha256": artifact_set_sha256,
+                "unified_diffs": unified_diffs,
+            },
+        )
+
+
 class GatedCapabilityExecutor:
     """Fail-closed stub preserving M09/M12-B/GitHub write gates until later M13 packages."""
 
@@ -997,6 +1470,7 @@ __all__ = [
     "DevelopmentPlanStepExecutor",
     "EngineeringPlanStepExecutor",
     "GatedCapabilityExecutor",
+    "LocalEngineeringStepExecutor",
     "ReadOnlyToolStepExecutor",
     "build_default_workflow_registry",
 ]

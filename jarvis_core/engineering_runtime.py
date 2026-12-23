@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 import hashlib
+import inspect
 import json
 import os
 import sqlite3
@@ -17,7 +18,7 @@ import time
 from threading import Event, Lock, Thread
 from typing import Protocol
 
-from .coding_agents import AgentTaskInput
+from .coding_agents import AgentTaskInput, IndexedSourceInput
 from .python_engineering import EngineeringModelError, LocalPythonEngineeringAdapter
 
 
@@ -181,16 +182,20 @@ class ExecutionAuthorization:
     commands: tuple[PythonCommandRequest, ...]
     expires_monotonic: float
     authorization_sha256: str
+    implement_before_test: bool = False
 
 
 def authorize_execution(*, confirmed: bool, task_id: str, principal_id: str,
                         task: AgentTaskInput, manifest_sha256: str,
                         commands: tuple[PythonCommandRequest, ...],
                         expires_monotonic: float,
-                        limits: ResourceLimits | None = None) -> ExecutionAuthorization:
+                        limits: ResourceLimits | None = None,
+                        implement_before_test: bool = False) -> ExecutionAuthorization:
     """Bind trusted confirmation to task identity, exact source, commands and limits."""
     if confirmed is not True or not all(isinstance(x, str) and x for x in (task_id, principal_id)):
         raise EngineeringRuntimeError("trusted_confirmation_required")
+    if type(implement_before_test) is not bool:
+        raise EngineeringRuntimeError("authorization_invalid")
     expected_manifest = hashlib.sha256(json.dumps(
         task.capability_manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if task_id != task.task_id or manifest_sha256 != expected_manifest:
@@ -214,24 +219,31 @@ def authorize_execution(*, confirmed: bool, task_id: str, principal_id: str,
     digest = _authorization_digest(task_id, principal_id, task.workspace_id,
                                    task.repository_id, task.base_commit,
                                    manifest_sha256, source_digest, policy_digest,
-                                   commands, float(expires_monotonic))
+                                   commands, float(expires_monotonic),
+                                   implement_before_test=implement_before_test)
     return ExecutionAuthorization(task_id, principal_id, task.workspace_id, task.repository_id,
                                   task.base_commit, manifest_sha256, source_digest,
                                   policy_digest, commands,
-                                  float(expires_monotonic), digest)
+                                  float(expires_monotonic), digest,
+                                  implement_before_test=implement_before_test)
 
 
 def _authorization_digest(task_id: str, principal_id: str, workspace_id: str,
                            repository_id: str, base_commit: str, manifest_sha256: str,
                            source_snapshot_sha256: str, resource_policy_sha256: str,
-                           commands: tuple[PythonCommandRequest, ...], expires: float) -> str:
-    payload = {"task": task_id, "principal": principal_id, "workspace": workspace_id,
-               "repository": repository_id, "base": base_commit,
-               "manifest": manifest_sha256,
-               "source_snapshot": source_snapshot_sha256,
-               "resource_policy": resource_policy_sha256,
-               "commands": [[c.command.value, *c.arguments] for c in commands],
-               "expires": expires}
+                           commands: tuple[PythonCommandRequest, ...], expires: float,
+                           *, implement_before_test: bool = False) -> str:
+    payload: dict[str, object] = {
+        "task": task_id, "principal": principal_id, "workspace": workspace_id,
+        "repository": repository_id, "base": base_commit,
+        "manifest": manifest_sha256,
+        "source_snapshot": source_snapshot_sha256,
+        "resource_policy": resource_policy_sha256,
+        "commands": [[c.command.value, *c.arguments] for c in commands],
+        "expires": expires,
+    }
+    if implement_before_test:
+        payload["implement_before_test"] = True
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -253,21 +265,46 @@ def _source_snapshot_digest(task: AgentTaskInput) -> str:
         seen.add(source.relative_path.casefold())
         snapshot.append((source.relative_path, digest))
     snapshot_paths = {source.relative_path for source in task.indexed_sources}
+    snapshot_fold = {p.casefold() for p in snapshot_paths}
     writable = task.writable_paths
+    creatable = task.creatable_paths
+    read_only = task.read_only_context_paths
+    if type(creatable) is not tuple or len(creatable) > 50:
+        raise EngineeringRuntimeError("creatable_scope_invalid")
+    if type(read_only) is not tuple or len(read_only) > 50:
+        raise EngineeringRuntimeError("read_only_scope_invalid")
     if writable is not None:
-        if (type(writable) is not tuple or not writable or len(writable) > 50
-                or len(set(writable)) != len(writable)
+        if (type(writable) is not tuple or (not writable and not creatable) or len(writable) > 50
+                or len({p.casefold() for p in writable}) != len(writable)
                 or any(not _safe_repo_path(path) or path not in snapshot_paths for path in writable)):
             raise EngineeringRuntimeError("writable_scope_invalid")
+    if creatable:
+        if (len({p.casefold() for p in creatable}) != len(creatable)
+                or any(not _safe_repo_path(path) or path.casefold() in snapshot_fold for path in creatable)):
+            raise EngineeringRuntimeError("creatable_scope_invalid")
+    if read_only:
+        if (len({p.casefold() for p in read_only}) != len(read_only)
+                or any(not _safe_repo_path(path) or path not in snapshot_paths for path in read_only)):
+            raise EngineeringRuntimeError("read_only_scope_invalid")
+    wr_fold = {p.casefold() for p in (writable or ())}
+    cr_fold = {p.casefold() for p in creatable}
+    ro_fold = {p.casefold() for p in read_only}
+    if (wr_fold & cr_fold) or (wr_fold & ro_fold) or (cr_fold & ro_fold):
+        raise EngineeringRuntimeError("scope_overlap")
     verification_paths = {source.relative_path for source in task.verification_sources}
-    canonical = json.dumps(
-        {
-            "sources": sorted(snapshot),
-            "writable_paths": sorted(writable) if writable is not None else None,
-            "verification_paths": sorted(verification_paths),
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
+    verif_fold = {p.casefold() for p in verification_paths}
+    if (wr_fold & verif_fold) or (cr_fold & verif_fold):
+        raise EngineeringRuntimeError("verification_asset_write_scope_rejected")
+    payload: dict[str, object] = {
+        "sources": sorted(snapshot),
+        "writable_paths": sorted(writable) if writable is not None else None,
+        "verification_paths": sorted(verification_paths),
+    }
+    if creatable:
+        payload["creatable_paths"] = sorted(creatable)
+    if read_only:
+        payload["read_only_context_paths"] = sorted(read_only)
+    canonical = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
@@ -390,8 +427,13 @@ class EngineeringSupervisor:
                     authorization.base_commit, authorization.manifest_sha256,
                     authorization.source_snapshot_sha256,
                     authorization.resource_policy_sha256,
-                    authorization.commands, authorization.expires_monotonic)):
+                    authorization.commands, authorization.expires_monotonic,
+                    implement_before_test=authorization.implement_before_test)):
             raise EngineeringRuntimeError("authorization_invalid")
+        if task.verification_sources:
+            unittest_cmds = [c for c in authorization.commands if c.command is PythonCommand.UNITTEST]
+            if unittest_cmds and any(c.arguments for c in unittest_cmds) and unittest_cmds[-1].arguments:
+                raise EngineeringRuntimeError("independent_verification_suite_required")
         with self._authorization_lock:
             if self._replay_store is not None:
                 fresh = self._replay_store.consume(
@@ -412,7 +454,70 @@ class EngineeringSupervisor:
             authorization, cancelled, permission_check)
         results: list[ExecutionResult] = []
         attempts = 0
+        ro_paths = set(task.read_only_context_paths)
+        allowed_write_paths = (
+            (set(task.writable_paths) | set(task.creatable_paths))
+            if task.writable_paths is not None
+            else ({source.relative_path for source in task.indexed_sources} | set(task.creatable_paths))
+        ) - ro_paths
         try:
+            supports_failure_context = "failure_context" in inspect.signature(self.model.propose).parameters
+        except (TypeError, ValueError):
+            supports_failure_context = False
+
+        def _propose_and_apply(current_task: AgentTaskInput, failure_context: str | None = None) -> tuple[AgentTaskInput, bool]:
+            model_task = replace(current_task, verification_sources=())
+            if failure_context is not None and not supports_failure_context:
+                self.model.analyze_failure(model_task, failure_context, cancelled)
+            if cancelled.is_set():
+                raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+            propose_kwargs = {"failure_context": failure_context} if (failure_context is not None and supports_failure_context) else {}
+            try:
+                proposal = self.model.propose(model_task, cancelled, **propose_kwargs)
+            except EngineeringModelError as exc:
+                if str(exc) not in {"model_output_invalid", "model_output_schema_invalid"}:
+                    raise
+                if cancelled.is_set():
+                    raise EngineeringRuntimeError("task_cancelled_or_permission_revoked") from None
+                proposal = self.model.propose(model_task, cancelled, **propose_kwargs)
+            if cancelled.is_set():
+                raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+            if not proposal.changes:
+                return current_task, False
+            apply_changes = getattr(self.backend, "apply_changes", None)
+            if not callable(apply_changes):
+                return current_task, False
+            entries = tuple(
+                ArtifactEntry(change.relative_path, change.new_content.encode("utf-8"))
+                for change in proposal.changes
+            )
+            validate_artifacts(
+                entries, allowed_paths=allowed_write_paths,
+                max_files=50, max_file_bytes=262144,
+                max_total_bytes=2 * 1024 * 1024,
+            )
+            if cancelled.is_set():
+                raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
+            apply_changes(current_task.task_id, proposal.changes)
+            source_by_path = {source.relative_path: source for source in current_task.indexed_sources}
+            for change in proposal.changes:
+                encoded = change.new_content.encode("utf-8")
+                source_by_path[change.relative_path] = IndexedSourceInput(
+                    change.relative_path,
+                    hashlib.sha256(encoded).hexdigest(),
+                    change.new_content,
+                )
+            return replace(current_task, indexed_sources=tuple(source_by_path.values())), True
+
+        try:
+            if authorization.implement_before_test:
+                if callable(progress_callback):
+                    progress_callback({
+                        "phase": "initial_implementation",
+                        "percent": 10,
+                        "detail": "implement_before_test",
+                    })
+                task, _ = _propose_and_apply(task, failure_context=None)
             for command_index, command in enumerate(authorization.commands):
                 while True:
                     if cancelled.is_set():
@@ -430,12 +535,8 @@ class EngineeringSupervisor:
                         if not callable(export) or not callable(prepare):
                             raise EngineeringRuntimeError("independent_verification_backend_unavailable")
                         entries = export(task.task_id)
-                        write_paths = (
-                            set(task.writable_paths) if task.writable_paths is not None
-                            else {source.relative_path for source in task.indexed_sources}
-                        )
                         validate_artifacts(
-                            entries, allowed_paths=write_paths,
+                            entries, allowed_paths=allowed_write_paths,
                             max_files=50, max_file_bytes=262144,
                             max_total_bytes=2 * 1024 * 1024,
                         )
@@ -477,56 +578,16 @@ class EngineeringSupervisor:
                             "percent": min(70, 20 + attempts * 10),
                             "detail": f"repair_attempt={attempts + 1}/{self.max_repairs}",
                         })
-                    model_task = replace(task, verification_sources=())
-                    self.model.analyze_failure(model_task, failure, cancelled)
                     attempts += 1
-                    if cancelled.is_set():
-                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
-                    try:
-                        proposal = self.model.propose(model_task, cancelled)
-                    except EngineeringModelError as exc:
-                        # One bounded format retry is safe because no proposal is
-                        # applied until it passes the exact path/content validator.
-                        if str(exc) not in {"model_output_invalid", "model_output_schema_invalid"}:
-                            raise
-                        if cancelled.is_set():
-                            raise EngineeringRuntimeError("task_cancelled_or_permission_revoked") from None
-                        proposal = self.model.propose(model_task, cancelled)
-                    if cancelled.is_set():
-                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
-                    if not proposal.changes:
+                    task, applied = _propose_and_apply(task, failure_context=failure)
+                    if not applied:
                         break
-                    apply_changes = getattr(self.backend, "apply_changes", None)
-                    if not callable(apply_changes):
-                        break
-                    entries = tuple(ArtifactEntry(change.relative_path,
-                                                  change.new_content.encode("utf-8"))
-                                    for change in proposal.changes)
-                    allowed_paths = (
-                        set(task.writable_paths) if task.writable_paths is not None
-                        else {source.relative_path for source in task.indexed_sources}
-                    )
-                    validate_artifacts(entries, allowed_paths=allowed_paths,
-                                       max_files=50, max_file_bytes=262144,
-                                       max_total_bytes=2 * 1024 * 1024)
-                    if cancelled.is_set():
-                        raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
                     if callable(progress_callback):
                         progress_callback({
                             "phase": "repair_applied",
                             "percent": min(75, 25 + attempts * 10),
                             "detail": f"repair_attempt={attempts}/{self.max_repairs}",
                         })
-                    apply_changes(task.task_id, proposal.changes)
-                    source_by_path = {source.relative_path: source for source in task.indexed_sources}
-                    for change in proposal.changes:
-                        encoded = change.new_content.encode("utf-8")
-                        previous = source_by_path[change.relative_path]
-                        source_by_path[change.relative_path] = type(previous)(
-                            change.relative_path, hashlib.sha256(encoded).hexdigest(),
-                            change.new_content,
-                        )
-                    task = replace(task, indexed_sources=tuple(source_by_path.values()))
             if cancelled.is_set():
                 raise EngineeringRuntimeError("task_cancelled_or_permission_revoked")
             try:

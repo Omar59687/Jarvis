@@ -248,9 +248,28 @@ evidence-grounded test-framework guidance is implemented and owner-accepted on
 `feature/m13-c-local-engineering` (PR review and merge pending). Model-proposed
 scopes do not grant execution authorization, `REQ-FX-1` remained unconfirmed
 during acceptance and does not implicitly authorize C2 execution, and M09
-production execution gates remain preserved. M13-C2 remains unimplemented and
-gated behind its mandatory containment and security review. See
-[M13-C1 repository-aware engineering foundation](M13C1_ENGINEERING_FOUNDATION.md).
+production execution gates remain preserved. M13-C2 offline implementation is
+complete on `feature/m13-c2-autonomous-engineering` with production execution
+strictly gated (`HTTP 423 real_execution_disabled`) pending live Docker/Qwen
+acceptance and mandatory human security review. See
+[M13-C1 repository-aware engineering foundation](M13C1_ENGINEERING_FOUNDATION.md)
+and [M13-C2 autonomous engineering](M13C2_AUTONOMOUS_ENGINEERING.md).
+
+**M13-C2 (local autonomous engineering — offline implementation complete,
+production gated):** Extends `WorkflowSupervisor`, `EngineeringJobService`,
+`RestrictedDockerBackend`, and `LocalPythonEngineeringAdapter` to support
+commit-pinned, approval-gated, patch-only autonomous engineering across
+disjoint `read_only_context_paths`, `writable_paths`, and `creatable_paths`
+with immutable `/readonly-context`, `/verification`, and `/verification-code`
+tmpfs isolation, implement-before-test bounded repair (`max_repairs=2`),
+redacted protected-test failure feedback, strict 2 GiB RAM / 4 GiB VRAM
+engineering admission, and UTF-8 unified diff patch delivery without modifying
+canonical repositories. Offline audit remediation and regression tests are
+complete on `feature/m13-c2-autonomous-engineering`; **production execution
+remains strictly disabled (`HTTP 423 real_execution_disabled`)** and live
+Docker Desktop acceptance, live Qwen3.5-4B end-to-end acceptance, and
+independent human security review remain **Open** activation gates. See
+[M13-C2 autonomous engineering](M13C2_AUTONOMOUS_ENGINEERING.md).
 
 - **Confirmed Jarvis V1 product requirement:** Complete frontend redesign before V1 release, replacing the current dashboard/VS Code/companion interaction model with a unified, accessible conversational engineering workflow. The user should describe a project goal in ordinary language; Jarvis should guide project/task understanding, show grounded plans and scope for review, request only necessary approvals, and report progress/results conversationally. Do not require users to manually enter project IDs, task keys, source paths, or protected test paths. This is a product/UI requirement, not authorization to weaken backend permission checks or execute work without approval.
 - Unified startup and shutdown.

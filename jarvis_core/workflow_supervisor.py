@@ -693,9 +693,19 @@ class WorkflowSupervisor:
         else:
             new_state = "failed"
         completed_at = now if new_state in {"completed", "failed", "cancelled"} else None
+        error_code = None
+        if new_state == "failed":
+            failed_step = conn.execute(
+                "SELECT error_code FROM workflow_steps "
+                "WHERE run_id=? AND state='failed' AND error_code IS NOT NULL "
+                "ORDER BY rowid ASC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            error_code = failed_step["error_code"] if failed_step is not None else "workflow_failed"
         conn.execute(
-            "UPDATE workflow_runs SET state=?, updated_at=?, completed_at=COALESCE(completed_at, ?) WHERE id=?",
-            (new_state, now, completed_at, run_id),
+            "UPDATE workflow_runs SET state=?, error_code=?, updated_at=?, "
+            "completed_at=COALESCE(completed_at, ?) WHERE id=?",
+            (new_state, error_code, now, completed_at, run_id),
         )
         if new_state in {"completed", "failed", "cancelled"}:
             self._cancel_events.pop(run_id, None)
@@ -968,6 +978,14 @@ class WorkflowSupervisor:
             ).rowcount
             if claimed == 0:
                 raise WorkflowError("step_approval_conflict", status_code=409)
+            prior_rows = conn.execute(
+                "SELECT step_key, result_json FROM workflow_steps WHERE run_id=? AND state='succeeded'",
+                (run_id,),
+            ).fetchall()
+            prior_results = {
+                r["step_key"]: json.loads(r["result_json"]) if r["result_json"] else {}
+                for r in prior_rows
+            }
             conn.execute("UPDATE workflow_runs SET state='running', updated_at=? WHERE id=?", (now, run_id))
             claimed_lease = int(step_row["lease_generation"]) + 1
             run_generation = int(run_row["generation"])
@@ -982,11 +1000,14 @@ class WorkflowSupervisor:
             step_id=step_id,
             step_key=step_key,
             arguments=step_args,
-            prior_results={},
+            prior_results=prior_results,
             cancel_event=cancel_event,
         )
         try:
-            outcome = executor.apply_approval(ctx, action_id=action_id, sha256=sha256)
+            with self.scheduler.acquire(cancel_event):
+                outcome = executor.apply_approval(ctx, action_id=action_id, sha256=sha256)
+        except WorkflowError as exc:
+            outcome = StepOutcome(status="failed", error_code=exc.code)
         except AccessDenied:
             outcome = StepOutcome(status="failed", error_code="permission_revoked")
         except Exception:
@@ -1022,9 +1043,16 @@ class WorkflowSupervisor:
                 )
             else:
                 conn.execute(
-                    "UPDATE workflow_steps SET state='failed', error_code=?, finished_at=?, updated_at=? "
+                    "UPDATE workflow_steps SET state='failed', result_json=?, error_code=?, finished_at=?, updated_at=? "
                     "WHERE id=? AND lease_generation=?",
-                    (outcome.error_code or "approval_apply_failed", now, now, step_id, claimed_lease),
+                    (
+                        _bound_result_json(outcome.result) if outcome.result else None,
+                        outcome.error_code or "approval_apply_failed",
+                        now,
+                        now,
+                        step_id,
+                        claimed_lease,
+                    ),
                 )
                 self._propagate_failure_locked(conn, run_id, step_key)
                 self._finalize_run_state_locked(conn, run_id)

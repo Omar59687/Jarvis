@@ -46,6 +46,7 @@ _SAFE_PLANNING_FAILURE_REASONS = frozenset({
     "project_task_revision_stale", "project_task_acceptance_stale",
     "protected_test_path_rejected", "protected_test_scope_required",
     "protected_test_snapshot_stale", "protected_test_suite_unavailable",
+    "protected_test_suite_limit_exceeded",
     "repository_permission_denied", "repository_snapshot_stale", "repository_unavailable",
     "task_expired", "task_not_proposable", "task_unavailable",
     *SAFE_PLANNING_MODEL_ERROR_CODES,
@@ -73,18 +74,32 @@ def _approval_digest(*, job_id: str, principal_id: str, workspace_id: str,
     }).encode("utf-8")).hexdigest()
 
 
+_FORBIDDEN_SCOPE_PARTS = frozenset({"eval", "holdouts", ".git", ".env", ".github"})
+_PROTECTED_TEST_PARTS = frozenset({"test", "tests", "verification", "verifications"})
+
+
+def _is_forbidden_write_path(path: str) -> bool:
+    parts = path.replace("\\", "/").casefold().split("/")
+    name = parts[-1] if parts else ""
+    return (
+        any(part in _FORBIDDEN_SCOPE_PARTS or part in _PROTECTED_TEST_PARTS for part in parts)
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name in {"conftest.py", "pytest.ini", "tox.ini"}
+    )
+
+
 def _test_source_path(path: str) -> bool:
     parts = path.replace("\\", "/").casefold().split("/")
     name = parts[-1] if parts else ""
-    if any(part in {"eval", "holdouts", ".git", ".env", ".github"} for part in parts):
+    if any(part in _FORBIDDEN_SCOPE_PARTS for part in parts):
         return False
     return (
-        any(part in {"test", "tests"} for part in parts)
-        or (parts[0] == "verification" and name == "__init__.py")
+        any(part in _PROTECTED_TEST_PARTS for part in parts)
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
         or name in {"conftest.py", "pytest.ini", "tox.ini"}
-    ) and not any(part in {"eval", ".github"} for part in parts)
+    )
 
 
 def _source_set_digest(sources) -> str:
@@ -154,18 +169,31 @@ class EngineeringJobService:
             raise ValueError("engineering_execution_gate_invalid")
         if execution_scope is not None and not execution_enabled:
             raise ValueError("execution_scope_requires_explicit_execution_gate")
-        if execution_scope is not None and (
-            type(execution_scope) is not dict
-            or not {
-                 "selected_model", "task_title", "acceptance_criteria",
-                "task_description", "criterion_command_map",
-                "allowed_paths", "protected_test_paths",
-                "implementation_base_sha256", "protected_test_sha256",
-                "max_wall_seconds", "max_memory_bytes", "max_process_count",
-                "max_cpu_seconds", "max_writable_bytes", "max_output_bytes",
-            } <= set(execution_scope)
-        ):
-            raise ValueError("engineering_execution_scope_invalid")
+        if execution_scope is not None:
+            if (
+                type(execution_scope) is not dict
+                or not {
+                     "selected_model", "task_title", "acceptance_criteria",
+                    "task_description", "criterion_command_map",
+                    "allowed_paths", "protected_test_paths",
+                    "implementation_base_sha256", "protected_test_sha256",
+                    "max_wall_seconds", "max_memory_bytes", "max_process_count",
+                    "max_cpu_seconds", "max_writable_bytes", "max_output_bytes",
+                } <= set(execution_scope)
+            ):
+                raise ValueError("engineering_execution_scope_invalid")
+            if "creatable_paths" in execution_scope and (
+                type(execution_scope["creatable_paths"]) is not list
+                or any(not isinstance(p, str) for p in execution_scope["creatable_paths"])
+            ):
+                raise ValueError("engineering_execution_scope_invalid")
+            if "read_only_context_paths" in execution_scope and (
+                type(execution_scope["read_only_context_paths"]) is not list
+                or any(not isinstance(p, str) for p in execution_scope["read_only_context_paths"])
+            ):
+                raise ValueError("engineering_execution_scope_invalid")
+            if "implement_before_test" in execution_scope and type(execution_scope["implement_before_test"]) is not bool:
+                raise ValueError("engineering_execution_scope_invalid")
         self.db = database
         self.tasks = tasks or CodingTaskService(database)
         self.policy = policy or CodingCapabilityPolicy(database)
@@ -187,6 +215,7 @@ class EngineeringJobService:
             "approved": row["approval_by"] is not None,
             "authorization_sha256": row["authorization_sha256"],
             "authorization_expires_at": row["authorization_expires_at"],
+            "authorization_consumed": row["authorization_consumed_at"] is not None,
             "cancel_requested": bool(row["cancel_requested"]),
             "revocation_reason": row["revocation_reason"],
             "cleanup_state": row["cleanup_state"],
@@ -280,10 +309,41 @@ class EngineeringJobService:
                 "protected_test_paths", "implementation_base_sha256",
                 "criterion_command_map",
             }
-            optional_binding_keys = {"m12d_repository_report"}
+            optional_binding_keys = {
+                "m12d_repository_report",
+                "creatable_paths",
+                "read_only_context_paths",
+                "implement_before_test",
+            }
             report_binding = binding.get("m12d_repository_report") if type(binding) is dict else None
+            creatable_binding = binding.get("creatable_paths") if type(binding) is dict else None
+            ro_binding = binding.get("read_only_context_paths") if type(binding) is dict else None
+            impl_first_binding = binding.get("implement_before_test") if type(binding) is dict else None
             if (type(binding) is not dict
-                    or set(binding) not in (required_binding_keys, required_binding_keys | optional_binding_keys)
+                    or not (required_binding_keys <= set(binding) <= (required_binding_keys | optional_binding_keys))
+                    or (creatable_binding is not None and (
+                        type(creatable_binding) is not list or len(creatable_binding) > 50
+                        or len({str(p).casefold() for p in creatable_binding}) != len(creatable_binding)
+                        or any(
+                            not isinstance(p, str) or not p or len(p) > 240
+                            or p.startswith(("/", "\\")) or "\\" in p or ":" in p
+                            or any(part in {"", ".", ".."} for part in p.split("/"))
+                            or _is_forbidden_write_path(p)
+                            for p in creatable_binding
+                        )
+                    ))
+                    or (ro_binding is not None and (
+                        type(ro_binding) is not list or len(ro_binding) > 50
+                        or len({str(p).casefold() for p in ro_binding}) != len(ro_binding)
+                        or any(
+                            not isinstance(p, str) or not p or len(p) > 240
+                            or p.startswith(("/", "\\")) or "\\" in p or ":" in p
+                            or any(part in {"", ".", ".."} for part in p.split("/"))
+                            or any(part.casefold() in _FORBIDDEN_SCOPE_PARTS for part in p.split("/"))
+                            for p in ro_binding
+                        )
+                    ))
+                    or (impl_first_binding is not None and type(impl_first_binding) is not bool)
                     or (report_binding is not None and (
                         type(report_binding) is not dict
                         or set(report_binding) != {"report_id", "snapshot_sha256"}
@@ -310,7 +370,7 @@ class EngineeringJobService:
                         or path.startswith(("/", "\\")) or "\\" in path or ":" in path
                         or any(part in {"", ".", ".."} for part in path.split("/"))
                            for path in binding["protected_test_paths"])
-                    or len(set(binding["protected_test_paths"])) != len(binding["protected_test_paths"])
+                    or len({path.casefold() for path in binding["protected_test_paths"]}) != len(binding["protected_test_paths"])
                     or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", binding["base_commit"])
                     or type(binding["acceptance_criteria"]) is not list
                     or len(binding["acceptance_criteria"]) > 30
@@ -329,14 +389,24 @@ class EngineeringJobService:
                         not isinstance(path, str) or not path or len(path) > 240
                         or path.startswith(("/", "\\")) or "\\" in path or ":" in path
                         or any(part in {"", ".", ".."} for part in path.split("/"))
-                        or any(part.casefold() in {".github", "eval", "tests", "test", "verification", "verifications"}
-                               for part in path.split("/"))
-                        or path.rsplit("/", 1)[-1].casefold().startswith("test_")
-                        or path.rsplit("/", 1)[-1].casefold().endswith("_test.py")
+                        or _is_forbidden_write_path(path)
                         for path in binding["allowed_paths"]
                     )
-                    or len(set(binding["allowed_paths"])) != len(binding["allowed_paths"])
+                    or len({path.casefold() for path in binding["allowed_paths"]}) != len(binding["allowed_paths"])
                     or len(_json(binding)) > 16_384):
+                raise ValueError("engineering_project_binding_invalid")
+            allowed_fold = {path.casefold() for path in binding["allowed_paths"]}
+            protected_fold = {path.casefold() for path in binding["protected_test_paths"]}
+            creatable_fold = {path.casefold() for path in (creatable_binding or ())}
+            ro_fold = {path.casefold() for path in (ro_binding or ())}
+            if (
+                (allowed_fold & creatable_fold)
+                or (allowed_fold & ro_fold)
+                or (allowed_fold & protected_fold)
+                or (creatable_fold & ro_fold)
+                or (creatable_fold & protected_fold)
+                or (ro_fold & protected_fold)
+            ):
                 raise ValueError("engineering_project_binding_invalid")
         encoded = _json(plan)
         digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -419,6 +489,15 @@ class EngineeringJobService:
             or limits.get("cpu_seconds", 0) > scope["max_cpu_seconds"]
             or limits.get("writable_bytes", 0) > scope["max_writable_bytes"]
             or limits.get("output_bytes", 0) > scope["max_output_bytes"]
+        ):
+            raise EngineeringJobError("acceptance_execution_scope_mismatch")
+        if "creatable_paths" in scope and binding.get("creatable_paths") != scope["creatable_paths"]:
+            raise EngineeringJobError("acceptance_execution_scope_mismatch")
+        if "read_only_context_paths" in scope and binding.get("read_only_context_paths") != scope["read_only_context_paths"]:
+            raise EngineeringJobError("acceptance_execution_scope_mismatch")
+        if "implement_before_test" in scope and (
+            type(binding.get("implement_before_test")) is not bool
+            or binding.get("implement_before_test") is not scope["implement_before_test"]
         ):
             raise EngineeringJobError("acceptance_execution_scope_mismatch")
 
@@ -1202,6 +1281,7 @@ class EngineeringJobService:
         if not self.execution_enabled:
             raise EngineeringJobError("real_execution_disabled")
         job = self.get(principal_id, workspace_id, job_id)
+        request_text = self._execution_request_text(job)
         generation, approval_receipt = self.claim(principal_id, workspace_id, job_id)
         cancelled = threading.Event()
         self.attach_worker(job_id, generation, cancelled, backend)
@@ -1217,6 +1297,7 @@ class EngineeringJobService:
                 if binding:
                     snapshot_paths = list(dict.fromkeys(
                         list(binding["allowed_paths"])
+                        + list(binding.get("read_only_context_paths") or ())
                         + list(binding["protected_test_paths"])
                     ))
                     if not 1 <= len(snapshot_paths) <= 100:
@@ -1239,13 +1320,16 @@ class EngineeringJobService:
             binding = (job.get("plan") or {}).get("project_binding") or {}
             allowed_scope = binding.get("allowed_paths")
             allowed_scope_set = set(allowed_scope) if allowed_scope is not None else None
+            ro_scope = tuple(binding.get("read_only_context_paths") or ())
+            ro_scope_set = set(ro_scope)
+            creatable_scope = tuple(binding.get("creatable_paths") or ())
             protected_scope = binding.get("protected_test_paths")
             protected_scope_set = set(protected_scope) if protected_scope is not None else None
             for hit in hits:
                 relative_path = hit["relative_path"]
                 if allowed_scope_set is None:
                     target_sources = sources
-                elif relative_path in allowed_scope_set:
+                elif relative_path in allowed_scope_set or relative_path in ro_scope_set:
                     target_sources = sources
                 elif (
                     relative_path in protected_scope_set
@@ -1279,11 +1363,13 @@ class EngineeringJobService:
             budgets = manifest["budgets"]
             task = AgentTaskInput(
                 coding_task.id, workspace_id, job["repository_id"], job["base_commit"],
-                job["objective"], manifest, tuple(sources),
+                request_text, manifest, tuple(sources),
                 int(budgets["wall_time_seconds"]), int(budgets["max_files"]),
                 int(budgets["max_file_bytes"]), int(budgets["max_diff_bytes"]),
                 tuple(allowed_scope) if allowed_scope is not None else None,
                 tuple(verification_sources),
+                creatable_paths=creatable_scope,
+                read_only_context_paths=ro_scope,
             )
             commands_data = job["commands"]
             commands = tuple(PythonCommandRequest(
@@ -1308,6 +1394,7 @@ class EngineeringJobService:
                 task=task, manifest_sha256=hashlib.sha256(_json(manifest).encode()).hexdigest(),
                 commands=commands, expires_monotonic=__import__("time").monotonic() + remaining,
                 limits=limits,
+                implement_before_test=bool(binding.get("implement_before_test", False)),
             )
             if not self.authorization_current(job_id, generation):
                 raise EngineeringJobError("engineering_authorization_revoked")
@@ -1404,11 +1491,10 @@ class EngineeringJobService:
             results=results, cleanup_confirmed=cleanup_confirmed,
         )
         if final["state"] == "completed" and artifacts:
+            plan_binding = (job.get("plan") or {}).get("project_binding") or {}
             allowed_paths = set(
-                ((job.get("plan") or {}).get("project_binding") or {}).get(
-                    "allowed_paths", [source.relative_path for source in sources]
-                )
-            )
+                plan_binding.get("allowed_paths", [source.relative_path for source in sources])
+            ) | set(plan_binding.get("creatable_paths") or ())
             self.store_artifacts(principal_id, workspace_id, job_id, artifacts, allowed_paths)
             final = self.get(principal_id, workspace_id, job_id)
         return final
@@ -1453,6 +1539,45 @@ class EngineeringJobService:
                     raise EngineeringJobError("engineering_job_unavailable")
             return [{"event": row["event_type"], "metadata": json.loads(row["metadata_json"]),
                      "created_at": row["created_at"]} for row in rows]
+
+    @staticmethod
+    def _execution_request_text(job: dict[str, object]) -> str:
+        """Carry the exact approved project-task contract into code generation."""
+        plan = job.get("plan")
+        plan = plan if isinstance(plan, dict) else {}
+        binding = plan.get("project_binding")
+        if not isinstance(binding, dict):
+            return str(job["objective"])
+
+        criteria = binding.get("acceptance_criteria")
+        steps = plan.get("steps")
+        test_targets = plan.get("test_targets")
+        if (not isinstance(binding.get("task_title"), str)
+                or not isinstance(binding.get("task_description"), str)
+                or not isinstance(criteria, list)
+                or any(not isinstance(item, str) for item in criteria)
+                or not isinstance(steps, list)
+                or any(not isinstance(item, str) for item in steps)
+                or not isinstance(test_targets, list)
+                or any(not isinstance(item, str) for item in test_targets)):
+            raise EngineeringJobError("engineering_task_context_invalid")
+        context = {
+            "objective": job["objective"],
+            "approved_project_task": {
+                "title": binding["task_title"],
+                "description": binding["task_description"],
+                "acceptance_criteria": criteria,
+            },
+            "approved_implementation_plan": {
+                "summary": plan.get("summary", ""),
+                "steps": steps,
+                "test_targets": test_targets,
+            },
+        }
+        request = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+        if len(request) > 4000:
+            raise EngineeringJobError("engineering_task_context_limit")
+        return request
 
 
 class EngineeringJobWorkerManager:

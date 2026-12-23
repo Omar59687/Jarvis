@@ -422,6 +422,7 @@ class DockerBackendUnitTests(unittest.TestCase):
                     "/tmp": "rw,nosuid,nodev,noexec,size=16777216,uid=65532,gid=65532,mode=700",
                     "/verification": "rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
                     "/verification-code": "rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
+                    "/readonly-context": "rw,nosuid,nodev,noexec,size=16777216,uid=0,gid=0,mode=755",
                 },
             },
         }]).encode("utf-8")
