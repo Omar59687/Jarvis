@@ -28,6 +28,12 @@ from .engineering_runtime import (
     ExecutionBackend,
     ResourceLimits,
 )
+from .external_delegation import ExternalDelegationService
+from .github_delivery_rest import (
+    DurableDeliveryReceiptStore,
+    GitHubRestDeliveryAdapter,
+    GitHubWritePolicy,
+)
 from .intent_routing import (
     IntentCatalog,
     IntentKind,
@@ -38,11 +44,13 @@ from .intent_routing import (
     ToolName,
 )
 from .intent_tool_dispatcher import IntentToolDispatcher
+from .m12d_intelligence import M12DIntelligenceService
 from .mission_planning import MissionPlanningConfig, MissionPlanningService
 from .model_lifecycle import ModelLifecycleCoordinator
 from .model_provider import ProviderTimeout
 from .orchestration import TaskPlanningRequest
 from .personal_assistant import PersonalAssistantService
+from .personal_browser import PlaywrightBrowserAdapter
 from .personal_files import ApprovedFolderMutationAdapter
 from .project_intelligence import ProjectIntelligenceService
 from .python_engineering import (
@@ -56,6 +64,9 @@ from .python_engineering import (
 from .repository_intelligence import RepositoryIntelligenceService
 from .storage import Database, Permission
 from .windows_automation import PersonalActionDispatcher
+from .workflow_delegation_executor import ExternalDelegationStepExecutor
+from .workflow_github_executor import GitHubDeliveryStepExecutor
+from .workflow_personal_executors import register_m13e_executors
 from .workflow_supervisor import (
     ExecutorRegistry,
     StepExecutionContext,
@@ -1439,8 +1450,14 @@ def build_default_workflow_registry(
     folder_adapter: ApprovedFolderMutationAdapter | None,
     action_dispatcher: PersonalActionDispatcher | None,
     model_lifecycle: ModelLifecycleCoordinator | None = None,
+    m12d: M12DIntelligenceService | None = None,
+    browser_adapter: PlaywrightBrowserAdapter | None = None,
+    external_delegation: ExternalDelegationService | None = None,
+    github_write_policy: GitHubWritePolicy | None = None,
+    github_delivery_adapter: GitHubRestDeliveryAdapter | None = None,
+    github_receipt_store: DurableDeliveryReceiptStore | None = None,
 ) -> ExecutorRegistry:
-    return ExecutorRegistry((
+    registry = ExecutorRegistry((
         ReadOnlyToolStepExecutor(ToolName.WORKSPACE_CURRENT, intent_dispatcher),
         ReadOnlyToolStepExecutor(ToolName.PROJECT_LIST, intent_dispatcher),
         ReadOnlyToolStepExecutor(ToolName.PROJECT_GET, intent_dispatcher),
@@ -1460,9 +1477,27 @@ def build_default_workflow_registry(
             action_dispatcher=action_dispatcher,
         ),
         GatedCapabilityExecutor("local_engineering", gate_code="production_execution_disabled"),
-        GatedCapabilityExecutor("external_delegation", gate_code="external_delegation_disabled"),
-        GatedCapabilityExecutor("github_delivery", gate_code="github_write_disabled"),
+        ExternalDelegationStepExecutor(
+            database=database,
+            external_delegation=external_delegation,
+        ),
+        GitHubDeliveryStepExecutor(
+            database=database,
+            write_policy=github_write_policy,
+            delivery_adapter=github_delivery_adapter,
+            receipt_store=github_receipt_store,
+        ),
     ))
+    if m12d is not None or assistant is not None:
+        register_m13e_executors(
+            registry,
+            m12d=m12d,
+            personal_assistant=assistant,
+            folder_adapter=folder_adapter,
+            browser_adapter=browser_adapter,
+            dispatcher=action_dispatcher,
+        )
+    return registry
 
 
 __all__ = [

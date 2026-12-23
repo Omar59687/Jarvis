@@ -789,3 +789,33 @@ host boundary remain required before production activation. Note that
 requires its mocked `Tmpfs` map to include `"/readonly-context"` to match the
 hardened `_inspect_and_validate()` contract. See
 [M13-C2 autonomous engineering](M13C2_AUTONOMOUS_ENGINEERING.md).
+
+### M13-E/F/G/H & V1 Shell Single-Integrator Wiring (2026-12-23)
+
+**Confirmed:** Integrate M13-E (`workflow_personal_executors`), M13-F
+(`workflow_delegation_executor`), M13-G (`workflow_github_executor`), M13-H
+(`lifecycle`), and the CSP-clean V1 unified conversational shell
+(`prototypes/v1_shell/`) into the live `LocalChatServer` and
+`WorkflowSupervisor` while keeping all four production/write/delegation/voice
+gates strictly disabled by default and preserving the legacy `/` dashboard.
+
+**Implemented:** Extended `build_default_workflow_registry(...)` with
+backward-compatible optional keyword arguments for `m12d`, `browser_adapter`,
+`external_delegation`, `github_write_policy`, `github_delivery_adapter`, and
+`github_receipt_store`; registered M13-E executors when `m12d` or `assistant` is
+present; replaced the `external_delegation` and `github_delivery` stubs with
+fail-closed `ExternalDelegationStepExecutor` and `GitHubDeliveryStepExecutor`
+instances; kept `GatedCapabilityExecutor("local_engineering",
+gate_code="production_execution_disabled")` unchanged; updated
+`_PLANNER_SYSTEM_PROMPT` with M13-E step schemas; wired
+`UnifiedLifecycleCoordinator` into `LocalChatServer.__init__`,
+`server_close()` (unloading the active model only when a lifecycle backend is
+attached), and `GET /health` (preserving existing keys and adding sanitized
+`lifecycle`); and registered `/v1/*` static assets with `SECURITY_HEADERS`.
+Verified with 131/131 Python tests and 57/57 Node tests.
+
+**Open gates:** Independent human security review of the Docker Desktop/WSL2
+host boundary (before lifting M09 `HTTP 423`), owner live external-agent and
+GitHub-write activation/credentials, owner live browser/voice acceptance, and
+the final end-to-end autonomous project challenge. See
+[M13 production readiness](M13_PRODUCTION_READINESS.md).

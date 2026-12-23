@@ -52,6 +52,11 @@ Allowed step_kind values and exact argument schemas:
 - development.plan: {"goal": "<concise planning goal>"}
 - engineering.plan: {"repository_id": "<id from authorized_resources.repositories>", "goal": "<task-specific engineering planning goal>", "project_id": "<optional id>", "task_key": "<optional task key>"}
 - folder.create: {"root_id": "<id from authorized_resources.approved_folder_roots>", "relative_path": "<folder name or relative path>"}
+- skill.list: {}
+- skill.get: {"skill_id": "<32-hex approved skill id>"}
+- file.mutate: {"root_id": "<id from authorized_resources.approved_folder_roots>", "relative_path": "<relative path>", "operation": "<write|delete|mkdir|rmdir>", "content": "<required when operation is write>"}
+- browser.action: {"origin": "<approved origin>", "url": "<url on approved origin>", "steps_json": "<JSON array string of browser steps>"}
+- app.action: {"application_id": "<allowlisted app id>", "operation": "<launch|close|invoke|toggle>", "process_id": "<optional positive int string>", "automation_id": "<optional control id>"}
 - local_engineering: {"goal": "<goal>"}
 - external_delegation: {"goal": "<goal>"}
 - github_delivery: {"goal": "<goal>"}

@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Jarvis V1 — Unified Conversational Shell</title>
+  <link rel="stylesheet" href="./shell.css">
+  <script type="module" src="./v1-app.mjs"></script>
+</head>
+<body>
+  <button id="side-edge" class="edge-toggle side-edge" type="button" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="true"></button>
+  <button id="top-edge" class="edge-toggle top-edge" type="button" aria-label="Toggle top toolbar" aria-controls="toolbar" aria-expanded="true"></button>
+
+  <div id="shell" class="shell" data-side="true" data-top="true" data-layout="b">
+    <div class="top-slot">
+      <header id="toolbar" class="toolbar" aria-label="Top toolbar">
+        <button id="toolbar-close" class="quiet-btn icon-only" type="button" aria-label="Close top toolbar" title="Close top toolbar">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4z M4 10h16"></path></svg>
+        </button>
+
+        <div class="scope-group" role="group" aria-label="Active scope">
+          <label class="sr-only" for="workspace-select">Workspace</label>
+          <select id="workspace-select" class="scope-select" aria-label="Workspace">
+            <option value="">Global · All projects</option>
+          </select>
+          <label class="sr-only" for="project-select">Project</label>
+          <select id="project-select" class="scope-select" aria-label="Project" disabled>
+            <option value="">All projects</option>
+          </select>
+        </div>
+
+        <label class="toolbar-search">
+          <span class="sr-only">Search records and nodes</span>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12z M15 15l5 5"></path></svg>
+          <input id="global-search" type="search" maxlength="160" autocomplete="off" spellcheck="false" placeholder="Search records &amp; nodes…">
+        </label>
+
+        <span class="spacer"></span>
+
+        <span id="session-pill" class="session-pill" role="status" aria-live="polite" data-state="unpaired">Not paired</span>
+
+        <button id="approvals-trigger" class="quiet-btn approval-trigger" type="button" aria-label="Approvals">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v5c0 5-4 8-8 10-4-2-8-5-8-10V6z M8 12l3 3 5-6"></path></svg>
+          <span data-i18n="approvals">Approvals</span>
+          <span id="approvals-count" class="count-badge" hidden>0</span>
+        </button>
+
+        <button id="lang-toggle" class="quiet-btn" type="button" aria-label="Switch language">العربية</button>
+      </header>
+    </div>
+
+    <div class="side-slot">
+      <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+        <div class="brand-row">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">J</span>
+            <div class="brand-text">
+              <strong data-i18n="brand">Jarvis</strong>
+              <small data-i18n="brandSub">V1 Unified Shell</small>
+            </div>
+          </div>
+          <button id="pin-sidebar" class="quiet-btn icon-only" type="button" aria-label="Pin navigation" aria-pressed="true" title="Pin navigation">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l-1 5 3 4H7l3-4z M12 13v7"></path></svg>
+          </button>
+        </div>
+
+        <nav id="destinations-nav" class="dest-nav" aria-label="Destinations">
+          <button class="nav-btn" type="button" data-dest="galaxy" aria-current="page">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6l16 5-9 8-7-13z"></path></svg>
+            <span data-i18n="dest_galaxy">Galaxy</span>
+          </button>
+          <button class="nav-btn" type="button" data-dest="conversations">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"></path></svg>
+            <span data-i18n="dest_conversations">Conversations</span>
+          </button>
+          <button class="nav-btn" type="button" data-dest="projects">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 2h9v11H3z"></path></svg>
+            <span data-i18n="dest_projects">Projects</span>
+          </button>
+          <button class="nav-btn" type="button" data-dest="automations">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3L5 13h6l-1 8 9-11h-6z"></path></svg>
+            <span data-i18n="dest_automations">Automations</span>
+          </button>
+          <button class="nav-btn" type="button" data-dest="knowledge">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5l9 3 9-3v13l-9 3-9-3z M12 8v13"></path></svg>
+            <span data-i18n="dest_knowledge">Knowledge</span>
+          </button>
+          <button class="nav-btn" type="button" data-dest="tools">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16v12H4z M8 8V4h8v4 M4 13h16"></path></svg>
+            <span data-i18n="dest_tools">Tools &amp; Skills</span>
+          </button>
+          <button class="nav-btn" type="button" data-dest="settings">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v2 M12 18v2 M4 12h2 M18 12h2 M12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8"></path></svg>
+            <span data-i18n="dest_settings">Settings</span>
+          </button>
+        </nav>
+
+        <div class="section-label" data-i18n="pinnedSection">Pinned</div>
+        <nav id="pinned-nav" class="pinned-nav" aria-label="Pinned workspaces and projects"></nav>
+
+        <div class="sidebar-footer">
+          <button id="pair-open-btn" class="action-btn primary-subtle" type="button" data-i18n="pairBrowser">Pair browser</button>
+          <button id="sign-out-btn" class="quiet-btn" type="button" hidden data-i18n="signOut">Sign out</button>
+        </div>
+      </aside>
+    </div>
+
+    <main id="stage" class="stage">
+      <!-- Destination 1: Galaxy (Layout B · Inspector Tabs) -->
+      <section id="view-galaxy" class="page galaxy-page" aria-label="Galaxy workspace">
+        <div class="space-atmosphere" aria-hidden="true"></div>
+        <div id="galaxy-canvas-host" class="galaxy-canvas-host"></div>
+        <div id="galaxy-empty-overlay" class="galaxy-empty-overlay">
+          <p id="galaxy-empty-text" data-i18n="noGraphNodes">Pair your browser and select a workspace to visualize live workspaces, projects, repositories, workflows, memories, and skills.</p>
+          <button id="galaxy-pair-cta" class="action-btn" type="button" data-i18n="pairBrowser">Pair browser</button>
+        </div>
+
+        <div class="galaxy-ui">
+          <div class="galaxy-bar">
+            <div class="bar-leading">
+              <h1 class="stage-title" data-i18n="dest_galaxy">Galaxy</h1>
+              <span id="scope-chip" class="scope-chip" data-i18n="globalScope">Global · All projects</span>
+            </div>
+            <div class="camera-controls" role="group" aria-label="Galaxy camera controls">
+              <button id="cam-zoom-out" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+              <button id="cam-reset" type="button" data-i18n="resetView">Reset view</button>
+              <button id="cam-zoom-in" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+            </div>
+            <div class="bar-trailing">
+              <button id="galaxy-refresh" class="quiet-btn glass-pill" type="button" data-i18n="refresh">Refresh</button>
+            </div>
+          </div>
+
+          <div class="workspace-lanes">
+            <!-- Leading Lane: Explore + Filters (Layout B) -->
+            <div class="lane leading-lane">
+              <details id="explore-panel" class="galaxy-panel" open>
+                <summary data-i18n="explore">Explore</summary>
+                <div class="panel-body">
+                  <div class="panel-meta">
+                    <span id="explore-count" class="muted">0</span>
+                  </div>
+                  <ul id="explore-list" class="node-list" aria-label="Galaxy nodes list"></ul>
+                </div>
+              </details>
+
+              <details id="filters-panel" class="galaxy-panel" open>
+                <summary data-i18n="filters">Filters</summary>
+                <div class="panel-body">
+                  <div id="filter-chips" class="filter-chips"></div>
+                  <button id="reset-filters-btn" class="quiet-btn small-btn" type="button" data-i18n="resetFilters">Reset filters</button>
+                </div>
+              </details>
+            </div>
+
+            <!-- Trailing Lane: Inspector Tabs + Core Presence (Layout B) -->
+            <div class="lane trailing-lane">
+              <details id="inspector-panel" class="galaxy-panel" open>
+                <summary data-i18n="inspector">Inspector</summary>
+                <div class="panel-body">
+                  <div id="inspector-empty" class="muted small-copy" data-i18n="selectNodePrompt">Select a node from the Galaxy or Explore list to inspect it. Selection never attaches context automatically.</div>
+                  <div id="inspector-content" hidden>
+                    <h2 id="inspector-title" class="inspector-title" dir="auto"></h2>
+                    <p id="inspector-subtitle" class="muted small-copy" dir="auto"></p>
+
+                    <div class="inspector-tabs" role="tablist" aria-label="Inspector tabs">
+                      <button type="button" role="tab" id="tab-btn-overview" aria-controls="tab-panel-overview" aria-selected="true" data-inspector-tab="overview" data-i18n="tab_overview">Overview</button>
+                      <button type="button" role="tab" id="tab-btn-relationships" aria-controls="tab-panel-relationships" aria-selected="false" data-inspector-tab="relationships" data-i18n="tab_relationships">Relationships</button>
+                      <button type="button" role="tab" id="tab-btn-actions" aria-controls="tab-panel-actions" aria-selected="false" data-inspector-tab="actions" data-i18n="tab_actions">Actions</button>
+                    </div>
+
+                    <div id="tab-panel-overview" role="tabpanel" aria-labelledby="tab-btn-overview" class="tab-panel"></div>
+                    <div id="tab-panel-relationships" role="tabpanel" aria-labelledby="tab-btn-relationships" class="tab-panel" hidden></div>
+                    <div id="tab-panel-actions" role="tabpanel" aria-labelledby="tab-btn-actions" class="tab-panel" hidden>
+                      <div class="action-stack">
+                        <button id="insp-open-record" class="action-btn" type="button" data-i18n="openRecord">Open record</button>
+                        <button id="insp-focus-node" class="quiet-btn" type="button" data-i18n="focusNode">Focus</button>
+                        <button id="insp-ask-context" class="quiet-btn" type="button" data-i18n="askWithContext">Ask with context</button>
+                        <button id="insp-clear-sel" class="quiet-btn" type="button" data-i18n="clearSelection">Clear</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </details>
+
+              <div id="core-presence" class="presence" aria-live="polite">
+                <div id="jarvis-core" class="jarvis-core" data-state="idle" aria-hidden="true">
+                  <span class="core-ring outer"></span>
+                  <span class="core-ring mid"></span>
+                  <span class="core-dot"></span>
+                </div>
+                <span id="core-state-label" class="core-state-label" data-i18n="coreIdle">Idle</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="dock-anchor">
+            <div id="inline-approval-banner" class="inline-approval-banner" hidden></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Destination 2: Conversations -->
+      <section id="view-conversations" class="page reading-page" aria-label="Conversations" hidden>
+        <div class="reading-container">
+          <header class="page-header">
+            <div>
+              <h1 data-i18n="dest_conversations">Conversations</h1>
+              <p class="muted" id="conv-scope-subtitle" data-i18n="globalScope">Global · All projects</p>
+            </div>
+          </header>
+          <div id="conversation-log" class="conversation-log" role="log" aria-live="polite" aria-relevant="additions text">
+            <p class="muted empty-hint" data-i18n="emptyConversation">Start a conversation or submit a workflow goal below. Plans, scopes, approvals, and diffs appear inline.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Destination 3: Projects -->
+      <section id="view-projects" class="page reading-page" aria-label="Projects" hidden>
+        <div class="reading-container">
+          <header class="page-header">
+            <h1 data-i18n="dest_projects">Projects</h1>
+            <button id="projects-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
+          </header>
+          <div id="projects-list" class="card-grid"></div>
+          <h2 class="section-heading">Tasks</h2>
+          <div id="tasks-list" class="card-list"></div>
+        </div>
+      </section>
+
+      <!-- Destination 4: Automations (WorkflowSupervisor + Approval Cards + Diff Viewer) -->
+      <section id="view-automations" class="page reading-page" aria-label="Automations" hidden>
+        <div class="reading-container">
+          <header class="page-header">
+            <h1 data-i18n="dest_automations">Automations</h1>
+            <button id="automations-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
+          </header>
+          <div id="workflows-list" class="card-list"></div>
+          <h2 class="section-heading" data-i18n="patchDiffTitle">Patch &amp; Artifacts</h2>
+          <div id="engineering-jobs-list" class="card-list"></div>
+          <div id="diff-viewer" class="diff-viewer" hidden></div>
+        </div>
+      </section>
+
+      <!-- Destination 5: Knowledge -->
+      <section id="view-knowledge" class="page reading-page" aria-label="Knowledge" hidden>
+        <div class="reading-container">
+          <header class="page-header">
+            <h1 data-i18n="dest_knowledge">Knowledge</h1>
+            <button id="knowledge-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
+          </header>
+          <h2 class="section-heading" data-i18n="cat_repository">Repositories</h2>
+          <div id="repositories-list" class="card-grid"></div>
+          <h2 class="section-heading" data-i18n="cat_memory">Memories</h2>
+          <div id="memories-list" class="card-list"></div>
+        </div>
+      </section>
+
+      <!-- Destination 6: Tools & Skills -->
+      <section id="view-tools" class="page reading-page" aria-label="Tools and Skills" hidden>
+        <div class="reading-container">
+          <header class="page-header">
+            <h1 data-i18n="dest_tools">Tools &amp; Skills</h1>
+            <button id="tools-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
+          </header>
+          <div id="skills-list" class="card-grid"></div>
+        </div>
+      </section>
+
+      <!-- Destination 7: Settings -->
+      <section id="view-settings" class="page reading-page" aria-label="Settings" hidden>
+        <div class="reading-container">
+          <header class="page-header">
+            <h1 data-i18n="dest_settings">Settings</h1>
+          </header>
+
+          <div class="settings-card">
+            <h2 data-i18n="settingsNavHeading">Navigation &amp; Layout</h2>
+            <label class="setting-row">
+              <span data-i18n="settingsPinLabel">Pin sidebar navigation</span>
+              <input id="pref-pin-sidebar" type="checkbox" checked>
+            </label>
+            <label class="setting-row">
+              <span data-i18n="settingsEdgeReveal">Reveal chrome on pointer approach</span>
+              <input id="pref-edge-reveal" type="checkbox" checked>
+            </label>
+            <label class="setting-row">
+              <span data-i18n="settingsReducedMotion">Reduce motion</span>
+              <input id="pref-reduced-motion" type="checkbox">
+            </label>
+            <label class="setting-row">
+              <span data-i18n="settingsShowCore">Show Jarvis Core presence</span>
+              <input id="pref-show-core" type="checkbox" checked>
+            </label>
+          </div>
+
+          <div class="settings-card">
+            <h2 data-i18n="settingsSystemHeading">Local Intelligence &amp; Voice</h2>
+            <div id="intelligence-summary" class="status-grid"></div>
+            <div id="voice-summary" class="status-grid"></div>
+          </div>
+
+          <div class="settings-card">
+            <h2 data-i18n="settingsSecurityHeading">Session &amp; Security Posture</h2>
+            <p class="muted small-copy" data-i18n="settingsCspNote">Loopback-only, zero-iframe, strict CSP shell. All mutating requests require X-Jarvis-CSRF.</p>
+            <p class="muted small-copy" data-i18n="voiceGuardNotice">Voice is for conversation &amp; goals only — approvals always require an explicit click.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Shared Unified Composer Dock (persists across Galaxy & Conversations, accessible anywhere) -->
+      <form id="composer-form" class="composer-dock" aria-label="Unified conversational composer">
+        <div id="context-chips" class="context-chips" aria-label="Explicitly attached context"></div>
+        <textarea id="composer-input" rows="2" maxlength="4000" placeholder="Pair this browser to start talking to Jarvis…" aria-label="Message or workflow goal" dir="auto"></textarea>
+        <div class="composer-bar">
+          <label class="sr-only" for="composer-mode">Mode</label>
+          <select id="composer-mode" class="composer-mode" aria-label="Composer mode">
+            <option value="general" data-i18n="mode_general">General chat</option>
+            <option value="evidence" data-i18n="mode_evidence">Knowledge (grounded)</option>
+            <option value="workflow" data-i18n="mode_workflow">Workflow goal</option>
+          </select>
+          <span id="composer-status" class="composer-status" role="status" aria-live="polite"></span>
+          <button id="voice-ptt-btn" class="round-btn" type="button" aria-label="Push to talk" aria-pressed="false" title="Push to talk (never approves actions)">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z M5 11a7 7 0 0 0 14 0 M12 18v3"></path></svg>
+          </button>
+          <button id="composer-send-btn" class="round-btn send-btn" type="submit" aria-label="Send">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4 M5 11l7-7 7 7"></path></svg>
+          </button>
+        </div>
+      </form>
+    </main>
+  </div>
+
+  <!-- Browser Pairing Modal -->
+  <dialog id="pair-dialog" class="modal-dialog" aria-labelledby="pair-dialog-title">
+    <header class="modal-header">
+      <h2 id="pair-dialog-title" data-i18n="pairTitle">Pair this browser with Jarvis</h2>
+      <button id="pair-dialog-close" class="quiet-btn icon-only" type="button" aria-label="Close">×</button>
+    </header>
+    <p class="muted small-copy" data-i18n="pairHint">Enter the one-time pairing code displayed in your local Jarvis service terminal.</p>
+    <form id="pair-form" class="modal-form">
+      <label for="pair-code-input" data-i18n="pairCodeLabel">Pairing code</label>
+      <input id="pair-code-input" type="password" autocomplete="off" spellcheck="false" required maxlength="256">
+      <p id="pair-error" class="error-text" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button id="pair-submit-btn" class="action-btn" type="submit" data-i18n="pairSubmit">Connect securely</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Shared Approval Review Inbox Modal -->
+  <dialog id="approvals-dialog" class="modal-dialog wide-dialog" aria-labelledby="approvals-dialog-title">
+    <header class="modal-header">
+      <h2 id="approvals-dialog-title" data-i18n="approvals">Approvals</h2>
+      <button id="approvals-dialog-close" class="quiet-btn icon-only" type="button" aria-label="Close">×</button>
+    </header>
+    <p class="warning-banner small-copy" data-i18n="approvalClickOnly">Click-only confirmation bound to this exact SHA-256 digest. Voice cannot approve this action.</p>
+    <div id="approvals-inbox-list" class="card-list"></div>
+  </dialog>
+</body>
+</html>

@@ -41,6 +41,11 @@ from jarvis_core.intent_routing import (
     extract_pending_candidate,
 )
 from jarvis_core.intent_tool_dispatcher import IntentToolDispatcher
+from jarvis_core.lifecycle import (
+    DEFAULT_SAFETY_GATES,
+    UnifiedLifecycleCoordinator,
+    _is_numeric_loopback,
+)
 from jarvis_core.workflow_executors import build_default_workflow_registry
 from jarvis_core.workflow_supervisor import (
     LogicalAgentScheduler,
@@ -439,6 +444,7 @@ def _parse_bounded_int(params: dict[str, list[str]], key: str, default: int,
 
 M03A_ROOT = Path(__file__).resolve().parents[1] / "m03_a"
 B1_ROOT = Path(__file__).resolve().parent
+V1_ROOT = Path(__file__).resolve().parents[1] / "v1_shell"
 STATIC_FILES = {
     "/": (B1_ROOT / "index.html", "text/html; charset=utf-8"),
     "/index.html": (B1_ROOT / "index.html", "text/html; charset=utf-8"),
@@ -453,6 +459,13 @@ STATIC_FILES = {
     "/galaxy-model.mjs": (M03A_ROOT / "galaxy-model.mjs", "text/javascript; charset=utf-8"),
     "/vendor/three.core.js": (M03A_ROOT / "vendor/three.core.js", "text/javascript; charset=utf-8"),
     "/vendor/three.module.js": (M03A_ROOT / "vendor/three.module.js", "text/javascript; charset=utf-8"),
+    "/v1/": (V1_ROOT / "index.html", "text/html; charset=utf-8"),
+    "/v1/index.html": (V1_ROOT / "index.html", "text/html; charset=utf-8"),
+    "/v1/shell.css": (V1_ROOT / "shell.css", "text/css; charset=utf-8"),
+    "/v1/v1-state.mjs": (V1_ROOT / "v1-state.mjs", "application/javascript; charset=utf-8"),
+    "/v1/v1-api.mjs": (V1_ROOT / "v1-api.mjs", "application/javascript; charset=utf-8"),
+    "/v1/v1-app.mjs": (V1_ROOT / "v1-app.mjs", "application/javascript; charset=utf-8"),
+    "/v1/galaxy-stage.mjs": (V1_ROOT / "galaxy-stage.mjs", "application/javascript; charset=utf-8"),
 }
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -960,11 +973,6 @@ class LocalChatServer(ThreadingHTTPServer):
             if self.engineering_jobs is not None else None
         )
         self.engineering_resource_admission = engineering_resource_admission
-        if self.engineering_jobs is not None:
-            recovered_jobs = self.engineering_jobs.recover_after_restart()
-            if recovered_jobs:
-                LOGGER.warning("Startup quarantined or interrupted %d engineering job(s); none resumed",
-                               len(recovered_jobs))
         self.approved_changes = (
             ApprovedFileChangeService(configured_database, repositories=self.developer)
             if configured_database else None
@@ -1040,11 +1048,6 @@ class LocalChatServer(ThreadingHTTPServer):
             )
             if configured_database else None
         )
-        if self.external_delegation is not None:
-            recovered_ext = self.external_delegation.recover_after_restart()
-            if recovered_ext:
-                LOGGER.warning("Startup reconciled/quarantined %d external agent session(s); none resumed",
-                               len(recovered_ext))
         self.orchestration = (
             TaskOrchestrationService(configured_database, repositories=self.developer)
             if configured_database else None
@@ -1130,6 +1133,9 @@ class LocalChatServer(ThreadingHTTPServer):
                     folder_adapter=self.personal_files,
                     action_dispatcher=self.personal_action_dispatcher,
                     model_lifecycle=self.model_lifecycle,
+                    m12d=self.m12d,
+                    browser_adapter=self.personal_browser,
+                    external_delegation=self.external_delegation,
                 ),
                 intent_dispatcher=self.intent_dispatcher,
                 provider=generator,
@@ -1140,33 +1146,28 @@ class LocalChatServer(ThreadingHTTPServer):
             if self.intent_dispatcher is not None and configured_database is not None
             else None
         )
-        if self.workflow_supervisor is not None:
-            recovered_wf = self.workflow_supervisor.recover_after_restart()
-            if recovered_wf["recovered_runs"]:
-                LOGGER.info("Startup recovery quarantined %d workflow run(s)", recovered_wf["recovered_runs"])
-        if configured_database is not None and configured_actor is not None:
-            with configured_database._connection() as connection:
-                recovery_scopes = connection.execute(
-                    "SELECT DISTINCT manager.workspace_id FROM workspace_permissions manager "
-                    "JOIN workspace_permissions reader ON reader.workspace_id=manager.workspace_id "
-                    "AND reader.principal_id=manager.principal_id AND reader.permission=? "
-                    "JOIN workspace_permissions writer ON writer.workspace_id=manager.workspace_id "
-                    "AND writer.principal_id=manager.principal_id AND writer.permission=? "
-                    "WHERE manager.principal_id=? AND manager.permission=? "
-                    "ORDER BY manager.workspace_id",
-                    (Permission.READ.value, Permission.WRITE.value, configured_actor,
-                     Permission.MANAGE_WORKSPACE.value),
-                ).fetchall()
-            recovered_missions = 0
-            for scope in recovery_scopes:
-                recovered_missions += len(self.missions.recover_after_restart(
-                    configured_actor, scope["workspace_id"]))
-            if recovered_missions:
-                LOGGER.info("Startup recovery processed %d active mission(s)", recovered_missions)
+        self._clock = clock
+        self._started_at = clock()
+        self.conversation_memory_lock = threading.RLock()
+        self.lifecycle = UnifiedLifecycleCoordinator(
+            database=configured_database,
+            actor_id=configured_actor,
+            engineering_jobs=self.engineering_jobs,
+            engineering_workers=self.engineering_workers,
+            external_delegation=self.external_delegation,
+            workflow_supervisor=self.workflow_supervisor,
+            missions=self.missions,
+            personal_assistant=self.personal_assistant,
+            model_lifecycle=self.model_lifecycle,
+        )
+        self.last_recovery_report = self.lifecycle.run_startup_recovery(
+            actor_id=configured_actor,
+            conversation_memory_lock=self.conversation_memory_lock,
+        )
+        self.last_shutdown_report = None
         self.voice_service = voice_service if voice_service is not None else VoiceService()
         self.pairing = PairingAuthority(code=pairing_code, clock=clock)
         self.sessions = SessionStore(clock=clock)
-        self.conversation_memory_lock = threading.RLock()
         self._handler_slots = threading.BoundedSemaphore(MAX_HANDLER_THREADS)
         self._conversation_memory_stop = threading.Event()
         self._conversation_memory_thread = None
@@ -1260,14 +1261,33 @@ class LocalChatServer(ThreadingHTTPServer):
         return
 
     def server_close(self) -> None:
-        self._conversation_memory_stop.set()
-        if self._conversation_memory_thread is not None:
-            self._conversation_memory_thread.join(timeout=2)
-        self._personal_notification_stop.set()
-        if self._personal_notification_thread is not None:
-            self._personal_notification_thread.join(timeout=2)
-        if self.engineering_workers is not None:
-            self.engineering_workers.shutdown(timeout=5.0)
+        unload_model = (
+            self.model_lifecycle is not None
+            and getattr(self.model_lifecycle, "_backend", None) is not None
+        )
+        if getattr(self, "lifecycle", None) is not None:
+            self.last_shutdown_report = self.lifecycle.graceful_shutdown(
+                stop_events=(
+                    ("conversation_memory", self._conversation_memory_stop),
+                    ("personal_notifications", self._personal_notification_stop),
+                ),
+                threads=(
+                    ("jarvis-conversation-memory-retention", self._conversation_memory_thread),
+                    ("jarvis-personal-reminders", self._personal_notification_thread),
+                ),
+                thread_join_timeout=2.0,
+                worker_shutdown_timeout=5.0,
+                unload_model=unload_model,
+            )
+        else:
+            self._conversation_memory_stop.set()
+            if self._conversation_memory_thread is not None:
+                self._conversation_memory_thread.join(timeout=2)
+            self._personal_notification_stop.set()
+            if self._personal_notification_thread is not None:
+                self._personal_notification_thread.join(timeout=2)
+            if self.engineering_workers is not None:
+                self.engineering_workers.shutdown(timeout=5.0)
         super().server_close()
 
 
@@ -1496,7 +1516,27 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not_found"})
             return
         if path == "/health":
-            self._json(200, {"status": "ok", "service": "m03-b2", "data_connected": False})
+            lifecycle_minimal = None
+            if self.server.lifecycle is not None:
+                recovery = self.server.lifecycle.last_recovery_report
+                lifecycle_minimal = {
+                    "loopback_only": _is_numeric_loopback(self.server.server_address[0]),
+                    "gates": dict(DEFAULT_SAFETY_GATES),
+                    "recovery_never_resumed": (
+                        bool(recovery.never_resumed) if recovery is not None else None
+                    ),
+                }
+            self._json(200, {
+                "status": "ok",
+                "service": "m03-b2",
+                "data_connected": False,
+                "lifecycle": lifecycle_minimal,
+            })
+            return
+        if path == f"{API_PREFIX}/lifecycle/health":
+            if self._reject_foreign_origin_if_present():
+                return
+            self._lifecycle_health()
             return
         if path == f"{API_PREFIX}/session":
             session_id = self._cookie_session_id()
@@ -4930,6 +4970,22 @@ class LocalChatHandler(BaseHTTPRequestHandler):
             self._json(401, {"error": "authentication_required"})
             return
         self._json(200, self.server.voice_service.status_payload())
+
+    def _lifecycle_health(self) -> None:
+        session_id = self._cookie_session_id()
+        record = self.server.sessions.resolve(session_id, touch=True)
+        if record is None:
+            self._json(401, {"error": "authentication_required"})
+            return
+        if self.server.lifecycle is None:
+            self._json(503, {"error": "lifecycle_unavailable"})
+            return
+        uptime = max(0.0, self.server._clock() - self.server._started_at)
+        self._json(200, self.server.lifecycle.health_summary(
+            host=self.server.server_address[0],
+            port=self.server.server_address[1],
+            uptime_seconds=uptime,
+        ))
 
     def _intelligence_status(self) -> None:
         session_id = self._cookie_session_id()

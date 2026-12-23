@@ -271,6 +271,15 @@ Docker Desktop acceptance, live Qwen3.5-4B end-to-end acceptance, and
 independent human security review remain **Open** activation gates. See
 [M13-C2 autonomous engineering](M13C2_AUTONOMOUS_ENGINEERING.md).
 
+**M13-E through M13-H & V1 shell integration (offline/contract-verified,
+production gated):** Integrated on `feature/m13-v1-production-readiness`:
+- **M13-E (`skill.list`, `skill.get`, `file.mutate`, `browser.action`, `app.action`)** registered in `build_default_workflow_registry(...)` and described in `_PLANNER_SYSTEM_PROMPT`; skills stay read-only untrusted reference data and consequential actions require workflow-fenced authenticated click approval.
+- **M13-F (`external_delegation`)** wired to `ExternalDelegationStepExecutor`, failing closed (`blocked_gated` / `external_delegation_disabled`) by default.
+- **M13-G (`github_delivery`)** wired to `GitHubDeliveryStepExecutor`, failing closed (`blocked_gated` / `github_write_disabled`) by default.
+- **M13-H (`UnifiedLifecycleCoordinator`)** wired into `LocalChatServer` for deterministic `never_resumed=True` startup recovery (including `personal_assistant`), sanitized `lifecycle` reporting on `GET /health`, and graceful shutdown in `server_close()`.
+- **V1 Unified Conversational Frontend Shell (`prototypes/v1_shell/`)** served under `/v1/` with strict CSP and `SECURITY_HEADERS` while keeping `/` intact.
+- **Remaining Open gates:** independent human security review of Docker Desktop/WSL2 host boundary before lifting M09 `HTTP 423`, owner live external-agent/GitHub-write activation and credentials, owner live browser/voice acceptance, and final end-to-end autonomous project challenge. See [M13 production readiness](M13_PRODUCTION_READINESS.md).
+
 - **Confirmed Jarvis V1 product requirement:** Complete frontend redesign before V1 release, replacing the current dashboard/VS Code/companion interaction model with a unified, accessible conversational engineering workflow. The user should describe a project goal in ordinary language; Jarvis should guide project/task understanding, show grounded plans and scope for review, request only necessary approvals, and report progress/results conversationally. Do not require users to manually enter project IDs, task keys, source paths, or protected test paths. This is a product/UI requirement, not authorization to weaken backend permission checks or execute work without approval.
 - Unified startup and shutdown.
 - Windows installer and onboarding.

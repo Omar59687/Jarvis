@@ -128,7 +128,17 @@ class M03B1LocalChatTests(unittest.TestCase):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
         status, headers, body = self.request("/health", method="GET", origin=None)
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"status": "ok", "service": "m03-b2", "data_connected": False})
+        payload = json.loads(body)
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["service"], "m03-b2")
+        self.assertIs(payload["data_connected"], False)
+        self.assertIsInstance(payload["lifecycle"], dict)
+        self.assertEqual(
+            set(payload["lifecycle"].keys()),
+            {"loopback_only", "gates", "recovery_never_resumed"},
+        )
+        self.assertIs(payload["lifecycle"]["loopback_only"], True)
+        self.assertIs(payload["lifecycle"]["recovery_never_resumed"], True)
         self.assertIsNone(headers.get("Access-Control-Allow-Origin"))
         status, _, body = self.request("/", method="GET", origin=None)
         self.assertEqual(status, 200)

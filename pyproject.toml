@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jarvis-local"
+version = "0.1.0"
+description = "Local-first, loopback-only personal and engineering assistant foundation (stdlib-first)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+
+[project.optional-dependencies]
+# Exact offline voice environment pins matching requirements-voice.txt
+# (Python 3.11 or 3.12 recommended on Windows for optional PyTorch/Chatterbox wheels).
+voice = [
+    "faster-whisper==1.2.1",
+    "ctranslate2==4.9.1",
+    "onnxruntime==1.32.0",
+    "av==14.2.0",
+    "piper-tts==1.8.0",
+]
+# Exact M12-E browser automation pins matching requirements-m12e-browser.txt.
+browser = [
+    "playwright==1.65.3",
+    "greenlet==3.5.6",
+]
+
+[project.scripts]
+jarvis = "scripts.jarvis_launcher:main"
+
+[tool.setuptools.packages.find]
+include = ["jarvis_core*", "scripts*", "prototypes*"]
