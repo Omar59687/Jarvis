@@ -1,13 +1,14 @@
 /**
- * Pure ES module state, i18n, scope, graph-projection, and fail-closed approval
- * logic for the Jarvis V1 Unified Conversational Frontend Shell.
+ * Pure ES module state, i18n, scope, persistence, graph-projection, and
+ * fail-closed approval logic for the Jarvis V1 Unified Conversational Shell.
  *
  * Security invariants:
  * - Zero DOM dependencies; safe to import and unit-test directly in Node.
  * - Never fabricates authorization or executes actions.
- * - Workflow/engineering approvals fail closed unless triggered by an explicit
- *   UI click with confirmed === true and a valid 64-hex SHA-256 digest.
+ * - Workflow/engineering/memory approvals fail closed unless triggered by an
+ *   explicit UI click with confirmed === true and valid 64-hex SHA-256 digests.
  * - Voice input may NEVER authorize or confirm an approval.
+ * - Cross-workspace records are denied in scope selectors and graph projection.
  */
 
 export const DESTINATIONS = Object.freeze([
@@ -39,14 +40,25 @@ export const GRAPH_CATEGORIES = Object.freeze([
   "project",
   "repository",
   "workflow",
+  "job",
+  "task",
   "memory",
+  "report",
   "skill",
+  "conversation",
 ]);
+
+export const MAX_MESSAGE_CHARS = 1000;
+export const SESSION_SNAPSHOT_KEY = "jarvis-v1-session-snapshot";
+export const DISPLAY_PREFS_KEY = "jarvis-v1-shell-prefs";
+export const RENDER_FPS_KEY = "jarvis-render-fps";
 
 export const HEX32_RE = /^[0-9a-f]{32}$/;
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+const MAX_SNAPSHOT_DRAFTS = 64;
+const MAX_CAMERA_SNAPSHOTS = 32;
 
 const ACTIVE_TERMINAL_STATES = new Set([
   "completed",
@@ -73,6 +85,7 @@ export const LABELS = Object.freeze({
   projectLabel: { en: "Project", ar: "المشروع" },
   noWorkspace: { en: "No workspace (General)", ar: "بلا مساحة عمل (عام)" },
   searchPlaceholder: { en: "Search records & nodes…", ar: "ابحث في السجلات والعقد…" },
+  searchEmpty: { en: "No matching records found.", ar: "لم يتم العثور على سجلات مطابقة." },
   approvals: { en: "Approvals", ar: "الموافقات" },
   pairBrowser: { en: "Pair browser", ar: "ربط المتصفح" },
   signOut: { en: "Sign out", ar: "تسجيل الخروج" },
@@ -86,6 +99,26 @@ export const LABELS = Object.freeze({
   pairCodeLabel: { en: "Pairing code", ar: "رمز الربط" },
   pairSubmit: { en: "Connect securely", ar: "اتصال آمن" },
   close: { en: "Close", ar: "إغلاق" },
+  back: { en: "Back", ar: "رجوع" },
+  open: { en: "Open", ar: "فتح" },
+  viewDetails: { en: "View details", ar: "عرض التفاصيل" },
+  loading: { en: "Loading…", ar: "جاري التحميل…" },
+  retry: { en: "Retry", ar: "إعادة المحاولة" },
+  confirm: { en: "Confirm", ar: "تأكيد" },
+  cancel: { en: "Cancel", ar: "إلغاء" },
+  delete: { en: "Delete", ar: "حذف" },
+  save: { en: "Save", ar: "حفظ" },
+  edit: { en: "Edit", ar: "تعديل" },
+  create: { en: "Create", ar: "إنشاء" },
+  approve: { en: "Approve", ar: "موافقة" },
+  reject: { en: "Reject", ar: "رفض" },
+  revoke: { en: "Revoke", ar: "إلغاء الصلاحية" },
+  verify: { en: "Verify", ar: "تحقق" },
+  complete: { en: "Complete", ar: "إكمال" },
+  acknowledge: { en: "Acknowledge", ar: "إقرار" },
+  snooze: { en: "Snooze", ar: "تأجيل" },
+  dismiss: { en: "Dismiss", ar: "تجاهل" },
+  accept: { en: "Accept", ar: "قبول" },
 
   dest_galaxy: { en: "Galaxy", ar: "المجرة" },
   dest_conversations: { en: "Conversations", ar: "المحادثات" },
@@ -99,8 +132,12 @@ export const LABELS = Object.freeze({
   cat_project: { en: "Projects", ar: "المشاريع" },
   cat_repository: { en: "Repositories", ar: "المستودعات" },
   cat_workflow: { en: "Workflows", ar: "سير العمل" },
+  cat_job: { en: "Jobs", ar: "المهام الهندسية" },
+  cat_task: { en: "Tasks", ar: "المهام" },
   cat_memory: { en: "Memories", ar: "الذكريات" },
+  cat_report: { en: "Reports", ar: "التقارير" },
   cat_skill: { en: "Skills", ar: "المهارات" },
+  cat_conversation: { en: "Conversations", ar: "المحادثات" },
 
   explore: { en: "Explore", ar: "استكشاف" },
   filters: { en: "Filters", ar: "تصفية" },
@@ -124,16 +161,71 @@ export const LABELS = Object.freeze({
     en: "Pair your browser and select a workspace to visualize live workspaces, projects, repositories, workflows, memories, and skills.",
     ar: "اربط المتصفح واختر مساحة عمل لعرض المساحات والمشاريع والمستودعات وسير العمل والذكريات والمهارات الحية.",
   },
+  noDataLoaded: {
+    en: "No records loaded for the current scope yet.",
+    ar: "لا توجد سجلات محمّلة للنطاق الحالي بعد.",
+  },
 
+  // Display popover & performance settings
+  displaySettings: { en: "Display", ar: "العرض" },
+  display: { en: "Display", ar: "العرض" },
+  frameRateCap: { en: "Frame rate cap", ar: "حد معدل الإطارات" },
+  rendererStatus: { en: "Renderer", ar: "المحرّك" },
+  browseNodes: { en: "Browse", ar: "تصفح" },
+  browseNodesTitle: { en: "Browse Galaxy Nodes", ar: "تصفح عقد المجرة" },
+  prevPage: { en: "Previous", ar: "السابق" },
+  nextPage: { en: "Next", ar: "التالي" },
+  renderFps: { en: "Frame rate", ar: "معدل الإطارات" },
+  fps30: { en: "30 FPS (default)", ar: "30 إطار/ث (افتراضي)" },
+  fps60: { en: "60 FPS (smooth)", ar: "60 إطار/ث (سلس)" },
+  edgeOpacity: { en: "Link opacity", ar: "شفافية الروابط" },
+  nodeScale: { en: "Node scale", ar: "حجم العقد" },
+  showEdges: { en: "Show links", ar: "إظهار الروابط" },
+  galaxyIdle: { en: "Gentle idle drift", ar: "حركة هادئة أثناء الخمول" },
+  showPendingSkills: { en: "Show pending skills", ar: "إظهار المهارات المعلقة" },
+  includeArchivedTasks: { en: "Include archived tasks", ar: "تضمين المهام المؤرشفة" },
+  displayReset: { en: "Reset display", ar: "إعادة ضبط العرض" },
+
+  // Browse / quick switcher modal
+  browse: { en: "Browse", ar: "تصفح" },
+  browseTitle: { en: "Browse records", ar: "تصفح السجلات" },
+  browsePlaceholder: { en: "Filter workspaces, projects, repos, skills…", ar: "صفِّ المساحات والمشاريع والمستودعات والمهارات…" },
+  browseEmpty: { en: "No items match your filter.", ar: "لا توجد عناصر مطابقة للبحث." },
+
+  // Composer & Voice
   mode_general: { en: "General chat", ar: "دردشة عامة" },
   mode_evidence: { en: "Knowledge (grounded)", ar: "المعرفة (موثقة)" },
   mode_workflow: { en: "Workflow goal", ar: "هدف سير عمل" },
   composerSend: { en: "Send", ar: "إرسال" },
+  messageTooLong: {
+    en: "Message exceeds the 1,000-character backend limit.",
+    ar: "الرسالة تتجاوز الحد الأقصى في الخادم (1000 حرف).",
+  },
   voicePtt: { en: "Push to talk", ar: "اضغط للتحدث" },
   voiceStop: { en: "Stop voice", ar: "إيقاف الصوت" },
+  voiceMuted: { en: "Mute voice replies", ar: "كتم الردود الصوتية" },
+  voiceLanguage: { en: "Voice language", ar: "لغة الصوت" },
+  voiceLangAuto: { en: "Auto", ar: "تلقائي" },
+  voiceLangEn: { en: "English", ar: "الإنجليزية" },
+  voiceLangAr: { en: "Arabic", ar: "العربية" },
+  voicePlayback: { en: "Voice playback", ar: "تشغيل الصوت" },
+  playReply: { en: "Play reply", ar: "تشغيل الرد" },
+  stopPlayback: { en: "Stop playback", ar: "إيقاف التشغيل" },
   voiceGuardNotice: {
     en: "Voice is for conversation & goals only — approvals always require an explicit click.",
     ar: "الصوت للمحادثة والأهداف فقط — الموافقات تتطلب نقرًا صريحًا دائمًا.",
+  },
+  voiceUnavailableNotice: {
+    en: "Local voice services are not configured on this backend instance.",
+    ar: "خدمات الصوت المحلية غير مُعدّة في هذه النسخة من الخادم.",
+  },
+  ttsUnavailableNotice: {
+    en: "Local speech synthesis (TTS) is not available on this backend instance.",
+    ar: "تحويل النص إلى كلام (TTS) المحلي غير متاح في هذه النسخة من الخادم.",
+  },
+  sttUnavailableNotice: {
+    en: "Local speech recognition (STT) is not available on this backend instance.",
+    ar: "التعرف المحلي على الكلام (STT) غير متاح في هذه النسخة من الخادم.",
   },
   composerPlaceholderGeneral: {
     en: "Describe your goal or ask Jarvis in plain language…",
@@ -157,6 +249,7 @@ export const LABELS = Object.freeze({
   coreThinking: { en: "Thinking", ar: "يفكر" },
   coreSpeaking: { en: "Speaking", ar: "يتحدث" },
 
+  // Approvals & actions
   approvalCardTitle: { en: "Approval required", ar: "موافقة مطلوبة" },
   approvalDigestLabel: { en: "Approval SHA-256", ar: "بصمة الموافقة SHA-256" },
   approvalClickOnly: {
@@ -200,6 +293,134 @@ export const LABELS = Object.freeze({
     en: "No tasks in the selected scope.",
     ar: "لا توجد مهام في النطاق المحدد.",
   },
+
+  // Conversations & developer chat
+  conversationMemoryHeading: { en: "Conversation Memory", ar: "ذاكرة المحادثات" },
+  savedConversations: { en: "Saved conversations", ar: "المحادثات المحفوظة" },
+  noSavedConversations: { en: "No saved conversations yet.", ar: "لا توجد محادثات محفوظة بعد." },
+  persistenceEnabled: { en: "History saving enabled", ar: "حفظ السجل مفعّل" },
+  persistenceDisabled: { en: "History saving paused", ar: "حفظ السجل متوقف" },
+  retentionDays: { en: "Retention (days)", ar: "مدة الاحتفاظ (أيام)" },
+  deleteConversation: { en: "Delete conversation", ar: "حذف المحادثة" },
+  developerChat: { en: "Repository chat", ar: "محادثة المستودع" },
+  selectRepository: { en: "Select repository", ar: "اختر مستودعًا" },
+  newConversation: { en: "New conversation", ar: "محادثة جديدة" },
+  emptyConversation: {
+    en: "Start a conversation or submit a workflow goal below. Plans, scopes, approvals, and diffs appear inline.",
+    ar: "ابدأ محادثة أو أرسل هدف سير عمل أدناه. تظهر الخطط والنطاقات والموافقات والفروقات مباشرة هنا.",
+  },
+
+  // Projects & Tasks
+  createProject: { en: "Create project", ar: "إنشاء مشروع" },
+  discussProject: { en: "Discuss project idea", ar: "مناقشة فكرة مشروع" },
+  projectName: { en: "Project name", ar: "اسم المشروع" },
+  projectDescription: { en: "Description", ar: "الوصف" },
+  projectIdea: { en: "Describe your idea", ar: "صف فكرتك" },
+  projectMemories: { en: "Project memories", ar: "ذكريات المشروع" },
+  addMemory: { en: "Add memory", ar: "إضافة ذكرى" },
+  proposePlan: { en: "Propose plan", ar: "اقتراح خطة" },
+  approvePlan: { en: "Approve plan", ar: "اعتماد الخطة" },
+  taskDetails: { en: "Task details", ar: "تفاصيل المهمة" },
+  taskPlans: { en: "Task plans", ar: "خطط المهمة" },
+  taskEvents: { en: "Task events", ar: "أحداث المهمة" },
+  tasksAccessDenied: {
+    en: "Task orchestration requires manage permission in this workspace.",
+    ar: "يتطلب تنسيق المهام صلاحية إدارة في مساحة العمل هذه.",
+  },
+
+  // Engineering, Coding Proposals & External Agents
+  engineeringJobs: { en: "Engineering jobs", ar: "المهام الهندسية" },
+  createEngineeringJob: { en: "Create engineering job", ar: "إنشاء مهمة هندسية" },
+  verifyJob: { en: "Verify job", ar: "التحقق من المهمة" },
+  jobEvents: { en: "Job events", ar: "أحداث المهمة" },
+  codingProposals: { en: "File-change proposals", ar: "مقترحات تعديل الملفات" },
+  noCodingProposals: { en: "No file-change proposals for this repository.", ar: "لا توجد مقترحات تعديل ملفات لهذا المستودع." },
+  externalAgents: { en: "External agents", ar: "الوكلاء الخارجيون" },
+  externalProviders: { en: "Providers", ar: "المزوّدون" },
+  externalSessions: { en: "Delegation sessions", ar: "جلسات التفويض" },
+  noExternalSessions: { en: "No external delegation sessions yet.", ar: "لا توجد جلسات تفويض خارجية بعد." },
+  authorizeSession: { en: "Authorize session", ar: "اعتماد الجلسة" },
+  billableWarning: {
+    en: "This delegation may incur external provider charges.",
+    ar: "قد يترتب على هذا التفويض رسوم من المزوّد الخارجي.",
+  },
+
+  // Proactivity & Personal Assistant
+  proactivityHeading: { en: "Proactivity", ar: "الاستباقية" },
+  proactivityEnabled: { en: "Proactive suggestions enabled", ar: "الاقتراحات الاستباقية مفعّلة" },
+  proactivityDisabled: { en: "Proactive suggestions disabled", ar: "الاقتراحات الاستباقية معطلة" },
+  suggestionsHeading: { en: "Suggestions", ar: "الاقتراحات" },
+  noSuggestions: { en: "No proactive suggestions right now.", ar: "لا توجد اقتراحات استباقية حاليًا." },
+  personalTasks: { en: "Personal tasks", ar: "المهام الشخصية" },
+  noPersonalTasks: { en: "No personal tasks yet.", ar: "لا توجد مهام شخصية بعد." },
+  personalReminders: { en: "Due reminders", ar: "التذكيرات المستحقة" },
+  noPersonalReminders: { en: "No due reminders.", ar: "لا توجد تذكيرات مستحقة." },
+  personalFolders: { en: "Approved folders", ar: "المجلدات المعتمدة" },
+  noPersonalFolders: { en: "No approved folders configured.", ar: "لا توجد مجلدات معتمدة مُعدّة." },
+  personalPreferences: { en: "Assistant preferences", ar: "تفضيلات المساعد" },
+  nativeNotifications: { en: "Native notifications", ar: "الإشعارات المحلية" },
+  confirmAction: { en: "Confirm action", ar: "تأكيد الإجراء" },
+  cancelAction: { en: "Cancel action", ar: "إلغاء الإجراء" },
+
+  // Knowledge, M12-D, Skills & GitHub
+  repoGraph: { en: "Repository graph", ar: "مخطط المستودع" },
+  repoFiles: { en: "Files", ar: "الملفات" },
+  repoCommits: { en: "Commits", ar: "الإيداعات" },
+  reportsHeading: { en: "Analysis reports", ar: "تقارير التحليل" },
+  noReportsYet: { en: "No analysis reports saved yet.", ar: "لا توجد تقارير تحليل محفوظة بعد." },
+  websiteTargets: { en: "Website targets", ar: "أهداف المواقع" },
+  noWebsiteTargets: { en: "No approved website targets.", ar: "لا توجد أهداف مواقع معتمدة." },
+  skillDetails: { en: "Skill details", ar: "تفاصيل المهارة" },
+  approveSkill: { en: "Approve skill", ar: "اعتماد المهارة" },
+  revokeSkill: { en: "Revoke skill", ar: "إلغاء اعتماد المهارة" },
+  githubHeading: { en: "GitHub", ar: "GitHub" },
+  githubStatus: { en: "Connection status", ar: "حالة الاتصال" },
+  githubRepositories: { en: "GitHub repositories", ar: "مستودعات GitHub" },
+  githubNotConnected: { en: "GitHub is not connected for this workspace.", ar: "حساب GitHub غير مرتبط بمساحة العمل هذه." },
+  githubNotConfigured: { en: "GitHub integration is not configured on this server.", ar: "تكامل GitHub غير مُعدّ على هذا الخادم." },
+  createMemoryCandidate: { en: "Propose memory", ar: "اقتراح ذكرى" },
+  editMemoryCandidate: { en: "Edit candidate", ar: "تعديل المقترح" },
+  approveMemory: { en: "Approve memory", ar: "اعتماد الذكرى" },
+  rejectMemory: { en: "Reject memory", ar: "رفض الذكرى" },
+  memorySnapshotRequired: {
+    en: "Approving a memory requires confirming the exact content and evidence SHA-256 snapshot.",
+    ar: "اعتماد الذكرى يتطلب تأكيد بصمتَي SHA-256 الدقيقة للمحتوى والدليل.",
+  },
+
+  // Status labels
+  statusPending: { en: "Pending", ar: "معلق" },
+  statusApproved: { en: "Approved", ar: "معتمد" },
+  statusRejected: { en: "Rejected", ar: "مرفوض" },
+  statusRunning: { en: "Running", ar: "قيد التشغيل" },
+  statusCompleted: { en: "Completed", ar: "مكتمل" },
+  statusFailed: { en: "Failed", ar: "فشل" },
+  statusCancelled: { en: "Cancelled", ar: "ملغى" },
+  statusPaused: { en: "Paused", ar: "متوقف مؤقتًا" },
+  statusAwaitingApproval: { en: "Awaiting approval", ar: "بانتظار الموافقة" },
+  statusPlanReady: { en: "Plan ready", ar: "الخطة جاهزة" },
+  statusReadOnly: { en: "Read-only", ar: "للقراءة فقط" },
+  statusSimulated: { en: "Simulated", ar: "محاكاة" },
+  statusUnavailable: { en: "Unavailable", ar: "غير متاح" },
+  statusGated: { en: "Gated", ar: "مقيّد" },
+
+  // Explicit gated / unavailable & health notices
+  executionGatedNotice: {
+    en: "Production execution is gated pending independent host security review. Planning and read-only inspection remain available.",
+    ar: "التنفيذ الفعلي مقيّد لحين مراجعة أمنية مستقلة للمضيف. التخطيط والفحص للقراءة فقط متاحان.",
+  },
+  featureUnavailableNotice: {
+    en: "This feature is not available on the active backend instance.",
+    ar: "هذه الميزة غير متاحة في نسخة الخادم النشطة.",
+  },
+  lifecycleHealthHeading: { en: "Service lifecycle health", ar: "سلامة دورة حياة الخدمة" },
+  loopbackOnly: { en: "Loopback only", ar: "محلي فقط (Loopback)" },
+  uptimeLabel: { en: "Uptime", ar: "مدة التشغيل" },
+  sessionRestored: {
+    en: "Restored your navigation and unsent drafts for this tab.",
+    ar: "تمت استعادة التنقل والمسودات غير المرسلة لهذا التبويب.",
+  },
+
+  // Settings
   settingsNavHeading: { en: "Navigation & Layout", ar: "التنقل والتخطيط" },
   settingsPinLabel: { en: "Pin sidebar navigation", ar: "تثبيت شريط التنقل الجانبي" },
   settingsEdgeReveal: { en: "Reveal chrome on pointer approach", ar: "إظهار الأشرطة عند اقتراب المؤشر" },
@@ -207,13 +428,34 @@ export const LABELS = Object.freeze({
   settingsShowCore: { en: "Show Jarvis Core presence", ar: "إظهار نواة جارفس" },
   settingsSystemHeading: { en: "Local Intelligence & Voice", ar: "الذكاء المحلي والصوت" },
   settingsSecurityHeading: { en: "Session & Security Posture", ar: "الجلسة ووضع الأمان" },
+  settingsGatesHeading: { en: "Capability Gates", ar: "بوابات الصلاحيات" },
+  settingsProactivityHeading: { en: "Proactivity Preferences", ar: "تفضيلات الاستباقية" },
+  settingsMemoryHeading: { en: "Memory Policy", ar: "سياسة الذاكرة" },
+  settingsPersonalHeading: { en: "Personal Assistant Preferences", ar: "تفضيلات المساعد الشخصي" },
+  conversationHistory: { en: "History", ar: "السجل" },
+  newProject: { en: "New project", ar: "مشروع جديد" },
+  createProjectTitle: { en: "Create project", ar: "إنشاء مشروع" },
+  projectNameLabel: { en: "Project name", ar: "اسم المشروع" },
+  projectDescLabel: { en: "Description", ar: "الوصف" },
+  tasksHeading: { en: "Tasks", ar: "المهام" },
+  showArchived: { en: "Show archived", ar: "إظهار المؤرشف" },
+  workflowsHeading: { en: "Workflows", ar: "سير العمل" },
+  personalTasksHeading: { en: "Personal tasks", ar: "المهام الشخصية" },
+  personalRemindersHeading: { en: "Reminders", ar: "التذكيرات" },
+  codingProposalsHeading: { en: "Coding proposals", ar: "مقترحات التعديل" },
+  externalAgentsHeading: { en: "External agents", ar: "الوكلاء الخارجيون" },
+  memoryCandidatesHeading: { en: "Memory candidates", ar: "مقترحات الذاكرة" },
+  newMemoryCandidate: { en: "New candidate", ar: "مقترح جديد" },
+  proposeMemoryTitle: { en: "Propose memory candidate", ar: "اقتراح ذكرى" },
+  memoryContentLabel: { en: "Content", ar: "المحتوى" },
+  submit: { en: "Submit", ar: "إرسال" },
+  m12dReportsHeading: { en: "Analysis reports", ar: "تقارير التحليل" },
+  websiteTargetsHeading: { en: "Website targets", ar: "أهداف المواقع" },
+  githubStatusHeading: { en: "GitHub status", ar: "حالة GitHub" },
+  toolsGatesHeading: { en: "Capability gates", ar: "بوابات الصلاحيات" },
   settingsCspNote: {
     en: "Loopback-only, zero-iframe, strict CSP shell. All mutating requests require X-Jarvis-CSRF.",
     ar: "واجهة محلية فقط، بلا إطارات مضمنة، وسياسة CSP صارمة. تتطلب الطلبات المعدِّلة ترويسة X-Jarvis-CSRF.",
-  },
-  emptyConversation: {
-    en: "Start a conversation or submit a workflow goal below. Plans, scopes, approvals, and diffs appear inline.",
-    ar: "ابدأ محادثة أو أرسل هدف سير عمل أدناه. تظهر الخطط والنطاقات والموافقات والفروقات مباشرة هنا.",
   },
 });
 
@@ -242,9 +484,25 @@ const ERROR_MESSAGES = Object.freeze({
     en: "Blocked: explicit confirmation is required.",
     ar: "محظور: التأكيد الصريح مطلوب.",
   },
+  explicit_review_required: {
+    en: "Blocked: explicit snapshot review and revision confirmation are required.",
+    ar: "محظور: يلزم مراجعة اللقطة وتأكيد رقم المراجعة صراحةً.",
+  },
   approval_digest_invalid: {
     en: "Blocked: missing or invalid SHA-256 approval digest.",
     ar: "محظور: بصمة الموافقة SHA-256 مفقودة أو غير صالحة.",
+  },
+  candidate_changed: {
+    en: "This memory candidate changed since you opened it. Refresh and review again.",
+    ar: "تغيّر مقترح الذاكرة منذ فتحه. حدّث الصفحة وراجعه مجددًا.",
+  },
+  candidate_unavailable: {
+    en: "The requested memory candidate is unavailable.",
+    ar: "مقترح الذاكرة المطلوب غير متاح.",
+  },
+  workspace_selection_required: {
+    en: "Select a workspace before performing this action.",
+    ar: "اختر مساحة عمل قبل تنفيذ هذا الإجراء.",
   },
   workflow_step_not_awaiting_approval: {
     en: "This step is no longer awaiting approval.",
@@ -254,6 +512,10 @@ const ERROR_MESSAGES = Object.freeze({
     en: "This engineering job is not in a plan_ready state.",
     ar: "مهمة الهندسة هذه ليست في حالة plan_ready.",
   },
+  real_execution_disabled: {
+    en: "Real execution is gated pending independent host security review.",
+    ar: "التنفيذ الفعلي مقيّد لحين مراجعة أمنية مستقلة للمضيف.",
+  },
   cross_origin_rejected: {
     en: "Blocked: only same-origin /api/v1 requests are allowed.",
     ar: "محظور: يُسمح فقط بطلبات /api/v1 من نفس المصدر.",
@@ -262,9 +524,57 @@ const ERROR_MESSAGES = Object.freeze({
     en: "Access denied for the selected workspace.",
     ar: "تم رفض الوصول إلى مساحة العمل المحددة.",
   },
+  manage_permission_required: {
+    en: "Manage permission is required for task orchestration in this workspace.",
+    ar: "تتطلب إدارة المهام صلاحية الإدارة في مساحة العمل هذه.",
+  },
   workflow_supervisor_unavailable: {
     en: "The WorkflowSupervisor service is not available on this backend instance.",
     ar: "خدمة WorkflowSupervisor غير متاحة في هذه النسخة من الخادم.",
+  },
+  voice_tts_not_configured: {
+    en: "Local text-to-speech is not configured on this backend instance.",
+    ar: "تحويل النص إلى كلام المحلي غير مُعدّ في هذه النسخة من الخادم.",
+  },
+  voice_stt_not_configured: {
+    en: "Local speech-to-text is not configured on this backend instance.",
+    ar: "التعرف على الكلام المحلي غير مُعدّ في هذه النسخة من الخادم.",
+  },
+  memory_service_unavailable: {
+    en: "The memory service is currently unavailable.",
+    ar: "خدمة الذاكرة غير متاحة حاليًا.",
+  },
+  github_not_configured: {
+    en: "GitHub integration is not configured on this backend instance.",
+    ar: "تكامل GitHub غير مُعدّ في هذه النسخة من الخادم.",
+  },
+  external_delegation_unavailable: {
+    en: "External delegation service is unavailable.",
+    ar: "خدمة التفويض الخارجي غير متاحة.",
+  },
+  coding_service_unavailable: {
+    en: "Approved file-change service is unavailable.",
+    ar: "خدمة تعديلات الملفات المعتمدة غير متاحة.",
+  },
+  project_service_unavailable: {
+    en: "Project intelligence service is unavailable.",
+    ar: "خدمة ذكاء المشاريع غير متاحة.",
+  },
+  m12d_service_unavailable: {
+    en: "Repository/website intelligence service is unavailable.",
+    ar: "خدمة تحليل المستودعات والمواقع غير متاحة.",
+  },
+  personal_assistant_unavailable: {
+    en: "Personal assistant service is unavailable.",
+    ar: "خدمة المساعد الشخصي غير متاحة.",
+  },
+  lifecycle_unavailable: {
+    en: "Lifecycle health telemetry is unavailable.",
+    ar: "بيانات سلامة دورة الحياة غير متاحة.",
+  },
+  invalid_message: {
+    en: "Message is empty, invalid, or exceeds the 1,000-character limit.",
+    ar: "الرسالة فارغة أو غير صالحة أو تتجاوز الحد الأقصى (1000 حرف).",
   },
 });
 
@@ -308,7 +618,56 @@ export function safeSameOriginPath(value) {
   const trimmed = value.trim();
   if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return null;
   if (/[\u0000-\u001F\\]/.test(trimmed)) return null;
+  const pathPart = trimmed.split(/[?#]/, 1)[0];
+  let decodedPath = pathPart;
+  try {
+    decodedPath = decodeURIComponent(pathPart);
+  } catch {
+    return null;
+  }
+  if (/[\u0000-\u001F\\]/.test(decodedPath)) return null;
+  if (/(^|\/)\.\.(\/|$)/.test(pathPart) || /(^|\/)\.\.(\/|$)/.test(decodedPath)) return null;
   return trimmed;
+}
+
+function createEmptyWorkspaceData(existing = {}) {
+  return {
+    workspaces: Array.isArray(existing.workspaces) ? existing.workspaces : [],
+    projects: [],
+    repositories: [],
+    workflows: [],
+    engineeringJobs: [],
+    activeJobArtifacts: [],
+    tasks: [],
+    memoryCandidates: [],
+    skills: [],
+    intelligence: existing.intelligence ?? null,
+    voice: existing.voice ?? null,
+    proactivity: null,
+    lifecycleHealth: existing.lifecycleHealth ?? null,
+    conversationMemory: { settings: null, conversations: [] },
+    personalTasks: [],
+    personalReminders: [],
+    personalFolders: [],
+    personalPreferences: null,
+    m12dReports: [],
+    websiteTargets: [],
+    codingProposals: [],
+    externalAgentProviders: [],
+    externalAgentSessions: [],
+    githubStatus: null,
+    githubRepositories: [],
+    selectedProjectDetail: null,
+    selectedTaskDetail: null,
+    selectedWorkflowDetail: null,
+    selectedSkillDetail: null,
+    activeRepoFiles: [],
+    activeRepoCommits: [],
+    permissions: { tasksDenied403: false },
+    cameraSnapshots: existing.cameraSnapshots && typeof existing.cameraSnapshots === "object"
+      ? existing.cameraSnapshots
+      : {},
+  };
 }
 
 /**
@@ -334,6 +693,18 @@ export function createInitialState() {
       reducedMotion: false,
       showCore: true,
     },
+    ui: {
+      renderFps: 30,
+      edgeOpacity: 0.45,
+      nodeScale: 1.0,
+      showEdges: true,
+      galaxyIdle: false,
+      showPendingSkills: false,
+      includeArchivedTasks: false,
+      voiceMuted: false,
+      voiceLanguage: "auto",
+      voiceSpeaking: false,
+    },
     coreState: "idle", // idle | listening | thinking | speaking
     inspectorTab: "overview",
     selectedNodeId: null,
@@ -343,8 +714,12 @@ export function createInitialState() {
       project: true,
       repository: true,
       workflow: true,
+      job: true,
+      task: true,
       memory: true,
+      report: true,
       skill: true,
+      conversation: true,
     },
     session: {
       authenticated: false,
@@ -353,20 +728,7 @@ export function createInitialState() {
       provider: null,
       persistencePaused: false,
     },
-    data: {
-      workspaces: [],
-      projects: [],
-      repositories: [],
-      workflows: [],
-      engineeringJobs: [],
-      activeJobArtifacts: [],
-      tasks: [],
-      memoryCandidates: [],
-      skills: [],
-      intelligence: null,
-      voice: null,
-      proactivity: null,
-    },
+    data: createEmptyWorkspaceData(),
     composer: {
       mode: "general",
       draftsByContext: {},
@@ -380,6 +742,322 @@ export function createInitialState() {
     activeJobId: null,
     voiceActive: false,
   };
+}
+
+function clampNumber(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+function sanitizeCameraSnapshot(cam) {
+  if (!cam || typeof cam !== "object") return null;
+  if (
+    cam.target
+    && typeof cam.target === "object"
+    && typeof cam.theta === "number" && Number.isFinite(cam.theta)
+    && typeof cam.phi === "number" && Number.isFinite(cam.phi)
+    && typeof cam.radius === "number" && Number.isFinite(cam.radius)
+    && typeof cam.target.x === "number" && Number.isFinite(cam.target.x)
+    && typeof cam.target.y === "number" && Number.isFinite(cam.target.y)
+    && typeof cam.target.z === "number" && Number.isFinite(cam.target.z)
+  ) {
+    return {
+      theta: cam.theta,
+      phi: cam.phi,
+      radius: cam.radius,
+      target: { x: cam.target.x, y: cam.target.y, z: cam.target.z },
+    };
+  }
+  if (
+    typeof cam.x !== "number" || !Number.isFinite(cam.x)
+    || typeof cam.y !== "number" || !Number.isFinite(cam.y)
+    || typeof cam.zoom !== "number" || !Number.isFinite(cam.zoom)
+  ) {
+    return null;
+  }
+  return { x: cam.x, y: cam.y, zoom: clampNumber(cam.zoom, 0.15, 5, 1) };
+}
+
+function sanitizeCameraSnapshots(raw) {
+  if (!raw || typeof raw !== "object") return {};
+  const out = {};
+  let count = 0;
+  for (const [rawKey, value] of Object.entries(raw)) {
+    if (count >= MAX_CAMERA_SNAPSHOTS) break;
+    const key = sanitizeText(rawKey, 160).trim();
+    const cam = sanitizeCameraSnapshot(value);
+    if (!key || !cam) continue;
+    out[key] = cam;
+    count += 1;
+  }
+  return out;
+}
+
+/**
+ * Serialize safe navigation, draft, and camera state for sessionStorage.
+ * Never includes credentials, CSRF tokens, or message bodies.
+ */
+export function serializeSessionSnapshot(state) {
+  const drafts = {};
+  if (state?.composer?.draftsByContext && typeof state.composer.draftsByContext === "object") {
+    let count = 0;
+    for (const [rawKey, rawVal] of Object.entries(state.composer.draftsByContext)) {
+      if (count >= MAX_SNAPSHOT_DRAFTS) break;
+      const key = sanitizeText(rawKey, 240);
+      if (!key || typeof rawVal !== "string") continue;
+      drafts[key] = sanitizeText(rawVal, 4000);
+      count += 1;
+    }
+  }
+  const kind = state?.scope?.kind;
+  return {
+    version: 1,
+    activeDestination: DESTINATIONS.includes(state?.activeDestination)
+      ? state.activeDestination
+      : "galaxy",
+    scope: {
+      kind: kind === "project" || kind === "workspace" ? kind : "global",
+      workspaceId: typeof state?.scope?.workspaceId === "string" && state.scope.workspaceId
+        ? sanitizeText(state.scope.workspaceId, 128)
+        : null,
+      workspaceName: typeof state?.scope?.workspaceName === "string" && state.scope.workspaceName
+        ? sanitizeText(state.scope.workspaceName, 160)
+        : null,
+      projectId: typeof state?.scope?.projectId === "string" && state.scope.projectId
+        ? sanitizeText(state.scope.projectId, 128)
+        : null,
+      projectName: typeof state?.scope?.projectName === "string" && state.scope.projectName
+        ? sanitizeText(state.scope.projectName, 160)
+        : null,
+    },
+    selectedNodeId: typeof state?.selectedNodeId === "string" && state.selectedNodeId
+      ? sanitizeText(state.selectedNodeId, 200)
+      : null,
+    inspectorTab: INSPECTOR_TABS.includes(state?.inspectorTab)
+      ? state.inspectorTab
+      : "overview",
+    composer: {
+      mode: COMPOSER_MODES.includes(state?.composer?.mode)
+        ? state.composer.mode
+        : "general",
+      draftsByContext: drafts,
+    },
+    cameraSnapshots: sanitizeCameraSnapshots(state?.data?.cameraSnapshots),
+  };
+}
+
+/**
+ * Restore a previously serialized session snapshot without mutating input.
+ * Fails safely on malformed JSON or invalid field values.
+ */
+export function restoreSessionSnapshot(state, snapshot) {
+  if (!snapshot) return state;
+  let parsed = snapshot;
+  if (typeof snapshot === "string") {
+    try {
+      parsed = JSON.parse(snapshot);
+    } catch {
+      return state;
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return state;
+
+  const activeDestination = DESTINATIONS.includes(parsed.activeDestination)
+    ? parsed.activeDestination
+    : state.activeDestination;
+  const inspectorTab = INSPECTOR_TABS.includes(parsed.inspectorTab)
+    ? parsed.inspectorTab
+    : state.inspectorTab;
+  const selectedNodeId = typeof parsed.selectedNodeId === "string" && parsed.selectedNodeId
+    ? sanitizeText(parsed.selectedNodeId, 200)
+    : null;
+
+  let nextScope = state.scope;
+  if (parsed.scope && typeof parsed.scope === "object") {
+    const rawWsId = typeof parsed.scope.workspaceId === "string" && parsed.scope.workspaceId
+      ? sanitizeText(parsed.scope.workspaceId, 128)
+      : null;
+    const rawProjId = rawWsId && typeof parsed.scope.projectId === "string" && parsed.scope.projectId
+      ? sanitizeText(parsed.scope.projectId, 128)
+      : null;
+    nextScope = {
+      kind: rawProjId ? "project" : (rawWsId ? "workspace" : "global"),
+      workspaceId: rawWsId,
+      workspaceName: rawWsId && typeof parsed.scope.workspaceName === "string"
+        ? sanitizeText(parsed.scope.workspaceName, 160)
+        : null,
+      projectId: rawProjId,
+      projectName: rawProjId && typeof parsed.scope.projectName === "string"
+        ? sanitizeText(parsed.scope.projectName, 160)
+        : null,
+    };
+  }
+
+  const rawMode = parsed.composer?.mode ?? parsed.composerMode;
+  const composerMode = COMPOSER_MODES.includes(rawMode) ? rawMode : state.composer.mode;
+
+  const nextDrafts = { ...state.composer.draftsByContext };
+  const rawDrafts = parsed.composer?.draftsByContext ?? parsed.draftsByContext;
+  if (rawDrafts && typeof rawDrafts === "object") {
+    let count = 0;
+    for (const [rawKey, rawVal] of Object.entries(rawDrafts)) {
+      if (count >= MAX_SNAPSHOT_DRAFTS) break;
+      const key = sanitizeText(rawKey, 240);
+      if (!key || typeof rawVal !== "string") continue;
+      nextDrafts[key] = sanitizeText(rawVal, 4000);
+      count += 1;
+    }
+  }
+
+  const cameraSnapshots = {
+    ...state.data.cameraSnapshots,
+    ...sanitizeCameraSnapshots(parsed.cameraSnapshots),
+  };
+
+  return {
+    ...state,
+    activeDestination,
+    scope: nextScope,
+    selectedNodeId,
+    inspectorTab,
+    composer: {
+      ...state.composer,
+      mode: composerMode,
+      draftsByContext: nextDrafts,
+    },
+    data: {
+      ...state.data,
+      cameraSnapshots,
+    },
+  };
+}
+
+/**
+ * Persist/load/clear session snapshot in sessionStorage (cleared on logout).
+ */
+export function saveSessionSnapshot(state, storage = globalThis.sessionStorage) {
+  if (!storage || typeof storage.setItem !== "function") return false;
+  try {
+    storage.setItem(SESSION_SNAPSHOT_KEY, JSON.stringify(serializeSessionSnapshot(state)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadSessionSnapshot(storage = globalThis.sessionStorage) {
+  if (!storage || typeof storage.getItem !== "function") return null;
+  try {
+    const raw = storage.getItem(SESSION_SNAPSHOT_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSessionSnapshot(storage = globalThis.sessionStorage) {
+  if (!storage || typeof storage.removeItem !== "function") return false;
+  try {
+    storage.removeItem(SESSION_SNAPSHOT_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Load display & shell preferences from localStorage, preserving both
+ * `jarvis-v1-shell-prefs` and `jarvis-render-fps`.
+ */
+export function loadDisplayPrefs(storage = globalThis.localStorage) {
+  const defaults = {
+    language: "en",
+    sidebarPinned: true,
+    edgeReveal: true,
+    reducedMotion: false,
+    showCore: true,
+    renderFps: 30,
+    edgeOpacity: 0.45,
+    nodeScale: 1.0,
+    showEdges: true,
+    galaxyIdle: false,
+    showPendingSkills: false,
+    includeArchivedTasks: false,
+    voiceMuted: false,
+    voiceLanguage: "auto",
+  };
+  if (!storage || typeof storage.getItem !== "function") return defaults;
+  let parsed = {};
+  try {
+    const raw = storage.getItem(DISPLAY_PREFS_KEY);
+    if (raw) {
+      const candidate = JSON.parse(raw);
+      if (candidate && typeof candidate === "object") parsed = candidate;
+    }
+  } catch {
+    parsed = {};
+  }
+  let rawFps = null;
+  try {
+    rawFps = storage.getItem(RENDER_FPS_KEY);
+  } catch {
+    rawFps = null;
+  }
+  const fpsCandidate = rawFps !== null ? Number(rawFps) : Number(parsed.renderFps);
+  const voiceLang = parsed.voiceLanguage === "ar" || parsed.voiceLanguage === "en"
+    ? parsed.voiceLanguage
+    : "auto";
+  return {
+    language: parsed.language === "ar" ? "ar" : "en",
+    sidebarPinned: typeof parsed.sidebarPinned === "boolean" ? parsed.sidebarPinned : defaults.sidebarPinned,
+    edgeReveal: typeof parsed.edgeReveal === "boolean" ? parsed.edgeReveal : defaults.edgeReveal,
+    reducedMotion: typeof parsed.reducedMotion === "boolean" ? parsed.reducedMotion : defaults.reducedMotion,
+    showCore: typeof parsed.showCore === "boolean" ? parsed.showCore : defaults.showCore,
+    renderFps: fpsCandidate === 60 ? 60 : 30,
+    edgeOpacity: clampNumber(parsed.edgeOpacity, 0, 1, defaults.edgeOpacity),
+    nodeScale: clampNumber(parsed.nodeScale, 0.5, 2.0, defaults.nodeScale),
+    showEdges: typeof parsed.showEdges === "boolean" ? parsed.showEdges : defaults.showEdges,
+    galaxyIdle: typeof parsed.galaxyIdle === "boolean" ? parsed.galaxyIdle : defaults.galaxyIdle,
+    showPendingSkills: typeof parsed.showPendingSkills === "boolean" ? parsed.showPendingSkills : defaults.showPendingSkills,
+    includeArchivedTasks: typeof parsed.includeArchivedTasks === "boolean" ? parsed.includeArchivedTasks : defaults.includeArchivedTasks,
+    voiceMuted: typeof parsed.voiceMuted === "boolean" ? parsed.voiceMuted : defaults.voiceMuted,
+    voiceLanguage: voiceLang,
+  };
+}
+
+/**
+ * Save display & shell preferences to localStorage, preserving both
+ * `jarvis-v1-shell-prefs` and `jarvis-render-fps`.
+ */
+export function saveDisplayPrefs(state, storage = globalThis.localStorage) {
+  if (!storage || typeof storage.setItem !== "function") return false;
+  const renderFps = state?.ui?.renderFps === 60 ? 60 : 30;
+  const payload = {
+    language: state?.language === "ar" ? "ar" : "en",
+    sidebarPinned: Boolean(state?.shell?.sidebarPinned),
+    edgeReveal: Boolean(state?.shell?.edgeReveal),
+    reducedMotion: Boolean(state?.shell?.reducedMotion),
+    showCore: Boolean(state?.shell?.showCore),
+    renderFps,
+    edgeOpacity: clampNumber(state?.ui?.edgeOpacity, 0, 1, 0.45),
+    nodeScale: clampNumber(state?.ui?.nodeScale, 0.5, 2.0, 1.0),
+    showEdges: state?.ui?.showEdges !== false,
+    galaxyIdle: Boolean(state?.ui?.galaxyIdle),
+    showPendingSkills: Boolean(state?.ui?.showPendingSkills),
+    includeArchivedTasks: Boolean(state?.ui?.includeArchivedTasks),
+    voiceMuted: Boolean(state?.ui?.voiceMuted),
+    voiceLanguage: state?.ui?.voiceLanguage === "ar" || state?.ui?.voiceLanguage === "en"
+      ? state.ui.voiceLanguage
+      : "auto",
+  };
+  try {
+    storage.setItem(DISPLAY_PREFS_KEY, JSON.stringify(payload));
+    storage.setItem(RENDER_FPS_KEY, String(renderFps));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -466,8 +1144,8 @@ export function getComposerPlaceholder(state) {
 /**
  * Select a workspace scope by ID (or clear back to Global when null/"").
  * Rejects unknown workspace IDs when workspaces have been loaded.
- * Clears project, repository, and workflow selections from the old workspace
- * while preserving drafts under their originating context keys.
+ * Clears project, repository, workflow, and workspace-scoped records from the
+ * old workspace while preserving drafts under their originating context keys.
  */
 export function setWorkspaceScope(state, workspaceId) {
   if (!workspaceId) {
@@ -483,20 +1161,12 @@ export function setWorkspaceScope(state, workspaceId) {
       selectedNodeId: null,
       activeWorkflowId: null,
       activeJobId: null,
+      messages: [],
       composer: {
         ...state.composer,
         attachedContextNodeIds: [],
       },
-      data: {
-        ...state.data,
-        projects: [],
-        repositories: [],
-        workflows: [],
-        engineeringJobs: [],
-        activeJobArtifacts: [],
-        tasks: [],
-        memoryCandidates: [],
-      },
+      data: createEmptyWorkspaceData(state.data),
     };
   }
   const match = state.data.workspaces.find((ws) => ws && ws.id === workspaceId);
@@ -514,21 +1184,11 @@ export function setWorkspaceScope(state, workspaceId) {
     selectedNodeId: changed ? null : state.selectedNodeId,
     activeWorkflowId: changed ? null : state.activeWorkflowId,
     activeJobId: changed ? null : state.activeJobId,
+    messages: changed ? [] : state.messages,
     composer: changed
       ? { ...state.composer, attachedContextNodeIds: [] }
       : state.composer,
-    data: changed
-      ? {
-          ...state.data,
-          projects: [],
-          repositories: [],
-          workflows: [],
-          engineeringJobs: [],
-          activeJobArtifacts: [],
-          tasks: [],
-          memoryCandidates: [],
-        }
-      : state.data,
+    data: changed ? createEmptyWorkspaceData(state.data) : state.data,
   };
 }
 
@@ -617,12 +1277,14 @@ export function toggleContextNode(state, nodeId) {
 
 /**
  * Build real Galaxy nodes and edges from loaded API records (no synthetic placeholders).
- * Project scope filters nodes to the active project and its linked records.
+ * Strictly denies cross-workspace data when a workspace scope is active, and links
+ * workspaces to projects in both Global and Project-focused scopes.
  */
 export function buildGalaxyGraph(state) {
   const nodes = [];
   const edges = [];
   const nodeIds = new Set();
+  const edgeIds = new Set();
 
   const addNode = (node) => {
     if (!node || !node.id || nodeIds.has(node.id)) return;
@@ -635,16 +1297,30 @@ export function buildGalaxyGraph(state) {
   };
   const addEdge = (from, to, kind) => {
     if (!nodeIds.has(from) || !nodeIds.has(to) || from === to) return;
-    edges.push({ id: `${from}->${to}:${kind}`, from, to, kind });
+    const id = `${from}->${to}:${kind}`;
+    if (edgeIds.has(id)) return;
+    edgeIds.add(id);
+    edges.push({ id, from, to, kind });
   };
 
-  const activeWsId = state.scope.workspaceId;
-  const activeProjId = state.scope.kind === "project" ? state.scope.projectId : null;
+  const data = state.data || {};
+  const activeWsId = state.scope?.workspaceId || null;
+  const activeProjId = state.scope?.kind === "project" ? state.scope.projectId : null;
+  const projects = Array.isArray(data.projects) ? data.projects : [];
   const activeProject = activeProjId
-    ? state.data.projects.find((p) => p && p.id === activeProjId) || null
+    ? projects.find((p) => p && p.id === activeProjId) || null
     : null;
 
-  for (const ws of state.data.workspaces) {
+  const isForeignWorkspace = (record) => (
+    Boolean(activeWsId && record?.workspace_id && record.workspace_id !== activeWsId)
+  );
+  const ownerWsId = (record) => record?.workspace_id || activeWsId || null;
+  const isForeignProject = (record) => (
+    Boolean(activeProjId && record?.project_id && record.project_id !== activeProjId)
+  );
+
+  // Workspaces
+  for (const ws of (Array.isArray(data.workspaces) ? data.workspaces : [])) {
     if (!ws || typeof ws.id !== "string") continue;
     if (activeWsId && ws.id !== activeWsId) continue;
     addNode({
@@ -657,8 +1333,10 @@ export function buildGalaxyGraph(state) {
     });
   }
 
-  for (const proj of state.data.projects) {
+  // Projects (link workspace -> project in both Global and Project-focused scopes)
+  for (const proj of projects) {
     if (!proj || typeof proj.id !== "string") continue;
+    if (isForeignWorkspace(proj)) continue;
     if (activeProjId && proj.id !== activeProjId) continue;
     addNode({
       id: `proj:${proj.id}`,
@@ -667,13 +1345,17 @@ export function buildGalaxyGraph(state) {
       label: proj.name || proj.title || "Project",
       subtitle: proj.status || "project",
       destination: "projects",
+      workspaceId: proj.workspace_id || activeWsId || null,
       repositoryId: proj.repository_id || null,
     });
-    if (activeWsId) addEdge(`ws:${activeWsId}`, `proj:${proj.id}`, "contains");
+    const wsId = ownerWsId(proj);
+    if (wsId) addEdge(`ws:${wsId}`, `proj:${proj.id}`, "contains");
   }
 
-  for (const repo of state.data.repositories) {
+  // Repositories
+  for (const repo of (Array.isArray(data.repositories) ? data.repositories : [])) {
     if (!repo || typeof repo.id !== "string") continue;
+    if (isForeignWorkspace(repo)) continue;
     if (activeProject && activeProject.repository_id && repo.id !== activeProject.repository_id) {
       continue;
     }
@@ -683,20 +1365,24 @@ export function buildGalaxyGraph(state) {
       rawId: repo.id,
       category: "repository",
       label: repoLabel,
-      subtitle: repo.state || repo.status || "repository",
+      subtitle: repo.state || repo.status || repo.index_status || "repository",
       destination: "knowledge",
+      workspaceId: ownerWsId(repo),
     });
-    if (activeWsId) addEdge(`ws:${activeWsId}`, `repo:${repo.id}`, "owns");
-    for (const proj of state.data.projects) {
-      if (proj && proj.repository_id === repo.id) {
+    const wsId = ownerWsId(repo);
+    if (wsId) addEdge(`ws:${wsId}`, `repo:${repo.id}`, "owns");
+    for (const proj of projects) {
+      if (proj && !isForeignWorkspace(proj) && proj.repository_id === repo.id) {
         addEdge(`proj:${proj.id}`, `repo:${repo.id}`, "targets");
       }
     }
   }
 
-  for (const wf of state.data.workflows) {
+  // Workflows
+  for (const wf of (Array.isArray(data.workflows) ? data.workflows : [])) {
     if (!wf || typeof wf.id !== "string") continue;
-    if (activeProjId && wf.project_id && wf.project_id !== activeProjId) continue;
+    if (isForeignWorkspace(wf)) continue;
+    if (isForeignProject(wf)) continue;
     addNode({
       id: `wf:${wf.id}`,
       rawId: wf.id,
@@ -706,12 +1392,58 @@ export function buildGalaxyGraph(state) {
       destination: "automations",
       hasPendingApproval: Boolean(findPendingWorkflowStep(wf)),
     });
-    if (activeWsId) addEdge(`ws:${activeWsId}`, `wf:${wf.id}`, "runs");
-    if (activeProject) addEdge(`proj:${activeProject.id}`, `wf:${wf.id}`, "automates");
+    const wsId = ownerWsId(wf);
+    if (wsId) addEdge(`ws:${wsId}`, `wf:${wf.id}`, "runs");
+    if (wf.project_id) addEdge(`proj:${wf.project_id}`, `wf:${wf.id}`, "automates");
+    else if (activeProject) addEdge(`proj:${activeProject.id}`, `wf:${wf.id}`, "automates");
   }
 
-  for (const cand of state.data.memoryCandidates) {
+  // Engineering jobs
+  for (const job of (Array.isArray(data.engineeringJobs) ? data.engineeringJobs : [])) {
+    if (!job || typeof job.id !== "string") continue;
+    if (isForeignWorkspace(job)) continue;
+    if (isForeignProject(job)) continue;
+    addNode({
+      id: `job:${job.id}`,
+      rawId: job.id,
+      category: "job",
+      label: job.objective || "Engineering job",
+      subtitle: job.state || "pending",
+      destination: "automations",
+      hasPendingApproval: job.state === "plan_ready" && SHA256_HEX_RE.test(job.plan_sha256 || ""),
+    });
+    const wsId = ownerWsId(job);
+    if (wsId) addEdge(`ws:${wsId}`, `job:${job.id}`, "runs");
+    if (job.project_id) addEdge(`proj:${job.project_id}`, `job:${job.id}`, "targets");
+    else if (activeProject) addEdge(`proj:${activeProject.id}`, `job:${job.id}`, "targets");
+    if (job.repository_id) addEdge(`repo:${job.repository_id}`, `job:${job.id}`, "targets");
+  }
+
+  // Orchestration tasks (permission-gated: omit if tasksDenied403)
+  if (data.permissions?.tasksDenied403 !== true) {
+    for (const task of (Array.isArray(data.tasks) ? data.tasks : [])) {
+      if (!task || typeof task.id !== "string") continue;
+      if (isForeignWorkspace(task)) continue;
+      if (isForeignProject(task)) continue;
+      addNode({
+        id: `task:${task.id}`,
+        rawId: task.id,
+        category: "task",
+        label: task.goal || task.title || task.goal_preview || "Task",
+        subtitle: task.display_status || task.state || "draft",
+        destination: "projects",
+      });
+      const wsId = ownerWsId(task);
+      if (wsId) addEdge(`ws:${wsId}`, `task:${task.id}`, "tracks");
+      if (task.project_id) addEdge(`proj:${task.project_id}`, `task:${task.id}`, "tracks");
+      else if (activeProject) addEdge(`proj:${activeProject.id}`, `task:${task.id}`, "tracks");
+    }
+  }
+
+  // Memory candidates
+  for (const cand of (Array.isArray(data.memoryCandidates) ? data.memoryCandidates : [])) {
     if (!cand || typeof cand.id !== "string") continue;
+    if (isForeignWorkspace(cand)) continue;
     addNode({
       id: `mem:${cand.id}`,
       rawId: cand.id,
@@ -719,12 +1451,41 @@ export function buildGalaxyGraph(state) {
       label: cand.content || "Memory candidate",
       subtitle: cand.state || cand.status || "pending",
       destination: "knowledge",
+      hasPendingApproval: cand.state === "pending" || cand.status === "pending",
     });
-    if (activeWsId) addEdge(`ws:${activeWsId}`, `mem:${cand.id}`, "remembers");
+    const wsId = ownerWsId(cand);
+    if (wsId) addEdge(`ws:${wsId}`, `mem:${cand.id}`, "remembers");
   }
 
-  for (const skill of state.data.skills) {
+  // M12-D Analysis reports
+  for (const rep of (Array.isArray(data.m12dReports) ? data.m12dReports : [])) {
+    if (!rep) continue;
+    const repId = String(rep.id || rep.report_id || "");
+    if (!repId) continue;
+    if (isForeignWorkspace(rep)) continue;
+    if (isForeignProject(rep)) continue;
+    addNode({
+      id: `rep:${repId}`,
+      rawId: repId,
+      category: "report",
+      label: rep.title || rep.summary || rep.kind || "Analysis report",
+      subtitle: rep.kind || rep.report_kind || "report",
+      destination: "knowledge",
+    });
+    const wsId = ownerWsId(rep);
+    if (wsId) addEdge(`ws:${wsId}`, `rep:${repId}`, "reports");
+    if (rep.project_id) addEdge(`proj:${rep.project_id}`, `rep:${repId}`, "reports");
+    else if (activeProject) addEdge(`proj:${activeProject.id}`, `rep:${repId}`, "reports");
+    if (rep.repository_id) addEdge(`repo:${rep.repository_id}`, `rep:${repId}`, "reports");
+  }
+
+  // Skills (hide explicitly pending skills unless opted in)
+  const showPendingSkills = Boolean(state.ui?.showPendingSkills);
+  for (const skill of (Array.isArray(data.skills) ? data.skills : [])) {
     if (!skill) continue;
+    if (isForeignWorkspace(skill)) continue;
+    const skillState = String(skill.state || skill.status || "").toLowerCase();
+    if (!showPendingSkills && skillState === "pending") continue;
     const skillId = String(skill.id || skill.name || "");
     if (!skillId) continue;
     addNode({
@@ -732,10 +1493,34 @@ export function buildGalaxyGraph(state) {
       rawId: skillId,
       category: "skill",
       label: skill.name || skill.title || skillId,
-      subtitle: skill.kind || "skill",
+      subtitle: skill.state || skill.status || skill.kind || "skill",
       destination: "tools",
+      hasPendingApproval: skillState === "pending",
     });
-    if (activeWsId) addEdge(`ws:${activeWsId}`, `skill:${skillId}`, "equips");
+    const wsId = ownerWsId(skill);
+    if (wsId) addEdge(`ws:${wsId}`, `skill:${skillId}`, "equips");
+  }
+
+  // Saved conversations
+  const savedConversations = Array.isArray(data.conversationMemory?.conversations)
+    ? data.conversationMemory.conversations
+    : [];
+  for (const conv of savedConversations) {
+    if (!conv || typeof conv.id !== "string") continue;
+    if (isForeignWorkspace(conv)) continue;
+    if (isForeignProject(conv)) continue;
+    addNode({
+      id: `conv:${conv.id}`,
+      rawId: conv.id,
+      category: "conversation",
+      label: conv.title || conv.preview || "Saved conversation",
+      subtitle: conv.updated_at || conv.created_at || "conversation",
+      destination: "conversations",
+    });
+    const wsId = ownerWsId(conv);
+    if (wsId) addEdge(`ws:${wsId}`, `conv:${conv.id}`, "remembers");
+    if (conv.project_id) addEdge(`proj:${conv.project_id}`, `conv:${conv.id}`, "discusses");
+    else if (activeProject) addEdge(`proj:${activeProject.id}`, `conv:${conv.id}`, "discusses");
   }
 
   return { nodes, edges };
@@ -1025,6 +1810,72 @@ export function buildEngineeringAuthorizationPayload({ job, confirmed, triggerSo
 }
 
 /**
+ * FAIL-CLOSED memory candidate decision payload builder.
+ * Requires explicit UI click, confirmed === true, valid 64-hex content_sha256
+ * and evidence_sha256, non-empty workspaceId, and integer revision.
+ * Voice triggers are ALWAYS blocked.
+ */
+export function buildMemoryCandidateDecisionPayload(candidate, decision, opts = {}) {
+  const {
+    triggerSource,
+    confirmed,
+    workspaceId,
+    revision,
+    content_sha256: optContentSha,
+    evidence_sha256: optEvidenceSha,
+  } = opts && typeof opts === "object" ? opts : {};
+
+  if (triggerSource === "voice") {
+    return { ok: false, error: "voice_approval_forbidden" };
+  }
+  if (triggerSource !== "ui_click") {
+    return { ok: false, error: "explicit_click_required" };
+  }
+  if (confirmed !== true) {
+    return { ok: false, error: "approval_confirmation_required" };
+  }
+  if (decision !== "approve" && decision !== "reject") {
+    return { ok: false, error: "invalid_request" };
+  }
+  if (!candidate || typeof candidate !== "object" || typeof candidate.id !== "string" || !candidate.id.trim()) {
+    return { ok: false, error: "candidate_unavailable" };
+  }
+  const expectedWorkspaceId = typeof workspaceId === "string" && workspaceId.trim()
+    ? workspaceId.trim()
+    : (typeof candidate.workspace_id === "string" && candidate.workspace_id.trim()
+      ? candidate.workspace_id.trim()
+      : "");
+  if (!expectedWorkspaceId) {
+    return { ok: false, error: "workspace_selection_required" };
+  }
+  const expectedRevision = Number.isInteger(revision)
+    ? revision
+    : (Number.isInteger(candidate.revision) ? candidate.revision : null);
+  if (expectedRevision === null) {
+    return { ok: false, error: "explicit_review_required" };
+  }
+  const contentSha = typeof optContentSha === "string" ? optContentSha : candidate.content_sha256;
+  const evidenceSha = typeof optEvidenceSha === "string" ? optEvidenceSha : candidate.evidence_sha256;
+  if (typeof contentSha !== "string" || !SHA256_HEX_RE.test(contentSha)) {
+    return { ok: false, error: "approval_digest_invalid" };
+  }
+  if (typeof evidenceSha !== "string" || !SHA256_HEX_RE.test(evidenceSha)) {
+    return { ok: false, error: "approval_digest_invalid" };
+  }
+  return {
+    ok: true,
+    url: `/api/v1/memory-candidates/${encodeURIComponent(candidate.id.trim())}/${decision}`,
+    body: {
+      expected_workspace_id: expectedWorkspaceId,
+      expected_revision: expectedRevision,
+      content_sha256: contentSha,
+      evidence_sha256: evidenceSha,
+      confirmed_snapshot: true,
+    },
+  };
+}
+
+/**
  * Aggregate pending human approvals across workflows, engineering jobs, and memory candidates.
  */
 export function pendingApprovals(state) {
@@ -1055,7 +1906,9 @@ export function pendingApprovals(state) {
         kind: "memory_candidate",
         candidateId: cand.id,
         goal: sanitizeText(cand.content, 300),
-        sha256: typeof cand.snapshot_sha256 === "string" ? cand.snapshot_sha256 : "",
+        sha256: typeof cand.snapshot_sha256 === "string"
+          ? cand.snapshot_sha256
+          : (typeof cand.content_sha256 === "string" ? cand.content_sha256 : ""),
         requiresExplicitClick: true,
         voiceAllowed: false,
       };

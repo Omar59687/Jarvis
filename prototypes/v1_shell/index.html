@@ -121,14 +121,89 @@
             <div class="bar-leading">
               <h1 class="stage-title" data-i18n="dest_galaxy">Galaxy</h1>
               <span id="scope-chip" class="scope-chip" data-i18n="globalScope">Global · All projects</span>
+
+              <div class="explore-combobox-wrap">
+                <label class="sr-only" for="explore-combobox">Explore galaxy nodes</label>
+                <svg class="icon search-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12z M15 15l5 5"></path></svg>
+                <input
+                  id="explore-combobox"
+                  class="explore-combobox-input"
+                  type="search"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-controls="explore-suggestions"
+                  aria-expanded="false"
+                  aria-haspopup="listbox"
+                  autocomplete="off"
+                  spellcheck="false"
+                  maxlength="120"
+                  placeholder="Jump to node…"
+                  dir="auto"
+                >
+                <ul id="explore-suggestions" class="explore-suggestions" role="listbox" aria-label="Node suggestions" hidden></ul>
+              </div>
+
+              <button id="btn-browse-nodes" class="quiet-btn glass-pill small-btn" type="button" aria-haspopup="dialog" aria-controls="browse-nodes-dialog">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16 M4 12h16 M4 18h10"></path></svg>
+                <span data-i18n="browseNodes">Browse</span>
+              </button>
             </div>
+
             <div class="camera-controls" role="group" aria-label="Galaxy camera controls">
               <button id="cam-zoom-out" type="button" aria-label="Zoom out" title="Zoom out">−</button>
               <button id="cam-reset" type="button" data-i18n="resetView">Reset view</button>
               <button id="cam-zoom-in" type="button" aria-label="Zoom in" title="Zoom in">+</button>
             </div>
+
             <div class="bar-trailing">
-              <button id="galaxy-refresh" class="quiet-btn glass-pill" type="button" data-i18n="refresh">Refresh</button>
+              <span id="galaxy-render-badge" class="render-badge" role="status" aria-live="polite" data-idle="true">30 FPS · Idle</span>
+              <div class="display-popover-anchor">
+                <button id="btn-display-popover" class="quiet-btn glass-pill small-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="display-popover">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10 M18 7h2 M14 5v4 M4 17h4 M12 17h8 M8 15v4"></path></svg>
+                  <span data-i18n="display">Display</span>
+                </button>
+                <div id="display-popover" class="display-popover" role="dialog" aria-label="Galaxy display settings" hidden>
+                  <header class="popover-header">
+                    <h2 data-i18n="display">Display</h2>
+                    <button id="btn-display-popover-close" class="quiet-btn icon-only" type="button" aria-label="Close display settings">×</button>
+                  </header>
+
+                  <div class="popover-section">
+                    <span class="popover-label" data-i18n="frameRateCap">Frame rate cap</span>
+                    <div class="fps-toggle-group" role="group" aria-label="Galaxy frame rate cap">
+                      <button id="display-fps-30" class="quiet-btn small-btn" type="button" aria-pressed="false">30 FPS</button>
+                      <button id="display-fps-60" class="quiet-btn small-btn" type="button" aria-pressed="true">60 FPS</button>
+                    </div>
+                  </div>
+
+                  <label class="setting-row popover-row">
+                    <span data-i18n="settingsReducedMotion">Reduce motion</span>
+                    <input id="display-reduced-motion" type="checkbox">
+                  </label>
+
+                  <label class="setting-row popover-row">
+                    <span data-i18n="showEdges">Show edges</span>
+                    <input id="display-show-edges" type="checkbox" checked>
+                  </label>
+
+                  <label class="popover-range-row" for="display-node-scale">
+                    <span data-i18n="nodeScale">Node scale</span>
+                    <input id="display-node-scale" type="range" min="0.6" max="1.6" step="0.1" value="1">
+                    <span id="display-node-scale-val" class="range-val">1.0×</span>
+                  </label>
+
+                  <label class="setting-row popover-row">
+                    <span data-i18n="settingsShowCore">Show Jarvis Core presence</span>
+                    <input id="display-show-core" type="checkbox" checked>
+                  </label>
+
+                  <div class="popover-footer">
+                    <span class="muted small-copy" data-i18n="rendererStatus">Renderer</span>
+                    <span id="display-render-status" class="render-status-text">30 FPS · Idle</span>
+                  </div>
+                </div>
+              </div>
+              <button id="galaxy-refresh" class="quiet-btn glass-pill small-btn" type="button" data-i18n="refresh">Refresh</button>
             </div>
           </div>
 
@@ -207,11 +282,27 @@
           <header class="page-header">
             <div>
               <h1 data-i18n="dest_conversations">Conversations</h1>
-              <p class="muted" id="conv-scope-subtitle" data-i18n="globalScope">Global · All projects</p>
+              <p class="muted small-copy" id="conv-scope-subtitle" data-i18n="globalScope">Global · All projects</p>
+            </div>
+            <div class="header-actions">
+              <button id="btn-refresh-conversations" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
             </div>
           </header>
-          <div id="conversation-log" class="conversation-log" role="log" aria-live="polite" aria-relevant="additions text">
-            <p class="muted empty-hint" data-i18n="emptyConversation">Start a conversation or submit a workflow goal below. Plans, scopes, approvals, and diffs appear inline.</p>
+
+          <div id="conversation-memory-summary" class="summary-strip" aria-label="Conversation memory summary"></div>
+
+          <div class="split-layout conversations-layout">
+            <aside class="side-panel" aria-label="Conversation history">
+              <h2 class="section-heading" data-i18n="conversationHistory">History</h2>
+              <div id="conversation-history-list" class="card-list compact-list"></div>
+            </aside>
+
+            <div class="main-panel">
+              <div id="chat-log" class="conversation-log" role="log" aria-live="polite" aria-relevant="additions text">
+                <p class="muted empty-hint" data-i18n="emptyConversation">Start a conversation or submit a workflow goal below. Plans, scopes, approvals, and diffs appear inline.</p>
+              </div>
+              <div id="conversation-log" class="conversation-log" aria-label="Legacy conversation log"></div>
+            </div>
           </div>
         </div>
       </section>
@@ -221,11 +312,50 @@
         <div class="reading-container">
           <header class="page-header">
             <h1 data-i18n="dest_projects">Projects</h1>
-            <button id="projects-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
+            <div class="header-actions">
+              <button id="btn-new-project" class="action-btn small-btn" type="button" aria-expanded="false" aria-controls="project-create-form" data-i18n="newProject">New project</button>
+              <button id="projects-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
+            </div>
           </header>
-          <div id="projects-list" class="card-grid"></div>
-          <h2 class="section-heading">Tasks</h2>
-          <div id="tasks-list" class="card-list"></div>
+
+          <form id="project-create-form" class="record-card collapsible-form" aria-label="Create project" hidden>
+            <h2 class="card-title" data-i18n="createProjectTitle">Create project</h2>
+            <label class="form-field" for="project-create-name">
+              <span data-i18n="projectNameLabel">Project name</span>
+              <input id="project-create-name" name="name" type="text" maxlength="120" required autocomplete="off" dir="auto">
+            </label>
+            <label class="form-field" for="project-create-desc">
+              <span data-i18n="projectDescLabel">Description</span>
+              <textarea id="project-create-desc" name="description" rows="2" maxlength="500" dir="auto"></textarea>
+            </label>
+            <div class="card-actions">
+              <button class="action-btn small-btn" type="submit" data-i18n="create">Create</button>
+              <button id="project-create-cancel" class="quiet-btn small-btn" type="button" data-i18n="cancelRun">Cancel</button>
+            </div>
+          </form>
+
+          <div class="split-layout">
+            <div class="main-panel">
+              <div id="projects-list" class="card-grid"></div>
+            </div>
+            <aside id="project-detail-panel" class="detail-panel" aria-label="Selected project details" hidden></aside>
+          </div>
+
+          <div class="section-toolbar">
+            <h2 class="section-heading" data-i18n="tasksHeading">Tasks</h2>
+            <label class="toggle-inline">
+              <input id="toggle-archived-tasks" type="checkbox">
+              <span data-i18n="showArchived">Show archived</span>
+            </label>
+          </div>
+          <p id="tasks-permission-note" class="permission-note small-copy" hidden></p>
+
+          <div class="split-layout">
+            <div class="main-panel">
+              <div id="tasks-list" class="card-list"></div>
+            </div>
+            <aside id="task-detail-panel" class="detail-panel" aria-label="Selected task details" hidden></aside>
+          </div>
         </div>
       </section>
 
@@ -236,10 +366,45 @@
             <h1 data-i18n="dest_automations">Automations</h1>
             <button id="automations-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
           </header>
-          <div id="workflows-list" class="card-list"></div>
+
+          <div id="automations-gates-banner" class="warning-banner gates-banner small-copy" role="status" hidden></div>
+
+          <h2 class="section-heading" data-i18n="workflowsHeading">Workflows</h2>
+          <div class="split-layout">
+            <div class="main-panel">
+              <div id="workflows-list" class="card-list"></div>
+            </div>
+            <aside id="workflow-detail-panel" class="detail-panel" aria-label="Selected workflow details" hidden></aside>
+          </div>
+
           <h2 class="section-heading" data-i18n="patchDiffTitle">Patch &amp; Artifacts</h2>
           <div id="engineering-jobs-list" class="card-list"></div>
           <div id="diff-viewer" class="diff-viewer" hidden></div>
+
+          <h2 class="section-heading" data-i18n="proactivityHeading">Proactivity</h2>
+          <div id="proactivity-list" class="card-list"></div>
+
+          <div class="dual-column-grid">
+            <section aria-label="Personal tasks">
+              <h2 class="section-heading" data-i18n="personalTasksHeading">Personal tasks</h2>
+              <div id="personal-tasks-list" class="card-list"></div>
+            </section>
+            <section aria-label="Personal reminders">
+              <h2 class="section-heading" data-i18n="personalRemindersHeading">Reminders</h2>
+              <div id="personal-reminders-list" class="card-list"></div>
+            </section>
+          </div>
+
+          <div class="dual-column-grid">
+            <section aria-label="Coding proposals">
+              <h2 class="section-heading" data-i18n="codingProposalsHeading">Coding proposals</h2>
+              <div id="coding-proposals-list" class="card-list"></div>
+            </section>
+            <section aria-label="External agents">
+              <h2 class="section-heading" data-i18n="externalAgentsHeading">External agents</h2>
+              <div id="external-agents-list" class="card-list"></div>
+            </section>
+          </div>
         </div>
       </section>
 
@@ -250,10 +415,50 @@
             <h1 data-i18n="dest_knowledge">Knowledge</h1>
             <button id="knowledge-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
           </header>
+
+          <p id="knowledge-unavailable-note" class="permission-note small-copy" hidden></p>
+
           <h2 class="section-heading" data-i18n="cat_repository">Repositories</h2>
-          <div id="repositories-list" class="card-grid"></div>
-          <h2 class="section-heading" data-i18n="cat_memory">Memories</h2>
-          <div id="memories-list" class="card-list"></div>
+          <div class="split-layout">
+            <div class="main-panel">
+              <div id="repositories-list" class="card-grid"></div>
+            </div>
+            <aside id="repo-explorer-panel" class="detail-panel" aria-label="Repository explorer" hidden></aside>
+          </div>
+
+          <div class="section-toolbar">
+            <h2 class="section-heading" data-i18n="memoryCandidatesHeading">Memory candidates</h2>
+            <button id="btn-new-memory-candidate" class="action-btn small-btn" type="button" aria-expanded="false" aria-controls="memory-candidate-form" data-i18n="newMemoryCandidate">New candidate</button>
+          </div>
+
+          <form id="memory-candidate-form" class="record-card collapsible-form" aria-label="Propose memory candidate" hidden>
+            <h3 class="card-title" data-i18n="proposeMemoryTitle">Propose memory candidate</h3>
+            <label class="form-field" for="memory-candidate-content">
+              <span data-i18n="memoryContentLabel">Content</span>
+              <textarea id="memory-candidate-content" name="content" rows="3" maxlength="2000" required dir="auto"></textarea>
+            </label>
+            <div class="card-actions">
+              <button class="action-btn small-btn" type="submit" data-i18n="submit">Submit</button>
+              <button id="memory-candidate-cancel" class="quiet-btn small-btn" type="button" data-i18n="cancelRun">Cancel</button>
+            </div>
+          </form>
+
+          <div id="memory-candidates-list" class="card-list"></div>
+          <div id="memories-list" class="card-list" aria-label="Legacy memories list"></div>
+
+          <h2 class="section-heading" data-i18n="m12dReportsHeading">Analysis reports</h2>
+          <div id="m12d-reports-list" class="card-list"></div>
+
+          <div class="dual-column-grid">
+            <section aria-label="Website targets">
+              <h2 class="section-heading" data-i18n="websiteTargetsHeading">Website targets</h2>
+              <div id="website-targets-list" class="card-list"></div>
+            </section>
+            <section aria-label="GitHub integration status">
+              <h2 class="section-heading" data-i18n="githubStatusHeading">GitHub status</h2>
+              <div id="github-status-panel" class="record-card"></div>
+            </section>
+          </div>
         </div>
       </section>
 
@@ -262,9 +467,24 @@
         <div class="reading-container">
           <header class="page-header">
             <h1 data-i18n="dest_tools">Tools &amp; Skills</h1>
-            <button id="tools-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
+            <div class="header-actions">
+              <label class="toggle-inline">
+                <input id="toggle-pending-skills" type="checkbox">
+                <span data-i18n="showPendingSkills">Show pending</span>
+              </label>
+              <button id="tools-refresh" class="quiet-btn" type="button" data-i18n="refresh">Refresh</button>
+            </div>
           </header>
-          <div id="skills-list" class="card-grid"></div>
+
+          <div class="split-layout">
+            <div class="main-panel">
+              <div id="skills-list" class="card-grid"></div>
+            </div>
+            <aside id="skill-detail-panel" class="detail-panel" aria-label="Selected skill details" hidden></aside>
+          </div>
+
+          <h2 class="section-heading" data-i18n="toolsGatesHeading">Capability gates</h2>
+          <div id="tools-gates-panel" class="status-grid"></div>
         </div>
       </section>
 
@@ -293,12 +513,42 @@
               <span data-i18n="settingsShowCore">Show Jarvis Core presence</span>
               <input id="pref-show-core" type="checkbox" checked>
             </label>
+            <div class="setting-row">
+              <span data-i18n="frameRateCap">Galaxy frame rate cap</span>
+              <div class="fps-toggle-group" role="group" aria-label="Settings Galaxy frame rate cap">
+                <button id="settings-fps-30" class="quiet-btn small-btn" type="button" aria-pressed="false">30 FPS</button>
+                <button id="settings-fps-60" class="quiet-btn small-btn" type="button" aria-pressed="true">60 FPS</button>
+              </div>
+            </div>
           </div>
 
           <div class="settings-card">
             <h2 data-i18n="settingsSystemHeading">Local Intelligence &amp; Voice</h2>
-            <div id="intelligence-summary" class="status-grid"></div>
-            <div id="voice-summary" class="status-grid"></div>
+            <div id="settings-lifecycle-panel" class="status-grid"></div>
+            <div id="settings-intelligence-summary" class="status-grid"></div>
+            <div id="settings-voice-summary" class="status-grid"></div>
+            <div id="intelligence-summary" class="status-grid" aria-label="Legacy intelligence summary"></div>
+            <div id="voice-summary" class="status-grid" aria-label="Legacy voice summary"></div>
+          </div>
+
+          <div class="settings-card">
+            <h2 data-i18n="settingsGatesHeading">Capability Gates</h2>
+            <div id="settings-gates-list" class="card-list compact-list"></div>
+          </div>
+
+          <div class="settings-card">
+            <h2 data-i18n="settingsProactivityHeading">Proactivity Preferences</h2>
+            <form id="settings-proactivity-form" class="settings-form" aria-label="Proactivity preferences"></form>
+          </div>
+
+          <div class="settings-card">
+            <h2 data-i18n="settingsMemoryHeading">Memory Policy</h2>
+            <form id="settings-memory-form" class="settings-form" aria-label="Memory policy preferences"></form>
+          </div>
+
+          <div class="settings-card">
+            <h2 data-i18n="settingsPersonalHeading">Personal Assistant Preferences</h2>
+            <form id="settings-personal-form" class="settings-form" aria-label="Personal assistant preferences"></form>
           </div>
 
           <div class="settings-card">
@@ -312,7 +562,7 @@
       <!-- Shared Unified Composer Dock (persists across Galaxy & Conversations, accessible anywhere) -->
       <form id="composer-form" class="composer-dock" aria-label="Unified conversational composer">
         <div id="context-chips" class="context-chips" aria-label="Explicitly attached context"></div>
-        <textarea id="composer-input" rows="2" maxlength="4000" placeholder="Pair this browser to start talking to Jarvis…" aria-label="Message or workflow goal" dir="auto"></textarea>
+        <textarea id="composer-input" rows="2" maxlength="1000" placeholder="Pair this browser to start talking to Jarvis…" aria-label="Message or workflow goal" dir="auto"></textarea>
         <div class="composer-bar">
           <label class="sr-only" for="composer-mode">Mode</label>
           <select id="composer-mode" class="composer-mode" aria-label="Composer mode">
@@ -320,10 +570,33 @@
             <option value="evidence" data-i18n="mode_evidence">Knowledge (grounded)</option>
             <option value="workflow" data-i18n="mode_workflow">Workflow goal</option>
           </select>
+
+          <span id="composer-char-count" class="char-count" aria-live="polite">0 / 1000</span>
           <span id="composer-status" class="composer-status" role="status" aria-live="polite"></span>
-          <button id="voice-ptt-btn" class="round-btn" type="button" aria-label="Push to talk" aria-pressed="false" title="Push to talk (never approves actions)">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z M5 11a7 7 0 0 0 14 0 M12 18v3"></path></svg>
-          </button>
+
+          <div class="voice-controls" role="group" aria-label="Local voice controls">
+            <span id="voice-status-pill" class="voice-status-pill" role="status" aria-live="polite" data-state="stopped" title="Voice is for conversation and goals only — approvals require an explicit click.">Voice · Click-only approvals</span>
+
+            <label class="sr-only" for="voice-lang-select">Voice language</label>
+            <select id="voice-lang-select" class="voice-lang-select" aria-label="Voice language">
+              <option value="auto">Auto</option>
+              <option value="en">EN</option>
+              <option value="ar">AR</option>
+            </select>
+
+            <button id="btn-voice-mute" class="round-btn small-round" type="button" aria-label="Mute voice playback" aria-pressed="false" title="Mute voice playback">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9h4l5-4v14l-5-4H5z M18 9a4 4 0 0 1 0 6"></path></svg>
+            </button>
+
+            <button id="btn-voice-stop" class="round-btn small-round" type="button" aria-label="Stop voice playback" title="Stop voice playback">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v10H7z"></path></svg>
+            </button>
+
+            <button id="btn-voice-ptt" class="round-btn" type="button" aria-label="Push to talk" aria-pressed="false" title="Push to talk (conversation only — never approves actions)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z M5 11a7 7 0 0 0 14 0 M12 18v3"></path></svg>
+            </button>
+          </div>
+
           <button id="composer-send-btn" class="round-btn send-btn" type="submit" aria-label="Send">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4 M5 11l7-7 7 7"></path></svg>
           </button>
@@ -331,6 +604,25 @@
       </form>
     </main>
   </div>
+
+  <!-- Paginated Galaxy Node Browser Modal (12/page, keyboard accessible) -->
+  <dialog id="browse-nodes-dialog" class="modal-dialog wide-dialog" aria-labelledby="browse-nodes-title">
+    <header class="modal-header">
+      <h2 id="browse-nodes-title" data-i18n="browseNodesTitle">Browse Galaxy Nodes</h2>
+      <button id="browse-nodes-close" class="quiet-btn icon-only" type="button" aria-label="Close">×</button>
+    </header>
+    <div class="browse-controls">
+      <label class="sr-only" for="browse-nodes-search">Filter nodes</label>
+      <input id="browse-nodes-search" class="browse-search-input" type="search" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Filter nodes by name or category…" dir="auto">
+      <span id="browse-nodes-count" class="muted small-copy">0 nodes</span>
+    </div>
+    <ul id="browse-nodes-list" class="browse-list" role="listbox" aria-label="Paginated galaxy nodes"></ul>
+    <footer class="browse-pagination">
+      <button id="browse-nodes-prev" class="quiet-btn small-btn" type="button" disabled data-i18n="prevPage">Previous</button>
+      <span id="browse-nodes-page" class="muted small-copy">Page 1 / 1</span>
+      <button id="browse-nodes-next" class="quiet-btn small-btn" type="button" disabled data-i18n="nextPage">Next</button>
+    </footer>
+  </dialog>
 
   <!-- Browser Pairing Modal -->
   <dialog id="pair-dialog" class="modal-dialog" aria-labelledby="pair-dialog-title">

@@ -201,6 +201,10 @@ class M13V1IntegrationTests(unittest.TestCase):
             "/v1/v1-api.mjs": "application/javascript; charset=utf-8",
             "/v1/v1-app.mjs": "application/javascript; charset=utf-8",
             "/v1/galaxy-stage.mjs": "application/javascript; charset=utf-8",
+            "/v1/galaxy-webgl.mjs": "application/javascript; charset=utf-8",
+            "/v1/v1-voice.mjs": "application/javascript; charset=utf-8",
+            "/v1/v1-views.mjs": "application/javascript; charset=utf-8",
+            "/vendor/three.module.js": "text/javascript; charset=utf-8",
         }
         for path, expected_ct in expected_assets.items():
             status, raw, headers = self._request_raw(

@@ -466,6 +466,9 @@ STATIC_FILES = {
     "/v1/v1-api.mjs": (V1_ROOT / "v1-api.mjs", "application/javascript; charset=utf-8"),
     "/v1/v1-app.mjs": (V1_ROOT / "v1-app.mjs", "application/javascript; charset=utf-8"),
     "/v1/galaxy-stage.mjs": (V1_ROOT / "galaxy-stage.mjs", "application/javascript; charset=utf-8"),
+    "/v1/galaxy-webgl.mjs": (V1_ROOT / "galaxy-webgl.mjs", "application/javascript; charset=utf-8"),
+    "/v1/v1-voice.mjs": (V1_ROOT / "v1-voice.mjs", "application/javascript; charset=utf-8"),
+    "/v1/v1-views.mjs": (V1_ROOT / "v1-views.mjs", "application/javascript; charset=utf-8"),
 }
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",

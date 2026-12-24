@@ -8,9 +8,12 @@ import { fileURLToPath } from "node:url";
 import {
   DESTINATIONS,
   INSPECTOR_TABS,
+  LABELS,
+  MAX_MESSAGE_CHARS,
   buildApprovalCardModel,
   buildEngineeringAuthorizationPayload,
   buildGalaxyGraph,
+  buildMemoryCandidateDecisionPayload,
   buildWorkflowApprovalPayload,
   canCancelRun,
   createInitialState,
@@ -21,10 +24,12 @@ import {
   mapErrorMessage,
   parseUnifiedDiffLines,
   pendingApprovals,
+  restoreSessionSnapshot,
   safeSameOriginPath,
   sanitizeText,
   selectProjectByName,
   selectWorkspaceByName,
+  serializeSessionSnapshot,
   setDestination,
   setDraft,
   setInspectorTab,
@@ -35,7 +40,7 @@ import {
   toggleContextNode,
 } from "../prototypes/v1_shell/v1-state.mjs";
 import { createV1Api, JarvisApiError } from "../prototypes/v1_shell/v1-api.mjs";
-import { computeGalaxyLayout } from "../prototypes/v1_shell/galaxy-stage.mjs";
+import { computeGalaxyLayout, createGalaxyStage } from "../prototypes/v1_shell/galaxy-stage.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SHELL_DIR = path.resolve(__dirname, "..", "prototypes", "v1_shell");
@@ -584,4 +589,497 @@ test("extractApprovalPreviewLines builds sanitized concrete previews for all con
     goal: "User prefers\u0007 concise summaries",
   });
   assert.deepEqual(memLines, [{ label: "Content preview", value: "User prefers concise summaries" }]);
+});
+
+// ---- 9. Composer Limit, Memory Decisions, Session Snapshot & Stage Parity ----
+test("MAX_MESSAGE_CHARS matches #composer-input maxlength=1000 in index.html", () => {
+  assert.equal(MAX_MESSAGE_CHARS, 1000);
+  const html = fs.readFileSync(path.join(SHELL_DIR, "index.html"), "utf8");
+  const match = html.match(/<textarea\b[^>]*\bid="composer-input"[^>]*>/i);
+  assert.ok(match, "expected #composer-input textarea in index.html");
+  assert.match(match[0], /\bmaxlength="1000"/i, "#composer-input must enforce maxlength=1000");
+});
+
+test("buildMemoryCandidateDecisionPayload enforces click-only, snapshot digests, revision, and workspaceId", () => {
+  const validEvidenceSha = "c".repeat(64);
+  const candidate = {
+    id: "mem-cand-1",
+    workspace_id: "ws-alpha",
+    revision: 3,
+    content_sha256: VALID_SHA256,
+    evidence_sha256: validEvidenceSha,
+    state: "pending",
+  };
+
+  // Voice forbidden
+  assert.deepEqual(
+    buildMemoryCandidateDecisionPayload(candidate, "approve", {
+      triggerSource: "voice",
+      confirmed: true,
+    }),
+    { ok: false, error: "voice_approval_forbidden" },
+  );
+
+  // Non-click trigger forbidden
+  assert.deepEqual(
+    buildMemoryCandidateDecisionPayload(candidate, "approve", {
+      triggerSource: "auto",
+      confirmed: true,
+    }),
+    { ok: false, error: "explicit_click_required" },
+  );
+
+  // Unconfirmed click forbidden
+  assert.deepEqual(
+    buildMemoryCandidateDecisionPayload(candidate, "approve", {
+      triggerSource: "ui_click",
+      confirmed: false,
+    }),
+    { ok: false, error: "approval_confirmation_required" },
+  );
+
+  // Invalid decision rejected
+  assert.deepEqual(
+    buildMemoryCandidateDecisionPayload(candidate, "delete", {
+      triggerSource: "ui_click",
+      confirmed: true,
+    }),
+    { ok: false, error: "invalid_request" },
+  );
+
+  // Missing workspaceId rejected
+  assert.deepEqual(
+    buildMemoryCandidateDecisionPayload({ ...candidate, workspace_id: "" }, "approve", {
+      triggerSource: "ui_click",
+      confirmed: true,
+      workspaceId: "",
+    }),
+    { ok: false, error: "workspace_selection_required" },
+  );
+
+  // Non-integer revision rejected
+  assert.deepEqual(
+    buildMemoryCandidateDecisionPayload({ ...candidate, revision: "3" }, "approve", {
+      triggerSource: "ui_click",
+      confirmed: true,
+      revision: 1.5,
+    }),
+    { ok: false, error: "explicit_review_required" },
+  );
+
+  // Invalid content_sha256 rejected
+  assert.deepEqual(
+    buildMemoryCandidateDecisionPayload(candidate, "approve", {
+      triggerSource: "ui_click",
+      confirmed: true,
+      content_sha256: "short-hex",
+    }),
+    { ok: false, error: "approval_digest_invalid" },
+  );
+
+  // Invalid evidence_sha256 rejected
+  assert.deepEqual(
+    buildMemoryCandidateDecisionPayload(candidate, "reject", {
+      triggerSource: "ui_click",
+      confirmed: true,
+      evidence_sha256: "z".repeat(64),
+    }),
+    { ok: false, error: "approval_digest_invalid" },
+  );
+
+  // Valid approve click
+  const approved = buildMemoryCandidateDecisionPayload(candidate, "approve", {
+    triggerSource: "ui_click",
+    confirmed: true,
+  });
+  assert.equal(approved.ok, true);
+  assert.equal(approved.url, "/api/v1/memory-candidates/mem-cand-1/approve");
+  assert.deepEqual(approved.body, {
+    expected_workspace_id: "ws-alpha",
+    expected_revision: 3,
+    content_sha256: VALID_SHA256,
+    evidence_sha256: validEvidenceSha,
+    confirmed_snapshot: true,
+  });
+
+  // Valid reject click with explicit overrides
+  const rejected = buildMemoryCandidateDecisionPayload({ id: "mem cand/2" }, "reject", {
+    triggerSource: "ui_click",
+    confirmed: true,
+    workspaceId: "ws-beta",
+    revision: 0,
+    content_sha256: VALID_SHA256,
+    evidence_sha256: validEvidenceSha,
+  });
+  assert.equal(rejected.ok, true);
+  assert.equal(rejected.url, "/api/v1/memory-candidates/mem%20cand%2F2/reject");
+  assert.equal(rejected.body.expected_workspace_id, "ws-beta");
+  assert.equal(rejected.body.expected_revision, 0);
+  assert.equal(rejected.body.confirmed_snapshot, true);
+});
+
+test("v1-api: cancelEngineeringJob, decideMemoryCandidate guards, and synthesizeVoice blob/headers", async () => {
+  const calls = [];
+  const fakeBlob = new Blob([new Uint8Array([82, 73, 70, 70])], { type: "audio/wav" });
+  const mockFetch = async (url, init) => {
+    calls.push({ url, init });
+    if (url === "/api/v1/voice/synthesize") {
+      const respHeaders = new Map([
+        ["content-type", "audio/wav"],
+        ["X-Jarvis-Voice-Backend", "local-piper"],
+        ["X-Jarvis-Voice-Language", "ar"],
+      ]);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => respHeaders.get(k) ?? null },
+        blob: async () => fakeBlob,
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ ok: true }),
+    };
+  };
+
+  const api = createV1Api({
+    fetchImpl: mockFetch,
+    getCsrfToken: () => "csrf-abc",
+  });
+
+  // cancelEngineeringJob sends { confirmed: true }
+  await api.cancelEngineeringJob(VALID_JOB_ID);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `/api/v1/engineering/jobs/${VALID_JOB_ID}/cancel`);
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.headers["X-Jarvis-CSRF"], "csrf-abc");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { confirmed: true });
+
+  const validMemPayload = {
+    expected_workspace_id: "ws-alpha",
+    expected_revision: 2,
+    content_sha256: VALID_SHA256,
+    evidence_sha256: "d".repeat(64),
+    confirmed_snapshot: true,
+  };
+
+  // decideMemoryCandidate rejects voice before fetch
+  await assert.rejects(
+    () => api.decideMemoryCandidate("mem-1", "approve", { ...validMemPayload, triggerSource: "voice" }),
+    (err) => err instanceof JarvisApiError && err.code === "voice_approval_forbidden",
+  );
+  // decideMemoryCandidate rejects missing or non-ui_click triggerSource before fetch
+  await assert.rejects(
+    () => api.decideMemoryCandidate("mem-1", "approve", validMemPayload),
+    (err) => err instanceof JarvisApiError && err.code === "explicit_click_required",
+  );
+  await assert.rejects(
+    () => api.decideMemoryCandidate("mem-1", "approve", { ...validMemPayload, triggerSource: "auto" }),
+    (err) => err instanceof JarvisApiError && err.code === "explicit_click_required",
+  );
+  // decideMemoryCandidate rejects invalid snapshot before fetch
+  await assert.rejects(
+    () => api.decideMemoryCandidate("mem-1", "approve", { ...validMemPayload, triggerSource: "ui_click", content_sha256: "bad" }),
+    (err) => err instanceof JarvisApiError && err.code === "approval_digest_invalid",
+  );
+  await assert.rejects(
+    () => api.decideMemoryCandidate("mem-1", "approve", { ...validMemPayload, triggerSource: "ui_click", expected_revision: "2" }),
+    (err) => err instanceof JarvisApiError && err.code === "explicit_review_required",
+  );
+  await assert.rejects(
+    () => api.decideMemoryCandidate("mem-1", "approve", { ...validMemPayload, triggerSource: "ui_click", confirmed_snapshot: false }),
+    (err) => err instanceof JarvisApiError && err.code === "approval_confirmation_required",
+  );
+  await assert.rejects(
+    () => api.decideMemoryCandidate("mem-1", "approve", { ...validMemPayload, triggerSource: "ui_click", expected_workspace_id: "" }),
+    (err) => err instanceof JarvisApiError && err.code === "workspace_selection_required",
+  );
+  assert.equal(calls.length, 1, "rejected memory decisions must never call fetch");
+
+  // Valid decideMemoryCandidate posts clean payload (strips triggerSource)
+  await api.decideMemoryCandidate("mem-1", "approve", { ...validMemPayload, triggerSource: "ui_click" });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "/api/v1/memory-candidates/mem-1/approve");
+  assert.equal(calls[1].init.headers["X-Jarvis-CSRF"], "csrf-abc");
+  assert.deepEqual(JSON.parse(calls[1].init.body), validMemPayload);
+
+  // synthesizeVoice returns blob + voice headers
+  const tts = await api.synthesizeVoice({ text: "مرحبا", language: "ar" });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url, "/api/v1/voice/synthesize");
+  assert.equal(calls[2].init.headers["X-Jarvis-CSRF"], "csrf-abc");
+  assert.deepEqual(JSON.parse(calls[2].init.body), { text: "مرحبا", language: "ar" });
+  assert.equal(tts.blob, fakeBlob);
+  assert.equal(tts.backend, "local-piper");
+  assert.equal(tts.language, "ar");
+});
+
+test("serializeSessionSnapshot / restoreSessionSnapshot round-trips safe state and omits secrets/messages", () => {
+  const original = {
+    ...createInitialState(),
+    activeDestination: "automations",
+    scope: {
+      kind: "project",
+      workspaceId: "ws-alpha",
+      workspaceName: "Alpha Studio",
+      projectId: "proj-1",
+      projectName: "Jarvis Core",
+    },
+    selectedNodeId: "proj:proj-1",
+    inspectorTab: "relationships",
+    session: {
+      authenticated: true,
+      csrfToken: "super-secret-csrf-token",
+      model: "qwen3.5-4b",
+      provider: "local",
+      persistencePaused: false,
+    },
+    composer: {
+      ...createInitialState().composer,
+      mode: "workflow",
+      draftsByContext: {
+        "ws-alpha::proj-1::automations": "Keep this draft",
+        "global::all::galaxy": "Global draft",
+      },
+    },
+    messages: [{ role: "user", text: "Private conversation message" }],
+    data: {
+      ...createInitialState().data,
+      cameraSnapshots: {
+        "ws-alpha::all": { x: 12, y: -34, zoom: 1.5 },
+        "bad::cam": { x: Number.NaN, y: 0, zoom: 1 },
+      },
+    },
+  };
+
+  const snapshot = serializeSessionSnapshot(original);
+  const serialized = JSON.stringify(snapshot);
+  assert.doesNotMatch(serialized, /super-secret-csrf-token/);
+  assert.doesNotMatch(serialized, /csrfToken/i);
+  assert.doesNotMatch(serialized, /Private conversation message/);
+  assert.doesNotMatch(serialized, /"messages"/);
+  assert.doesNotMatch(serialized, /"session"/);
+  assert.doesNotMatch(serialized, /"secrets?"/i);
+
+  const restored = restoreSessionSnapshot(createInitialState(), serialized);
+  assert.equal(restored.activeDestination, "automations");
+  assert.deepEqual(restored.scope, original.scope);
+  assert.equal(restored.selectedNodeId, "proj:proj-1");
+  assert.equal(restored.inspectorTab, "relationships");
+  assert.equal(restored.composer.mode, "workflow");
+  assert.deepEqual(restored.composer.draftsByContext, original.composer.draftsByContext);
+  assert.deepEqual(restored.data.cameraSnapshots, { "ws-alpha::all": { x: 12, y: -34, zoom: 1.5 } });
+  assert.equal(restored.session.csrfToken, null);
+  assert.deepEqual(restored.messages, []);
+
+  // Malformed JSON fails safely without throwing
+  const base = createInitialState();
+  assert.equal(restoreSessionSnapshot(base, "{invalid-json"), base);
+});
+
+test("buildGalaxyGraph: Global workspace->project edges, tasksDenied403 gating, and cross-workspace isolation", () => {
+  const base = makePopulatedState();
+  const stateWithTasks = {
+    ...base,
+    scope: { kind: "global", workspaceId: null, workspaceName: null, projectId: null, projectName: null },
+    data: {
+      ...base.data,
+      tasks: [
+        { id: "task-1", workspace_id: "ws-alpha", project_id: "proj-1", goal: "Alpha task", state: "running" },
+        { id: "task-2", workspace_id: "ws-beta", project_id: "proj-2", goal: "Beta task", state: "draft" },
+      ],
+      workflows: [
+        ...base.data.workflows,
+        { id: "11111111111111111111111111111111", workspace_id: "ws-beta", goal: "Foreign WF", state: "running", steps: [] },
+      ],
+      memoryCandidates: [
+        { id: "mem-alpha", workspace_id: "ws-alpha", content: "Alpha memory", state: "pending" },
+        { id: "mem-beta", workspace_id: "ws-beta", content: "Beta memory", state: "pending" },
+      ],
+    },
+  };
+
+  // Global scope includes workspace->project edges and tasks when not denied
+  const globalGraph = buildGalaxyGraph(stateWithTasks);
+  assert.ok(globalGraph.edges.some((e) => e.from === "ws:ws-alpha" && e.to === "proj:proj-1" && e.kind === "contains"));
+  assert.ok(globalGraph.edges.some((e) => e.from === "ws:ws-beta" && e.to === "proj:proj-2" && e.kind === "contains"));
+  assert.ok(globalGraph.nodes.some((n) => n.id === "task:task-1"));
+  assert.ok(globalGraph.nodes.some((n) => n.id === "task:task-2"));
+
+  // Tasks omitted when permissions.tasksDenied403 === true
+  const deniedGraph = buildGalaxyGraph({
+    ...stateWithTasks,
+    data: {
+      ...stateWithTasks.data,
+      permissions: { tasksDenied403: true },
+    },
+  });
+  assert.equal(deniedGraph.nodes.some((n) => n.category === "task"), false);
+
+  // Workspace scope strictly excludes cross-workspace records
+  const alphaGraph = buildGalaxyGraph({
+    ...stateWithTasks,
+    scope: { kind: "workspace", workspaceId: "ws-alpha", workspaceName: "Alpha Studio", projectId: null, projectName: null },
+  });
+  assert.ok(alphaGraph.nodes.some((n) => n.id === "ws:ws-alpha"));
+  assert.equal(alphaGraph.nodes.some((n) => n.id === "ws:ws-beta"), false);
+  assert.equal(alphaGraph.nodes.some((n) => n.id === "proj:proj-2"), false);
+  assert.equal(alphaGraph.nodes.some((n) => n.id === "task:task-2"), false);
+  assert.equal(alphaGraph.nodes.some((n) => n.id === "wf:11111111111111111111111111111111"), false);
+  assert.equal(alphaGraph.nodes.some((n) => n.id === "mem:mem-beta"), false);
+  assert.ok(alphaGraph.nodes.some((n) => n.id === "task:task-1"));
+  assert.ok(alphaGraph.nodes.some((n) => n.id === "mem:mem-alpha"));
+});
+
+test("galaxy-stage SVG fallback exposes full stage control & metrics API", () => {
+  const makeMockEl = (tag) => ({
+    tag,
+    attrs: {},
+    children: [],
+    listeners: {},
+    textContent: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    append(...els) { this.children.push(...els); },
+    replaceChildren(...els) { this.children = [...els]; },
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+    removeEventListener(type) { delete this.listeners[type]; },
+    remove() {},
+  });
+
+  const prevDocument = globalThis.document;
+  globalThis.document = { createElementNS: (_ns, tag) => makeMockEl(tag) };
+  try {
+    const container = makeMockEl("div");
+    const stage = createGalaxyStage(container, { preferSvg: true, fpsCap: 30 });
+
+    for (const method of [
+      "pause",
+      "resume",
+      "setFrameRate",
+      "setDisplayOptions",
+      "getCameraState",
+      "setCameraState",
+      "getMetrics",
+      "dispose",
+    ]) {
+      assert.equal(typeof stage[method], "function", `missing stage method ${method}`);
+    }
+
+    stage.render({
+      nodes: [
+        { id: "ws:1", category: "workspace", label: "Alpha" },
+        { id: "proj:1", category: "project", label: "Core" },
+      ],
+      edges: [{ from: "ws:1", to: "proj:1", kind: "contains" }],
+      selectedNodeId: null,
+    });
+
+    assert.equal(stage.getMetrics().renderer, "svg");
+    assert.equal(stage.getMetrics().fpsCap, 30);
+    stage.setFrameRate(60);
+    assert.equal(stage.getMetrics().fpsCap, 60);
+    stage.setFrameRate(30);
+    assert.equal(stage.getMetrics().fpsCap, 30);
+
+    stage.pause();
+    assert.equal(stage.getMetrics().paused, true);
+    stage.resume();
+    assert.equal(stage.getMetrics().paused, false);
+
+    stage.setDisplayOptions({ nodeScale: 1.4, edgeOpacity: 0.3, showEdges: false, reducedMotion: true });
+    assert.equal(stage.getMetrics().nodeCount, 2);
+
+    stage.setCameraState({ x: 25, y: -15, zoom: 1.6 });
+    assert.deepEqual(stage.getCameraState(), { x: 25, y: -15, zoom: 1.6 });
+
+    stage.dispose();
+    assert.equal(stage.getMetrics().disposed, true);
+  } finally {
+    globalThis.document = prevDocument;
+  }
+});
+
+test("v1-voice.mjs passes node --check, security audit, and EN/AR language selection invariants", () => {
+  const voicePath = path.join(SHELL_DIR, "v1-voice.mjs");
+  execFileSync(process.execPath, ["--check", voicePath], { stdio: "pipe" });
+
+  const raw = fs.readFileSync(voicePath, "utf8");
+  const src = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+
+  // Security invariants
+  assert.doesNotMatch(src, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b|\bdocument\.write\b/);
+  assert.doesNotMatch(src, /\beval\s*\(|\bnew\s+Function\b/);
+  assert.doesNotMatch(src, /https?:\/\//i, "v1-voice.mjs must not contain external URLs");
+  assert.doesNotMatch(src, /approveWorkflowStep|authorizeEngineeringJob|decideMemoryCandidate/);
+
+  // Reuses tested /voice-ui-state.mjs helpers and exports EN/AR language helpers
+  assert.match(src, /from\s+["']\/voice-ui-state\.mjs["']/);
+  assert.match(src, /export\s+function\s+detectVoiceLanguage\s*\(/);
+  assert.match(src, /detectReplyLanguage\s*\(\s*text,\s*fallbackLanguage\s*===\s*["']ar["']\s*\?\s*["']ar["']\s*:\s*["']en["']\s*\)/);
+  assert.match(src, /export\s+function\s+selectTtsLanguage\s*\(\s*requestedLanguage,\s*text,\s*availableLanguages/);
+  assert.match(src, /normalized\s*===\s*["']auto["']/);
+  assert.match(src, /availableLanguages\.includes\s*\(\s*["']ar["']\s*\)/);
+  assert.match(src, /availableLanguages\.includes\s*\(\s*["']en["']\s*\)/);
+  assert.match(src, /URL\.revokeObjectURL/);
+});
+
+test("i18n parity: 100% of data-i18n keys in index.html exist in both EN and AR", () => {
+  const html = fs.readFileSync(path.join(SHELL_DIR, "index.html"), "utf8");
+  const keys = [...new Set([...html.matchAll(/data-i18n="([^"]+)"/g)].map((m) => m[1]))];
+  assert.ok(keys.length > 0, "expected data-i18n keys in index.html");
+  for (const key of keys) {
+    assert.ok(LABELS[key], `missing LABELS entry for data-i18n="${key}"`);
+    assert.equal(typeof LABELS[key].en, "string", `missing EN label for "${key}"`);
+    assert.ok(LABELS[key].en.length > 0, `empty EN label for "${key}"`);
+    assert.equal(typeof LABELS[key].ar, "string", `missing AR label for "${key}"`);
+    assert.ok(LABELS[key].ar.length > 0, `empty AR label for "${key}"`);
+  }
+});
+
+test("safeSameOriginPath rejects dot-segment path traversal", () => {
+  assert.equal(safeSameOriginPath("/api/v1/../other"), null);
+  assert.equal(safeSameOriginPath("/api/v1/%2e%2e/other"), null);
+  assert.equal(safeSameOriginPath("/api/v1/%2E%2E/other"), null);
+  assert.equal(safeSameOriginPath("/.."), null);
+  assert.equal(safeSameOriginPath("/api/v1/workflows/.."), null);
+  assert.equal(safeSameOriginPath("/api/v1/workflows"), "/api/v1/workflows");
+});
+
+test("serializeSessionSnapshot / restoreSessionSnapshot preserves WebGL camera snapshots", () => {
+  const webglCam = { theta: 0.75, phi: 1.12, radius: 18.5, target: { x: 1.2, y: -0.5, z: 3.4 } };
+  const svgCam = { x: 10, y: -20, zoom: 1.25 };
+  const state = {
+    ...createInitialState(),
+    data: {
+      ...createInitialState().data,
+      cameraSnapshots: {
+        "ws-alpha::all": webglCam,
+        "ws-beta::all": svgCam,
+        "bad::webgl": { theta: 0.5, phi: Number.NaN, radius: 10, target: { x: 0, y: 0, z: 0 } },
+        "bad::target": { theta: 0.5, phi: 1, radius: 10, target: { x: "0", y: 0, z: 0 } },
+      },
+    },
+  };
+
+  const serialized = JSON.stringify(serializeSessionSnapshot(state));
+  const restored = restoreSessionSnapshot(createInitialState(), serialized);
+  assert.deepEqual(restored.data.cameraSnapshots, {
+    "ws-alpha::all": webglCam,
+    "ws-beta::all": svgCam,
+  });
+});
+
+test("setWorkspaceScope clears chat messages when switching workspaces", () => {
+  let state = makePopulatedState();
+  state = {
+    ...state,
+    messages: [{ role: "user", text: "Workspace alpha secret" }],
+  };
+  const switched = setWorkspaceScope(state, "ws-beta");
+  assert.deepEqual(switched.messages, []);
+  const cleared = setWorkspaceScope(state, null);
+  assert.deepEqual(cleared.messages, []);
 });

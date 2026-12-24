@@ -2,10 +2,12 @@
  * Jarvis V1 Unified Conversational Shell controller.
  *
  * Security invariants:
- * - Strict CSP clean: zero inline scripts/styles, zero iframes, zero innerHTML.
+ * - Strict CSP clean: zero inline scripts/styles, zero iframes, zero dynamic markup injection.
  * - All untrusted backend/model/file text is rendered via textContent.
- * - Approvals require an explicit click on a digest-bound button
- *   (`triggerSource: "ui_click"`, `confirmed: true`). Voice NEVER authorizes approvals.
+ * - Never exposes window.scene. Exposes only read-only window.__jarvisV1GetGalaxyMetrics.
+ * - Approvals require an explicit UI click on a digest-bound button
+ *   (`triggerSource: "ui_click"`, `confirmed: true` / `confirmed_snapshot: true`).
+ *   Voice NEVER authorizes approvals.
  */
 
 import { createGalaxyStage } from "./galaxy-stage.mjs";
@@ -14,21 +16,22 @@ import {
   DESTINATIONS,
   GRAPH_CATEGORIES,
   INSPECTOR_TABS,
-  buildApprovalCardModel,
+  MAX_MESSAGE_CHARS,
   buildGalaxyGraph,
-  canCancelRun,
+  clearSessionSnapshot,
   coreStateLabelKey,
   createInitialState,
-  extractApprovalPreviewLines,
-  extractEngineeringPlanScope,
   filterGalaxyNodes,
-  findPendingWorkflowStep,
   getComposerPlaceholder,
   getDraft,
+  loadDisplayPrefs,
+  loadSessionSnapshot,
   mapErrorMessage,
-  parseUnifiedDiffLines,
   pendingApprovals,
+  restoreSessionSnapshot,
   sanitizeText,
+  saveDisplayPrefs,
+  saveSessionSnapshot,
   setComposerMode,
   setDestination,
   setDraft,
@@ -39,8 +42,22 @@ import {
   t,
   toggleContextNode,
 } from "./v1-state.mjs";
+import {
+  buildApprovalCardElement,
+  renderAutomationsView,
+  renderConversationsView,
+  renderDiffViewer,
+  renderKnowledgeView,
+  renderProjectsView,
+  renderSettingsView,
+  renderToolsView,
+} from "./v1-views.mjs";
+import { createVoiceController } from "./v1-voice.mjs";
 
-const PREFS_KEY = "jarvis-v1-shell-prefs";
+const BROWSE_PAGE_SIZE = 12;
+const COMBOBOX_MAX_RESULTS = 7;
+const POLL_INTERVAL_MS = 4000;
+const ACTIVE_POLL_STATES = new Set(["running", "queued", "planning"]);
 
 const $ = (id) => document.getElementById(id);
 
@@ -51,60 +68,266 @@ function el(tag, className, text) {
   return node;
 }
 
-function loadPrefs() {
-  try {
-    const raw = localStorage.getItem(PREFS_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
+function L(lang, en, ar) {
+  return lang === "ar" ? ar : en;
 }
 
-function savePrefs(state) {
-  try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify({
-      language: state.language,
-      sidebarPinned: state.shell.sidebarPinned,
-      edgeReveal: state.shell.edgeReveal,
-      reducedMotion: state.shell.reducedMotion,
-      showCore: state.shell.showCore,
-    }));
-  } catch {
-    // Ignore storage quota or private-mode errors
-  }
+function cameraKeyForScope(scope) {
+  const ws = scope?.workspaceId || "global";
+  const proj = scope?.projectId || "all";
+  return `${ws}::${proj}`;
 }
 
-// ---- Boot state & API ----
+function hasActiveRuns(curState) {
+  const wfs = Array.isArray(curState?.data?.workflows) ? curState.data.workflows : [];
+  const jobs = Array.isArray(curState?.data?.engineeringJobs) ? curState.data.engineeringJobs : [];
+  return wfs.some((w) => w && ACTIVE_POLL_STATES.has(w.state))
+    || jobs.some((j) => j && ACTIVE_POLL_STATES.has(j.state));
+}
+
+// ---- Boot state & persisted preferences ----
 let state = createInitialState();
-const savedPrefs = loadPrefs();
+const savedPrefs = loadDisplayPrefs();
 if (savedPrefs.language === "ar") state = setLanguage(state, "ar");
-if (typeof savedPrefs.sidebarPinned === "boolean") {
-  state.shell.sidebarPinned = savedPrefs.sidebarPinned;
-  state.shell.sidebarOpen = savedPrefs.sidebarPinned;
+state.shell.sidebarPinned = savedPrefs.sidebarPinned;
+state.shell.sidebarOpen = savedPrefs.sidebarPinned;
+state.shell.edgeReveal = savedPrefs.edgeReveal;
+state.shell.reducedMotion = savedPrefs.reducedMotion;
+state.shell.showCore = savedPrefs.showCore;
+state.ui.renderFps = savedPrefs.renderFps;
+state.ui.edgeOpacity = savedPrefs.edgeOpacity;
+state.ui.nodeScale = savedPrefs.nodeScale;
+state.ui.showEdges = savedPrefs.showEdges;
+state.ui.galaxyIdle = savedPrefs.galaxyIdle;
+state.ui.showPendingSkills = savedPrefs.showPendingSkills;
+state.ui.includeArchivedTasks = savedPrefs.includeArchivedTasks;
+state.ui.voiceMuted = savedPrefs.voiceMuted;
+state.ui.voiceLanguage = savedPrefs.voiceLanguage;
+
+const savedSnapshot = loadSessionSnapshot();
+if (savedSnapshot) {
+  state = restoreSessionSnapshot(state, savedSnapshot);
 }
-if (typeof savedPrefs.edgeReveal === "boolean") state.shell.edgeReveal = savedPrefs.edgeReveal;
-if (typeof savedPrefs.reducedMotion === "boolean") state.shell.reducedMotion = savedPrefs.reducedMotion;
-if (typeof savedPrefs.showCore === "boolean") state.shell.showCore = savedPrefs.showCore;
+
+// Extra view-local fields kept in state cleanly
+state.activeRepoId = null;
+state.activeRepoFileQuery = "";
 
 const scrollByDest = new Map();
 let hoverTimers = { side: null, top: null };
 let hoverState = { side: false, top: false };
-let mediaRecorder = null;
-let audioChunks = [];
+let comboboxBlurTimer = null;
+let returnFocusEl = null;
+let pollTimer = null;
+let pollInFlight = false;
+let shellResizeObserver = null;
+let disposed = false;
 
+// Combobox & Browse dialog transient state
+let comboboxItems = [];
+let comboboxActiveIdx = -1;
+let browseQuery = "";
+let browsePage = 0;
+
+// ---- DOM cache for modular views ----
+const viewDom = {
+  chatLog: $("chat-log"),
+  legacyConversationLog: $("conversation-log"),
+  conversationMemorySummary: $("conversation-memory-summary"),
+  conversationHistoryList: $("conversation-history-list"),
+  projectsList: $("projects-list"),
+  projectDetailPanel: $("project-detail-panel"),
+  tasksPermissionNote: $("tasks-permission-note"),
+  tasksList: $("tasks-list"),
+  taskDetailPanel: $("task-detail-panel"),
+  automationsGatesBanner: $("automations-gates-banner"),
+  workflowsList: $("workflows-list"),
+  workflowDetailPanel: $("workflow-detail-panel"),
+  engineeringJobsList: $("engineering-jobs-list"),
+  diffViewer: $("diff-viewer"),
+  proactivityList: $("proactivity-list"),
+  personalTasksList: $("personal-tasks-list"),
+  personalRemindersList: $("personal-reminders-list"),
+  codingProposalsList: $("coding-proposals-list"),
+  externalAgentsList: $("external-agents-list"),
+  knowledgeUnavailableNote: $("knowledge-unavailable-note"),
+  repositoriesList: $("repositories-list"),
+  repoExplorerPanel: $("repo-explorer-panel"),
+  memoryCandidatesList: $("memory-candidates-list"),
+  memoriesList: $("memories-list"),
+  m12dReportsList: $("m12d-reports-list"),
+  websiteTargetsList: $("website-targets-list"),
+  githubStatusPanel: $("github-status-panel"),
+  skillsList: $("skills-list"),
+  skillDetailPanel: $("skill-detail-panel"),
+  toolsGatesPanel: $("tools-gates-panel"),
+  settingsLifecyclePanel: $("settings-lifecycle-panel"),
+  settingsGatesList: $("settings-gates-list"),
+  settingsIntelSummary: $("settings-intelligence-summary"),
+  settingsVoiceSummary: $("settings-voice-summary"),
+  legacyIntelSummary: $("intelligence-summary"),
+  legacyVoiceSummary: $("voice-summary"),
+  settingsFps30: $("settings-fps-30"),
+  settingsFps60: $("settings-fps-60"),
+  settingsProactivityForm: $("settings-proactivity-form"),
+  settingsMemoryForm: $("settings-memory-form"),
+  settingsPersonalForm: $("settings-personal-form"),
+};
+
+// ---- API, Galaxy Stage & Voice Controller ----
 const api = createV1Api({
   getCsrfToken: () => state.session.csrfToken,
 });
 
+function updateGalaxyHostMetrics(idleOverride = null) {
+  const host = $("galaxy-canvas-host");
+  if (!host || !galaxyStage) return;
+  const metrics = galaxyStage.getMetrics();
+  const isIdle = typeof idleOverride === "boolean" ? idleOverride : Boolean(metrics.idle);
+  host.dataset.renderer = String(metrics.renderer || "svg");
+  host.dataset.drawCalls = String(metrics.drawCalls ?? 0);
+  host.dataset.fpsCap = String(metrics.fpsCap ?? state.ui.renderFps);
+  host.dataset.idle = String(isIdle);
+  host.dataset.disposed = String(Boolean(metrics.disposed));
+  updateRenderBadge(metrics, isIdle);
+}
+
+function updateRenderBadge(metrics = null, idleOverride = null) {
+  const badge = $("galaxy-render-badge");
+  const statusText = $("display-render-status");
+  if (!badge && !statusText) return;
+  const m = metrics || (galaxyStage ? galaxyStage.getMetrics() : { renderer: "svg", fpsCap: state.ui.renderFps, idle: true });
+  const rendererLabel = String(m.renderer || "svg").toUpperCase() === "WEBGL" ? "WebGL" : "SVG";
+  const fps = m.fpsCap || state.ui.renderFps;
+  const isIdle = typeof idleOverride === "boolean" ? idleOverride : Boolean(m.idle);
+  const idleLabel = isIdle ? L(state.language, "Idle", "خامل") : L(state.language, "Active", "نشط");
+  const text = `${rendererLabel} · ${fps} FPS · ${idleLabel}`;
+  if (badge) {
+    badge.textContent = text;
+    badge.dataset.idle = String(isIdle);
+  }
+  if (statusText) {
+    statusText.textContent = text;
+  }
+}
+
 const galaxyStage = createGalaxyStage($("galaxy-canvas-host"), {
+  fpsCap: state.ui.renderFps,
+  nodeScale: state.ui.nodeScale,
+  edgeOpacity: state.ui.edgeOpacity,
+  showEdges: state.ui.showEdges,
+  reducedMotion: state.shell.reducedMotion,
   onSelectNode: (nodeId) => {
     state = { ...state, selectedNodeId: nodeId };
+    persistSnapshot();
     renderGalaxy();
     renderInspector();
   },
+  onHoverNode: () => {
+    updateGalaxyHostMetrics();
+  },
+  onIdleChange: (isIdle) => {
+    document.body.classList.toggle("galaxy-settled", Boolean(isIdle));
+    updateGalaxyHostMetrics(Boolean(isIdle));
+  },
 });
 
-// ---- Rendering helpers ----
+// Read-only metrics accessor for automated verification (never expose window.scene)
+window.__jarvisV1GetGalaxyMetrics = () => galaxyStage.getMetrics();
+
+function updateVoiceStatusPill(voiceState) {
+  const pill = $("voice-status-pill");
+  if (!pill) return;
+  const status = voiceState?.status || "stopped";
+  pill.dataset.state = status;
+  const map = {
+    stopped: L(state.language, "Voice · Click-only approvals", "الصوت · موافقات بالنقر فقط"),
+    requesting_permission: L(state.language, "Requesting mic…", "جاري طلب الميكروفون…"),
+    listening: L(state.language, "Listening…", "يستمع…"),
+    transcribing: L(state.language, "Transcribing…", "جاري التفريغ…"),
+    speaking: L(state.language, "Speaking…", "يتحدث…"),
+    error: sanitizeText(voiceState?.errorMessage || L(state.language, "Voice error", "خطأ في الصوت"), 80),
+  };
+  pill.textContent = map[status] || map.stopped;
+  const ptt = $("btn-voice-ptt");
+  if (ptt) ptt.setAttribute("aria-pressed", String(Boolean(voiceState?.recording)));
+  const mute = $("btn-voice-mute");
+  if (mute) mute.setAttribute("aria-pressed", String(Boolean(voiceState?.muted)));
+}
+
+const voiceController = createVoiceController({
+  api,
+  onStateChange: (vs) => {
+    state = {
+      ...state,
+      voiceActive: Boolean(vs.recording),
+      ui: {
+        ...state.ui,
+        voiceMuted: Boolean(vs.muted),
+        voiceSpeaking: Boolean(vs.speaking),
+        voiceLanguage: vs.language || state.ui.voiceLanguage,
+      },
+    };
+    updateVoiceStatusPill(vs);
+    if (vs.recording) setCoreState("listening");
+    else if (vs.status === "transcribing") setCoreState("thinking");
+    else if (vs.speaking) setCoreState("speaking");
+    else if (!state.composer.busy) setCoreState("idle");
+  },
+  onTranscript: async ({ text, language }) => {
+    const clean = sanitizeText(text, MAX_MESSAGE_CHARS).trim();
+    if (!clean) return;
+    // Security: voice transcripts fill composer/submit conversational turns only; NEVER trigger approvals.
+    const input = $("composer-input");
+    input.value = clean;
+    state = setDraft(state, clean);
+    updateCharCounter();
+    persistSnapshot();
+    setStatus(t("voiceGuardNotice", state.language));
+    if (state.session.authenticated && !state.composer.busy && clean.length <= MAX_MESSAGE_CHARS) {
+      await submitComposerMessage(clean, { voiceMode: true, voiceLanguage: language });
+    } else {
+      input.focus();
+    }
+  },
+  onError: ({ message }) => {
+    setStatus(sanitizeText(message, 200), true);
+  },
+});
+voiceController.setMuted(state.ui.voiceMuted);
+voiceController.setLanguage(state.ui.voiceLanguage);
+
+// ---- Persistence & Chrome Layout Observers ----
+function persistSnapshot() {
+  saveSessionSnapshot(state);
+}
+
+function updateDynamicMetrics() {
+  const shellEl = $("shell");
+  const composerEl = $("composer-form");
+  if (!shellEl || !composerEl) return;
+  const shellRect = shellEl.getBoundingClientRect();
+  const composerRect = composerEl.getBoundingClientRect();
+  const dockClearance = Math.max(120, Math.round(composerRect.height + 28));
+  const availHeight = Math.max(240, shellRect.height - dockClearance - 140);
+  const coreFit = Math.max(56, Math.min(190, Math.round(availHeight * 0.34)));
+  const root = document.documentElement;
+  root.style.setProperty("--dock-clearance", `${dockClearance}px`);
+  root.style.setProperty("--core-fit", `${coreFit}px`);
+}
+
+function startResizeObserver() {
+  if (typeof ResizeObserver !== "function") return;
+  shellResizeObserver = new ResizeObserver(() => {
+    updateDynamicMetrics();
+  });
+  for (const id of ["shell", "sidebar", "composer-form"]) {
+    const node = $(id);
+    if (node) shellResizeObserver.observe(node);
+  }
+  updateDynamicMetrics();
+}
+
 function setStatus(message, isError = false) {
   state = {
     ...state,
@@ -115,6 +338,7 @@ function setStatus(message, isError = false) {
     },
   };
   const elStatus = $("composer-status");
+  if (!elStatus) return;
   elStatus.textContent = state.composer.statusMessage;
   elStatus.classList.toggle("is-error", state.composer.statusIsError);
 }
@@ -122,8 +346,19 @@ function setStatus(message, isError = false) {
 function setCoreState(next) {
   state = { ...state, coreState: next };
   const core = $("jarvis-core");
-  core.dataset.state = next;
-  $("core-state-label").textContent = t(coreStateLabelKey(next), state.language);
+  if (core) core.dataset.state = next;
+  const label = $("core-state-label");
+  if (label) label.textContent = t(coreStateLabelKey(next), state.language);
+}
+
+function updateCharCounter() {
+  const input = $("composer-input");
+  const counter = $("composer-char-count");
+  if (!input || !counter) return;
+  const len = input.value.length;
+  counter.textContent = `${len} / ${MAX_MESSAGE_CHARS}`;
+  counter.classList.toggle("is-near-limit", len >= 850 && len < MAX_MESSAGE_CHARS);
+  counter.classList.toggle("is-at-limit", len >= MAX_MESSAGE_CHARS);
 }
 
 function applyTranslations() {
@@ -134,6 +369,8 @@ function applyTranslations() {
   });
   $("lang-toggle").textContent = t("languageSwitch", state.language);
   $("global-search").placeholder = t("searchPlaceholder", state.language);
+  $("explore-combobox").placeholder = L(state.language, "Jump to node…", "انتقل إلى عقدة…");
+  $("browse-nodes-search").placeholder = L(state.language, "Filter nodes by name or category…", "صفِّ العقد بالاسم أو الفئة…");
   $("side-edge").setAttribute("aria-label", t("toggleSidebar", state.language));
   $("top-edge").setAttribute("aria-label", t("toggleToolbar", state.language));
   $("toolbar-close").setAttribute("aria-label", t("closeToolbar", state.language));
@@ -143,6 +380,8 @@ function applyTranslations() {
   );
   $("composer-input").placeholder = getComposerPlaceholder(state);
   $("core-state-label").textContent = t(coreStateLabelKey(state.coreState), state.language);
+  updateVoiceStatusPill(voiceController.getState());
+  updateRenderBadge();
 }
 
 function applyShellChrome() {
@@ -160,8 +399,30 @@ function applyShellChrome() {
   $("pref-edge-reveal").checked = state.shell.edgeReveal;
   $("pref-reduced-motion").checked = state.shell.reducedMotion;
   $("pref-show-core").checked = state.shell.showCore;
+  $("display-reduced-motion").checked = state.shell.reducedMotion;
+  $("display-show-edges").checked = state.ui.showEdges;
+  $("display-node-scale").value = String(state.ui.nodeScale);
+  $("display-node-scale-val").textContent = `${state.ui.nodeScale.toFixed(1)}×`;
+  $("display-show-core").checked = state.shell.showCore;
+  $("display-fps-30").setAttribute("aria-pressed", String(state.ui.renderFps === 30));
+  $("display-fps-60").setAttribute("aria-pressed", String(state.ui.renderFps === 60));
+  $("settings-fps-30").setAttribute("aria-pressed", String(state.ui.renderFps === 30));
+  $("settings-fps-60").setAttribute("aria-pressed", String(state.ui.renderFps === 60));
+  $("toggle-archived-tasks").checked = state.ui.includeArchivedTasks;
+  $("toggle-pending-skills").checked = state.ui.showPendingSkills;
+  $("voice-lang-select").value = state.ui.voiceLanguage;
+  $("composer-mode").value = state.composer.mode;
   document.body.classList.toggle("reduce-motion", state.shell.reducedMotion);
   $("core-presence").hidden = !state.shell.showCore;
+}
+
+function applyFpsCap(fps) {
+  const normalized = Number(fps) >= 45 ? 60 : 30;
+  state = { ...state, ui: { ...state.ui, renderFps: normalized } };
+  galaxyStage.setFrameRate(normalized);
+  saveDisplayPrefs(state);
+  applyShellChrome();
+  updateGalaxyHostMetrics();
 }
 
 function renderSessionChrome() {
@@ -175,8 +436,11 @@ function renderSessionChrome() {
   $("galaxy-pair-cta").hidden = state.session.authenticated;
   $("composer-input").disabled = !state.session.authenticated || state.composer.busy;
   $("composer-send-btn").disabled = !state.session.authenticated || state.composer.busy;
-  $("voice-ptt-btn").disabled = !state.session.authenticated;
+  $("btn-voice-ptt").disabled = !state.session.authenticated;
+  $("btn-voice-stop").disabled = !state.session.authenticated;
+  $("btn-voice-mute").disabled = !state.session.authenticated;
   $("composer-input").placeholder = getComposerPlaceholder(state);
+  updateCharCounter();
 }
 
 function renderScopeSelectors() {
@@ -218,7 +482,6 @@ function renderScopeSelectors() {
   $("scope-chip").textContent = scopeText;
   $("conv-scope-subtitle").textContent = scopeText;
 
-  // Pinned shortcuts from real workspaces/projects
   const pinnedNav = $("pinned-nav");
   pinnedNav.replaceChildren();
   for (const proj of state.data.projects.slice(0, 5)) {
@@ -226,127 +489,11 @@ function renderScopeSelectors() {
     btn.type = "button";
     btn.dir = "auto";
     btn.addEventListener("click", () => {
-      state = setProjectScope(state, proj.id);
+      switchProjectScope(proj.id);
       navigateTo("projects");
-      renderAll();
     });
     pinnedNav.append(btn);
   }
-}
-
-function renderScopePathsBox(scope) {
-  const grid = el("div", "scope-grid");
-  const buckets = [
-    { cls: "ro", label: t("scopeReadOnly", state.language), paths: scope.read_only_context_paths },
-    { cls: "rw", label: t("scopeWritable", state.language), paths: scope.writable_paths },
-    { cls: "new", label: t("scopeCreatable", state.language), paths: scope.creatable_paths },
-  ];
-  for (const bucket of buckets) {
-    const box = el("div", `scope-bucket ${bucket.cls}`);
-    box.append(el("h4", null, bucket.label));
-    if (!bucket.paths.length) {
-      box.append(el("p", "muted small-copy", t("scopeEmpty", state.language)));
-    } else {
-      const ul = el("ul", "path-list");
-      for (const path of bucket.paths) {
-        const li = el("li", null, sanitizeText(path, 512));
-        li.dir = "ltr";
-        ul.append(li);
-      }
-      box.append(ul);
-    }
-    grid.append(box);
-  }
-  return grid;
-}
-
-function buildApprovalCardElement(card) {
-  const wrap = el("article", "record-card is-approval");
-  const header = el("div", "card-header");
-  const title = el(
-    "h3",
-    "card-title",
-    `${t("approvalCardTitle", state.language)}: ${sanitizeText(card.stepKey || card.goal || card.kind, 120)}`,
-  );
-  title.dir = "auto";
-  header.append(title, el("span", "state-badge awaiting_approval", card.kind));
-  wrap.append(header);
-
-  if (card.goal) {
-    const goalP = el("p", "small-copy muted", sanitizeText(card.goal, 400));
-    goalP.dir = "auto";
-    wrap.append(goalP);
-  }
-
-  const previewLines = Array.isArray(card.previewLines) && card.previewLines.length
-    ? card.previewLines
-    : extractApprovalPreviewLines(card);
-  if (previewLines.length) {
-    const previewList = el("dl", "approval-preview");
-    for (const item of previewLines) {
-      const row = el("div", "kv-item");
-      row.append(el("dt", "small-copy muted", sanitizeText(item.label, 80)));
-      const val = el("dd", "small-copy", sanitizeText(item.value, 400));
-      val.dir = "auto";
-      row.append(val);
-      previewList.append(row);
-    }
-    wrap.append(previewList);
-  }
-
-  if (card.scope && (
-    card.scope.read_only_context_paths.length
-    || card.scope.writable_paths.length
-    || card.scope.creatable_paths.length
-  )) {
-    wrap.append(renderScopePathsBox(card.scope));
-  }
-
-  if (card.sha256) {
-    const digest = el("p", "digest-line", `${t("approvalDigestLabel", state.language)}: ${card.sha256}`);
-    digest.dir = "ltr";
-    wrap.append(digest);
-  }
-
-  wrap.append(el("p", "warning-banner small-copy", t("approvalClickOnly", state.language)));
-
-  const actions = el("div", "card-actions");
-  if (card.kind === "workflow_step") {
-    const approveBtn = el("button", "action-btn", t("approveExact", state.language));
-    approveBtn.type = "button";
-    approveBtn.addEventListener("click", async () => {
-      const wf = state.data.workflows.find((w) => w.id === card.workflowId);
-      const step = wf?.steps?.find((s) => s.id === card.stepId);
-      if (!wf || !step) return;
-      approveBtn.disabled = true;
-      await handleApproveWorkflowStep(wf, step);
-    });
-    const cancelBtn = el("button", "action-btn danger-btn", t("cancelRun", state.language));
-    cancelBtn.type = "button";
-    cancelBtn.addEventListener("click", async () => {
-      cancelBtn.disabled = true;
-      await handleWorkflowAction(card.workflowId, "cancel");
-    });
-    actions.append(approveBtn, cancelBtn);
-  } else if (card.kind === "engineering_job") {
-    const authBtn = el("button", "action-btn", t("approveExact", state.language));
-    authBtn.type = "button";
-    authBtn.addEventListener("click", async () => {
-      const job = state.data.engineeringJobs.find((j) => j.id === card.jobId);
-      if (!job) return;
-      authBtn.disabled = true;
-      await handleAuthorizeEngineeringJob(job);
-    });
-    const cancelBtn = el("button", "action-btn danger-btn", t("cancelRun", state.language));
-    cancelBtn.type = "button";
-    cancelBtn.addEventListener("click", async () => {
-      cancelBtn.disabled = true;
-      await handleCancelEngineeringJob(card.jobId);
-    });
-    actions.append(authBtn, cancelBtn);
-  }
-  wrap.append(actions);
-  return wrap;
 }
 
 function renderApprovalsBadgeAndBanner() {
@@ -382,11 +529,20 @@ function renderGalaxy() {
   const visibleSet = new Set(visibleNodes.map((n) => n.id));
   const visibleEdges = graph.edges.filter((e) => visibleSet.has(e.from) && visibleSet.has(e.to));
 
-  galaxyStage.render({
-    nodes: visibleNodes,
-    edges: visibleEdges,
-    selectedNodeId: state.selectedNodeId,
-  });
+  galaxyStage.render(
+    {
+      nodes: visibleNodes,
+      edges: visibleEdges,
+      selectedNodeId: state.selectedNodeId,
+    },
+    {
+      nodeScale: state.ui.nodeScale,
+      edgeOpacity: state.ui.edgeOpacity,
+      showEdges: state.ui.showEdges,
+      reducedMotion: state.shell.reducedMotion,
+    },
+  );
+  updateGalaxyHostMetrics();
 
   $("galaxy-empty-overlay").hidden = visibleNodes.length > 0;
   $("explore-count").textContent = String(visibleNodes.length);
@@ -402,6 +558,7 @@ function renderGalaxy() {
     btn.dir = "auto";
     btn.addEventListener("click", () => {
       state = { ...state, selectedNodeId: node.id };
+      persistSnapshot();
       renderGalaxy();
       renderInspector();
     });
@@ -409,7 +566,6 @@ function renderGalaxy() {
     list.append(li);
   }
 
-  // Category filter chips
   const chips = $("filter-chips");
   chips.replaceChildren();
   for (const cat of GRAPH_CATEGORIES) {
@@ -467,6 +623,7 @@ function renderInspector() {
       row.dir = "auto";
       row.addEventListener("click", () => {
         state = { ...state, selectedNodeId: other.id };
+        persistSnapshot();
         galaxyStage.focusNode(other.id);
         renderGalaxy();
         renderInspector();
@@ -494,264 +651,269 @@ function renderContextChips() {
   }
 }
 
-function renderConversations() {
-  const log = $("conversation-log");
-  log.replaceChildren();
-  if (!state.messages.length) {
-    log.append(el("p", "muted empty-hint", t("emptyConversation", state.language)));
-    return;
-  }
-  for (const msg of state.messages) {
-    const card = el("article", `msg-card ${msg.role}`);
-    card.append(el("span", "msg-role", msg.role === "user" ? "You" : "Jarvis"));
-    const body = el("p", "msg-body", sanitizeText(msg.text, 8000));
-    body.dir = "auto";
-    card.append(body);
-    if (msg.workflow) {
-      const pendingStep = findPendingWorkflowStep(msg.workflow);
-      if (pendingStep) {
-        const approvalModel = buildApprovalCardModel(msg.workflow, pendingStep);
-        if (approvalModel) card.append(buildApprovalCardElement(approvalModel));
-      }
-    }
-    log.append(card);
-  }
-}
-
-function renderProjects() {
-  const projList = $("projects-list");
-  projList.replaceChildren();
-  if (!state.data.projects.length) {
-    projList.append(el("p", "muted", t("noProjectsYet", state.language)));
-  } else {
-    for (const proj of state.data.projects) {
-      const card = el("article", "record-card");
-      const header = el("div", "card-header");
-      const title = el("h3", "card-title", sanitizeText(proj.name || proj.title || "Project", 140));
-      title.dir = "auto";
-      header.append(title, el("span", "state-badge", sanitizeText(proj.status || "active", 32)));
-      card.append(header);
-      if (proj.description) {
-        const desc = el("p", "small-copy muted", sanitizeText(proj.description, 260));
-        desc.dir = "auto";
-        card.append(desc);
-      }
-      const actions = el("div", "card-actions");
-      const focusBtn = el("button", "quiet-btn small-btn", t("focusNode", state.language));
-      focusBtn.type = "button";
-      focusBtn.addEventListener("click", () => {
-        state = setProjectScope(state, proj.id);
-        renderScopeSelectors();
-        renderGalaxy();
-      });
-      actions.append(focusBtn);
-      card.append(actions);
-      projList.append(card);
-    }
-  }
-
-  const tasksList = $("tasks-list");
-  tasksList.replaceChildren();
-  if (!state.data.tasks.length) {
-    tasksList.append(el("p", "muted", t("noTasksYet", state.language)));
-  } else {
-    for (const task of state.data.tasks) {
-      const card = el("article", "record-card");
-      const header = el("div", "card-header");
-      header.append(
-        el("h3", "card-title", sanitizeText(task.title || task.objective || "Task", 160)),
-        el("span", "state-badge", sanitizeText(task.status || task.state || "open", 32)),
-      );
-      card.append(header);
-      tasksList.append(card);
-    }
-  }
-}
-
-function renderDiffViewer(artifacts) {
-  const viewer = $("diff-viewer");
-  viewer.replaceChildren();
-  if (!Array.isArray(artifacts) || !artifacts.length) {
-    viewer.hidden = true;
-    return;
-  }
-  viewer.hidden = false;
-  for (const artifact of artifacts) {
-    const heading = el("div", "diff-line meta", `${sanitizeText(artifact.path, 260)} · SHA-256 ${sanitizeText(artifact.sha256, 64)}`);
-    viewer.append(heading);
-    let decoded = "";
-    try {
-      const bytes = Uint8Array.from(atob(artifact.content_base64 || ""), (c) => c.charCodeAt(0));
-      decoded = new TextDecoder().decode(bytes);
-    } catch {
-      decoded = String(artifact.diff || "");
-    }
-    for (const line of parseUnifiedDiffLines(decoded)) {
-      viewer.append(el("div", `diff-line ${line.kind}`, line.text));
-    }
-  }
-}
-
-function renderAutomations() {
-  const wfList = $("workflows-list");
-  wfList.replaceChildren();
-  if (!state.data.workflows.length) {
-    wfList.append(el("p", "muted", t("noWorkflowsYet", state.language)));
-  } else {
-    for (const wf of state.data.workflows) {
-      const card = el("article", "record-card");
-      const header = el("div", "card-header");
-      const title = el("h3", "card-title", sanitizeText(wf.goal, 200));
-      title.dir = "auto";
-      header.append(title, el("span", `state-badge ${sanitizeText(wf.state, 32)}`, sanitizeText(wf.state, 32)));
-      card.append(header);
-
-      const pendingStep = findPendingWorkflowStep(wf);
-      if (pendingStep) {
-        const model = buildApprovalCardModel(wf, pendingStep);
-        if (model) card.append(buildApprovalCardElement(model));
-      }
-
-      if (Array.isArray(wf.steps)) {
-        for (const step of wf.steps) {
-          const stepRow = el("div", "kv-item");
-          stepRow.append(
-            el("small", null, `${sanitizeText(step.step_key, 64)} · ${sanitizeText(step.step_kind, 64)}`),
-            el("span", `state-badge ${sanitizeText(step.state, 32)}`, sanitizeText(step.state, 32)),
-          );
-          const scope = extractEngineeringPlanScope(step);
-          if (scope.read_only_context_paths.length || scope.writable_paths.length || scope.creatable_paths.length) {
-            stepRow.append(renderScopePathsBox(scope));
-          }
-          card.append(stepRow);
-        }
-      }
-
-      const actions = el("div", "card-actions");
-      if (canCancelRun(wf)) {
-        if (wf.state === "paused") {
-          const resumeBtn = el("button", "quiet-btn small-btn", t("resumeRun", state.language));
-          resumeBtn.type = "button";
-          resumeBtn.addEventListener("click", () => handleWorkflowAction(wf.id, "resume"));
-          actions.append(resumeBtn);
-        } else if (wf.state === "running") {
-          const pauseBtn = el("button", "quiet-btn small-btn", t("pauseRun", state.language));
-          pauseBtn.type = "button";
-          pauseBtn.addEventListener("click", () => handleWorkflowAction(wf.id, "pause"));
-          actions.append(pauseBtn);
-        }
-        const cancelBtn = el("button", "action-btn danger-btn small-btn", t("cancelRun", state.language));
-        cancelBtn.type = "button";
-        cancelBtn.addEventListener("click", () => handleWorkflowAction(wf.id, "cancel"));
-        actions.append(cancelBtn);
-      }
-      if (actions.childNodes.length) card.append(actions);
-      wfList.append(card);
-    }
-  }
-
-  const jobsList = $("engineering-jobs-list");
-  jobsList.replaceChildren();
-  for (const job of state.data.engineeringJobs) {
-    const card = el("article", "record-card");
-    const header = el("div", "card-header");
-    header.append(
-      el("h3", "card-title", sanitizeText(job.objective, 180)),
-      el("span", `state-badge ${sanitizeText(job.state, 32)}`, sanitizeText(job.state, 32)),
-    );
-    card.append(header);
-    const scope = extractEngineeringPlanScope(job);
-    if (scope.read_only_context_paths.length || scope.writable_paths.length || scope.creatable_paths.length) {
-      card.append(renderScopePathsBox(scope));
-    }
-    if (job.state === "completed") {
-      const diffBtn = el("button", "quiet-btn small-btn", t("patchDiffTitle", state.language));
-      diffBtn.type = "button";
-      diffBtn.addEventListener("click", () => loadJobArtifacts(job.id));
-      card.append(diffBtn);
-    }
-    jobsList.append(card);
-  }
-  renderDiffViewer(state.data.activeJobArtifacts);
-}
-
-function renderKnowledge() {
-  const repoList = $("repositories-list");
-  repoList.replaceChildren();
-  if (!state.data.repositories.length) {
-    repoList.append(el("p", "muted", t("noRepositoriesYet", state.language)));
-  } else {
-    for (const repo of state.data.repositories) {
-      const card = el("article", "record-card");
-      card.append(
-        el("h3", "card-title", sanitizeText(repo.name || repo.display_name || repo.path || "Repository", 140)),
-        el("span", "state-badge", sanitizeText(repo.state || repo.status || "ready", 32)),
-      );
-      repoList.append(card);
-    }
-  }
-
-  const memList = $("memories-list");
-  memList.replaceChildren();
-  if (!state.data.memoryCandidates.length) {
-    memList.append(el("p", "muted", t("noMemoriesYet", state.language)));
-  } else {
-    for (const cand of state.data.memoryCandidates) {
-      const card = el("article", "record-card");
-      const content = el("p", "small-copy", sanitizeText(cand.content, 400));
-      content.dir = "auto";
-      card.append(
-        el("span", "state-badge", sanitizeText(cand.state || cand.status || "pending", 32)),
-        content,
-      );
-      memList.append(card);
-    }
-  }
-}
-
-function renderTools() {
-  const list = $("skills-list");
+// ---- Explore Combobox (capped at 7 ranked results) ----
+function closeCombobox() {
+  const input = $("explore-combobox");
+  const list = $("explore-suggestions");
+  comboboxActiveIdx = -1;
+  comboboxItems = [];
+  list.hidden = true;
   list.replaceChildren();
-  if (!state.data.skills.length) {
-    list.append(el("p", "muted", t("noSkillsYet", state.language)));
-  } else {
-    for (const skill of state.data.skills) {
-      const card = el("article", "record-card");
-      card.append(
-        el("h3", "card-title", sanitizeText(skill.name || skill.title || skill.id, 120)),
-        el("p", "small-copy muted", sanitizeText(skill.description || skill.summary || "", 240)),
-      );
-      list.append(card);
-    }
+  input.setAttribute("aria-expanded", "false");
+  input.removeAttribute("aria-activedescendant");
+}
+
+function rankNodesForQuery(nodes, query) {
+  const q = sanitizeText(query, 120).trim().toLowerCase();
+  if (!q) return nodes.slice(0, COMBOBOX_MAX_RESULTS);
+  const scored = [];
+  for (const node of nodes) {
+    const label = node.label.toLowerCase();
+    const cat = node.category.toLowerCase();
+    let score = 0;
+    if (label === q) score = 100;
+    else if (label.startsWith(q)) score = 70;
+    else if (label.includes(q)) score = 45;
+    else if (cat.includes(q) || node.subtitle.toLowerCase().includes(q)) score = 20;
+    if (score > 0) scored.push({ node, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.node.label.localeCompare(b.node.label));
+  return scored.slice(0, COMBOBOX_MAX_RESULTS).map((s) => s.node);
+}
+
+function selectAndFocusNode(nodeId) {
+  state = { ...state, selectedNodeId: nodeId };
+  persistSnapshot();
+  if (state.activeDestination !== "galaxy") navigateTo("galaxy");
+  renderGalaxy();
+  renderInspector();
+  galaxyStage.focusNode(nodeId);
+}
+
+function renderComboboxSuggestions(query) {
+  const input = $("explore-combobox");
+  const list = $("explore-suggestions");
+  const graph = buildGalaxyGraph(state);
+  comboboxItems = rankNodesForQuery(graph.nodes, query);
+  list.replaceChildren();
+  if (!comboboxItems.length) {
+    closeCombobox();
+    return;
+  }
+  comboboxActiveIdx = 0;
+  comboboxItems.forEach((node, idx) => {
+    const li = el("li");
+    li.id = `explore-opt-${idx}`;
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", String(idx === comboboxActiveIdx));
+    li.classList.toggle("is-active", idx === comboboxActiveIdx);
+    const left = el("span", null, sanitizeText(node.label, 80));
+    left.dir = "auto";
+    li.append(left, el("small", "muted", t(`cat_${node.category}`, state.language)));
+    li.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      input.value = node.label;
+      closeCombobox();
+      selectAndFocusNode(node.id);
+    });
+    list.append(li);
+  });
+  list.hidden = false;
+  input.setAttribute("aria-expanded", "true");
+  input.setAttribute("aria-activedescendant", `explore-opt-${comboboxActiveIdx}`);
+}
+
+function moveComboboxActive(delta) {
+  if (!comboboxItems.length) return;
+  const next = (comboboxActiveIdx + delta + comboboxItems.length) % comboboxItems.length;
+  comboboxActiveIdx = next;
+  const list = $("explore-suggestions");
+  Array.from(list.children).forEach((child, idx) => {
+    const active = idx === comboboxActiveIdx;
+    child.setAttribute("aria-selected", String(active));
+    child.classList.toggle("is-active", active);
+  });
+  $("explore-combobox").setAttribute("aria-activedescendant", `explore-opt-${comboboxActiveIdx}`);
+}
+
+// ---- Paginated Browse Nodes Modal (12/page) ----
+function renderBrowseNodesDialog() {
+  const graph = buildGalaxyGraph(state);
+  const filtered = filterGalaxyNodes(graph.nodes, { query: browseQuery });
+  const totalPages = Math.max(1, Math.ceil(filtered.length / BROWSE_PAGE_SIZE));
+  browsePage = Math.min(Math.max(0, browsePage), totalPages - 1);
+  const slice = filtered.slice(browsePage * BROWSE_PAGE_SIZE, (browsePage + 1) * BROWSE_PAGE_SIZE);
+
+  $("browse-nodes-count").textContent = L(state.language, `${filtered.length} nodes`, `${filtered.length} عقدة`);
+  $("browse-nodes-page").textContent = L(state.language, `Page ${browsePage + 1} / ${totalPages}`, `صفحة ${browsePage + 1} / ${totalPages}`);
+  $("browse-nodes-prev").disabled = browsePage <= 0;
+  $("browse-nodes-next").disabled = browsePage >= totalPages - 1;
+
+  const list = $("browse-nodes-list");
+  list.replaceChildren();
+  if (!slice.length) {
+    const empty = el("li", "muted small-copy", t("browseEmpty", state.language));
+    list.append(empty);
+    return;
+  }
+  for (const node of slice) {
+    const li = el("li");
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", String(node.id === state.selectedNodeId));
+    li.tabIndex = 0;
+    const label = el("span", null, sanitizeText(node.label, 80));
+    label.dir = "auto";
+    li.append(label, el("small", "muted", t(`cat_${node.category}`, state.language)));
+    const pick = () => {
+      $("browse-nodes-dialog").close();
+      selectAndFocusNode(node.id);
+    };
+    li.addEventListener("click", pick);
+    li.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        pick();
+      }
+    });
+    list.append(li);
   }
 }
 
-function renderSettingsStatus() {
-  const intelBox = $("intelligence-summary");
-  intelBox.replaceChildren();
-  if (state.data.intelligence) {
-    const item = el("div", "kv-item");
-    item.append(
-      el("small", null, "Active model"),
-      el("span", null, sanitizeText(state.data.intelligence.active_model || state.session.model || "—", 80)),
-    );
-    const stateItem = el("div", "kv-item");
-    stateItem.append(
-      el("small", null, "Lifecycle"),
-      el("span", null, sanitizeText(state.data.intelligence.lifecycle_state || "—", 60)),
-    );
-    intelBox.append(item, stateItem);
+function openBrowseDialog() {
+  returnFocusEl = document.activeElement;
+  browseQuery = "";
+  browsePage = 0;
+  $("browse-nodes-search").value = "";
+  renderBrowseNodesDialog();
+  const dlg = $("browse-nodes-dialog");
+  if (!dlg.open) dlg.showModal();
+  $("browse-nodes-search").focus();
+}
+
+function closeDisplayPopover() {
+  const pop = $("display-popover");
+  if (pop.hidden) return;
+  pop.hidden = true;
+  $("btn-display-popover").setAttribute("aria-expanded", "false");
+}
+
+// ---- Scope switching with camera snapshot preservation ----
+async function switchWorkspaceScope(nextId) {
+  const prevKey = cameraKeyForScope(state.scope);
+  const cam = galaxyStage.getCameraState();
+  state = {
+    ...state,
+    data: {
+      ...state.data,
+      cameraSnapshots: { ...state.data.cameraSnapshots, [prevKey]: cam },
+    },
+  };
+  try {
+    if (nextId) await api.selectWorkspace(nextId);
+    else await api.clearWorkspace();
+    state = setWorkspaceScope(state, nextId);
+    state.activeRepoId = null;
+    state.activeRepoFileQuery = "";
+    $("composer-input").value = getDraft(state);
+    persistSnapshot();
+    const restoredCam = state.data.cameraSnapshots[cameraKeyForScope(state.scope)];
+    if (restoredCam) galaxyStage.setCameraState(restoredCam);
+    else galaxyStage.resetView();
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+    renderScopeSelectors();
   }
-  const voiceBox = $("voice-summary");
-  voiceBox.replaceChildren();
-  if (state.data.voice) {
-    const item = el("div", "kv-item");
-    item.append(
-      el("small", null, "Local voice"),
-      el("span", null, state.data.voice.available ? "Available" : "Unavailable"),
-    );
-    voiceBox.append(item);
-  }
+}
+
+function switchProjectScope(projectId) {
+  const prevKey = cameraKeyForScope(state.scope);
+  const cam = galaxyStage.getCameraState();
+  state = {
+    ...state,
+    data: {
+      ...state.data,
+      cameraSnapshots: { ...state.data.cameraSnapshots, [prevKey]: cam },
+    },
+  };
+  state = setProjectScope(state, projectId || null);
+  $("composer-input").value = getDraft(state);
+  persistSnapshot();
+  const restoredCam = state.data.cameraSnapshots[cameraKeyForScope(state.scope)];
+  if (restoredCam) galaxyStage.setCameraState(restoredCam);
+  renderAll();
+}
+
+// ---- Actions callback bag for modular views ----
+const viewActions = {
+  onError: (code) => setStatus(mapErrorMessage(code, state.language), true),
+  onApproveWorkflowStep: (wf, step) => handleApproveWorkflowStep(wf, step),
+  onAuthorizeEngineeringJob: (job) => handleAuthorizeEngineeringJob(job),
+  onCancelEngineeringJob: (jobId) => handleCancelEngineeringJob(jobId),
+  onVerifyEngineeringJob: (jobId) => handleVerifyEngineeringJob(jobId),
+  onLoadJobArtifacts: (jobId) => loadJobArtifacts(jobId),
+  onWorkflowAction: (runId, op) => handleWorkflowAction(runId, op),
+  onInspectWorkflow: (runId) => handleInspectWorkflow(runId),
+  onCloseWorkflowDetail: () => {
+    state = { ...state, data: { ...state.data, selectedWorkflowDetail: null } };
+    renderAllViewsOnly();
+  },
+  onReplayTts: (text, lang) => {
+    voiceController.speak(text, lang || state.ui.voiceLanguage);
+  },
+  onCreateCandidateFromEvidence: (msg) => handleCreateCandidateFromEvidence(msg),
+  onOpenConversation: (id) => handleOpenConversation(id),
+  onDeleteConversation: (id) => handleDeleteConversation(id),
+  onFocusProject: (id) => {
+    switchProjectScope(id);
+    navigateTo("galaxy");
+  },
+  onInspectProject: (id) => handleInspectProject(id),
+  onCloseProjectDetail: () => {
+    state = { ...state, data: { ...state.data, selectedProjectDetail: null } };
+    renderAllViewsOnly();
+  },
+  onDeleteProjectMemory: (projId, memId) => handleDeleteProjectMemory(projId, memId),
+  onApproveProjectPlan: (projId, planSha) => handleApproveProjectPlan(projId, planSha),
+  onInspectTask: (id) => handleInspectTask(id),
+  onCloseTaskDetail: () => {
+    state = { ...state, data: { ...state.data, selectedTaskDetail: null } };
+    renderAllViewsOnly();
+  },
+  onDecideProactivitySuggestion: (id, op) => handleDecideProactivity(id, op),
+  onCreatePersonalTask: (title) => handleCreatePersonalTask(title),
+  onCompletePersonalTask: (id) => handleCompletePersonalTask(id),
+  onAckPersonalReminder: (id) => handleAckPersonalReminder(id),
+  onDecideCodingProposal: (prop, decision) => handleDecideCodingProposal(prop, decision),
+  onAuthorizeExternalSession: (sess) => handleAuthorizeExternalSession(sess),
+  onExploreRepository: (repoId) => handleExploreRepository(repoId, ""),
+  onSearchRepoFiles: (repoId, q) => handleExploreRepository(repoId, q),
+  onCloseRepoExplorer: () => {
+    state.activeRepoId = null;
+    state.activeRepoFileQuery = "";
+    state = { ...state, data: { ...state.data, activeRepoFiles: [], activeRepoCommits: [] } };
+    renderAllViewsOnly();
+  },
+  onDecideMemoryCandidate: (cand, decision, body) => handleDecideMemoryCandidate(cand, decision, body),
+  onInspectSkill: (id) => handleInspectSkill(id),
+  onCloseSkillDetail: () => {
+    state = { ...state, data: { ...state.data, selectedSkillDetail: null } };
+    renderAllViewsOnly();
+  },
+  onApproveSkill: (id, sha) => handleApproveSkill(id, sha),
+  onRevokeSkill: (id) => handleRevokeSkill(id),
+  onSaveProactivityPreferences: (body) => handleSaveProactivityPrefs(body),
+  onSaveConversationMemorySettings: (body) => handleSaveConvMemorySettings(body),
+  onSavePersonalPreferences: (body) => handleSavePersonalPrefs(body),
+};
+
+function renderAllViewsOnly() {
+  renderConversationsView(state, viewDom, viewActions);
+  renderProjectsView(state, viewDom, viewActions);
+  renderAutomationsView(state, viewDom, viewActions);
+  renderKnowledgeView(state, viewDom, viewActions);
+  renderToolsView(state, viewDom, viewActions);
+  renderSettingsView(state, viewDom, viewActions);
 }
 
 function renderAll() {
@@ -763,12 +925,8 @@ function renderAll() {
   renderContextChips();
   renderGalaxy();
   renderInspector();
-  renderConversations();
-  renderProjects();
-  renderAutomations();
-  renderKnowledge();
-  renderTools();
-  renderSettingsStatus();
+  renderAllViewsOnly();
+  updateDynamicMetrics();
 }
 
 function navigateTo(destination) {
@@ -785,7 +943,13 @@ function navigateTo(destination) {
     else btn.removeAttribute("aria-current");
   });
 
+  if (destination === "galaxy" && !document.hidden) galaxyStage.resume();
+  else galaxyStage.pause();
+  updateGalaxyHostMetrics();
+
   $("composer-input").value = getDraft(state);
+  updateCharCounter();
+  persistSnapshot();
   const nextPage = $(`view-${destination}`);
   if (nextPage) nextPage.scrollTop = scrollByDest.get(destination) || 0;
   if (window.matchMedia?.("(max-width: 600px)").matches && !state.shell.sidebarPinned) {
@@ -795,6 +959,7 @@ function navigateTo(destination) {
 }
 
 function openApprovalsDialog() {
+  returnFocusEl = document.activeElement;
   const host = $("approvals-inbox-list");
   host.replaceChildren();
   const pending = pendingApprovals(state);
@@ -802,92 +967,217 @@ function openApprovalsDialog() {
     host.append(el("p", "muted", t("noApprovalsPending", state.language)));
   } else {
     for (const card of pending) {
-      host.append(buildApprovalCardElement(card));
+      host.append(buildApprovalCardElement(card, state, viewActions));
     }
   }
   const dialog = $("approvals-dialog");
   if (!dialog.open) dialog.showModal();
 }
 
-// ---- Data loading ----
-async function refreshWorkspaceData() {
-  if (!state.session.authenticated) return;
-  try {
-    const wsRes = await api.listWorkspaces();
-    state = {
-      ...state,
-      data: {
-        ...state.data,
-        workspaces: Array.isArray(wsRes.workspaces) ? wsRes.workspaces : [],
-      },
-    };
-  } catch (err) {
-    if (err.status === 401) {
-      handleSessionLost();
+// ---- Bounded Polling ----
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function syncPolling() {
+  const shouldPoll = !disposed && state.session.authenticated && !document.hidden && hasActiveRuns(state);
+  if (!shouldPoll) {
+    stopPolling();
+    return;
+  }
+  if (pollTimer !== null) return;
+  pollTimer = setInterval(async () => {
+    if (pollInFlight || disposed || document.hidden || !state.session.authenticated) return;
+    if (!hasActiveRuns(state)) {
+      stopPolling();
       return;
     }
-  }
+    pollInFlight = true;
+    try {
+      const [wfRes, jobRes] = await Promise.allSettled([
+        api.listWorkflows(),
+        api.listEngineeringJobs(),
+      ]);
+      state = {
+        ...state,
+        data: {
+          ...state.data,
+          workflows: wfRes.status === "fulfilled" && Array.isArray(wfRes.value.workflows)
+            ? wfRes.value.workflows
+            : state.data.workflows,
+          engineeringJobs: jobRes.status === "fulfilled" && Array.isArray(jobRes.value.jobs)
+            ? jobRes.value.jobs
+            : state.data.engineeringJobs,
+        },
+      };
+      renderApprovalsBadgeAndBanner();
+      renderGalaxy();
+      renderAutomationsView(state, viewDom, viewActions);
+      syncPolling();
+    } finally {
+      pollInFlight = false;
+    }
+  }, POLL_INTERVAL_MS);
+}
 
-  const [intelRes, voiceRes, skillsRes] = await Promise.allSettled([
+// ---- Live Data Loading ----
+async function refreshWorkspaceData() {
+  if (!state.session.authenticated) return;
+  const [wsRes, lhRes, intelRes, voiceRes] = await Promise.allSettled([
+    api.listWorkspaces(),
+    api.getLifecycleHealth(),
     api.getIntelligenceStatus(),
     api.getVoiceStatus(),
-    api.listSkills(),
   ]);
+
+  if (wsRes.status === "rejected" && wsRes.reason?.status === 401) {
+    handleSessionLost();
+    return;
+  }
+
+  const nextWorkspaces = wsRes.status === "fulfilled" && Array.isArray(wsRes.value.workspaces)
+    ? wsRes.value.workspaces
+    : state.data.workspaces;
+  const nextVoice = voiceRes.status === "fulfilled" ? voiceRes.value : state.data.voice;
+  if (Array.isArray(nextVoice?.tts_languages)) {
+    voiceController.setTtsLanguages(nextVoice.tts_languages);
+  }
+
   state = {
     ...state,
     data: {
       ...state.data,
+      workspaces: nextWorkspaces,
+      lifecycleHealth: lhRes.status === "fulfilled" ? lhRes.value : state.data.lifecycleHealth,
       intelligence: intelRes.status === "fulfilled" ? intelRes.value : state.data.intelligence,
-      voice: voiceRes.status === "fulfilled" ? voiceRes.value : state.data.voice,
-      skills: skillsRes.status === "fulfilled" && Array.isArray(skillsRes.value.skills)
-        ? skillsRes.value.skills
-        : state.data.skills,
+      voice: nextVoice,
     },
   };
 
   if (state.scope.workspaceId) {
-    const [projRes, repoRes, wfRes, jobRes, taskRes, memRes] = await Promise.allSettled([
+    const projectId = state.scope.projectId || undefined;
+    const [
+      projRes,
+      repoRes,
+      wfRes,
+      jobRes,
+      taskRes,
+      memRes,
+      skillRes,
+      proactRes,
+      convMemRes,
+      pTasksRes,
+      pRemRes,
+      pFoldersRes,
+      pPrefsRes,
+      m12dRes,
+      webRes,
+      extProvRes,
+      extSessRes,
+      ghStatusRes,
+    ] = await Promise.allSettled([
       api.listProjects(),
       api.listRepositories(),
       api.listWorkflows(),
       api.listEngineeringJobs(),
-      api.listTasks(),
+      api.listTasks(25, 0, { includeArchived: state.ui.includeArchivedTasks }),
       api.listMemoryCandidates(),
+      api.listSkills({ includePending: state.ui.showPendingSkills }),
+      api.getProactivity(),
+      api.getConversationMemory(),
+      api.getPersonalTasks(),
+      api.getPersonalReminders(),
+      api.getPersonalFolders(),
+      api.getPersonalPreferences(),
+      api.getM12dReports(projectId),
+      api.getM12dWebsiteTargets(),
+      api.getExternalAgentProviders(),
+      api.getExternalAgentSessions(projectId),
+      api.getGitHubStatus(),
     ]);
+
+    const tasksDenied403 = taskRes.status === "rejected" && taskRes.reason?.status === 403;
+    const repositories = repoRes.status === "fulfilled" && Array.isArray(repoRes.value.repositories)
+      ? repoRes.value.repositories
+      : [];
+    const nextGithubStatus = ghStatusRes.status === "fulfilled" ? ghStatusRes.value : null;
+    const ghConnected = Boolean(
+      ghStatusRes.status === "fulfilled"
+      && nextGithubStatus
+      && (
+        nextGithubStatus.connected === true
+        || nextGithubStatus.authenticated === true
+        || nextGithubStatus.configured === true
+        || (
+          Array.isArray(nextGithubStatus.connections)
+          && nextGithubStatus.connections.some((c) => c && c.state !== "disconnected" && c.state !== "revoked")
+        )
+      ),
+    );
+
+    const [codingRes, ghReposRes] = await Promise.allSettled([
+      repositories.length > 0 && repositories[0]?.id
+        ? api.getCodingFileChanges(repositories[0].id)
+        : Promise.resolve({ proposals: [] }),
+      ghConnected
+        ? api.getGitHubRepositories()
+        : Promise.resolve({ repositories: [] }),
+    ]);
+
     state = {
       ...state,
       data: {
         ...state.data,
         projects: projRes.status === "fulfilled" && Array.isArray(projRes.value.projects) ? projRes.value.projects : [],
-        repositories: repoRes.status === "fulfilled" && Array.isArray(repoRes.value.repositories) ? repoRes.value.repositories : [],
+        repositories,
         workflows: wfRes.status === "fulfilled" && Array.isArray(wfRes.value.workflows) ? wfRes.value.workflows : [],
         engineeringJobs: jobRes.status === "fulfilled" && Array.isArray(jobRes.value.jobs) ? jobRes.value.jobs : [],
-        tasks: taskRes.status === "fulfilled" && Array.isArray(taskRes.value.tasks) ? taskRes.value.tasks : [],
+        tasks: !tasksDenied403 && taskRes.status === "fulfilled" && Array.isArray(taskRes.value.tasks) ? taskRes.value.tasks : [],
         memoryCandidates: memRes.status === "fulfilled" && Array.isArray(memRes.value.candidates) ? memRes.value.candidates : [],
+        skills: skillRes.status === "fulfilled" && Array.isArray(skillRes.value.skills) ? skillRes.value.skills : [],
+        proactivity: proactRes.status === "fulfilled" ? proactRes.value : state.data.proactivity,
+        conversationMemory: convMemRes.status === "fulfilled" && convMemRes.value
+          ? {
+            settings: convMemRes.value.settings || null,
+            conversations: Array.isArray(convMemRes.value.conversations) ? convMemRes.value.conversations : [],
+          }
+          : state.data.conversationMemory,
+        personalTasks: pTasksRes.status === "fulfilled" && Array.isArray(pTasksRes.value.tasks) ? pTasksRes.value.tasks : [],
+        personalReminders: pRemRes.status === "fulfilled" && Array.isArray(pRemRes.value.reminders) ? pRemRes.value.reminders : [],
+        personalFolders: pFoldersRes.status === "fulfilled" && Array.isArray(pFoldersRes.value.folders) ? pFoldersRes.value.folders : [],
+        personalPreferences: pPrefsRes.status === "fulfilled" ? pPrefsRes.value : state.data.personalPreferences,
+        m12dReports: m12dRes.status === "fulfilled" && Array.isArray(m12dRes.value.reports) ? m12dRes.value.reports : [],
+        websiteTargets: webRes.status === "fulfilled" && Array.isArray(webRes.value.targets) ? webRes.value.targets : [],
+        codingProposals: codingRes.status === "fulfilled" && Array.isArray(codingRes.value.proposals || codingRes.value.changes)
+          ? (codingRes.value.proposals || codingRes.value.changes)
+          : [],
+        externalAgentProviders: extProvRes.status === "fulfilled" && Array.isArray(extProvRes.value.providers) ? extProvRes.value.providers : [],
+        externalAgentSessions: extSessRes.status === "fulfilled" && Array.isArray(extSessRes.value.sessions) ? extSessRes.value.sessions : [],
+        githubStatus: nextGithubStatus,
+        githubRepositories: ghReposRes.status === "fulfilled" && Array.isArray(ghReposRes.value.repositories) ? ghReposRes.value.repositories : [],
+        permissions: { tasksDenied403 },
       },
     };
   }
-  renderAll();
-}
 
-async function loadJobArtifacts(jobId) {
-  try {
-    const res = await api.getEngineeringArtifacts(jobId);
-    state = {
-      ...state,
-      activeJobId: jobId,
-      data: { ...state.data, activeJobArtifacts: Array.isArray(res.artifacts) ? res.artifacts : [] },
-    };
-    renderDiffViewer(state.data.activeJobArtifacts);
-  } catch (err) {
-    setStatus(mapErrorMessage(err.code, state.language), true);
-  }
+  renderAll();
+  syncPolling();
 }
 
 function handleSessionLost() {
+  stopPolling();
+  voiceController.stopSpeaking({ silent: true });
+  voiceController.stopRecording({ discard: true });
+  clearSessionSnapshot();
   state = {
     ...state,
+    messages: [],
     session: { authenticated: false, csrfToken: null, model: null, provider: null, persistencePaused: false },
+    activeRepoId: null,
+    activeRepoFileQuery: "",
   };
   state = setWorkspaceScope(state, null);
   renderAll();
@@ -906,17 +1196,51 @@ async function checkInitialSession() {
         persistencePaused: Boolean(session.persistence_paused),
       },
     };
-    await refreshWorkspaceData();
-    if (session.active_workspace_id) {
-      state = setWorkspaceScope(state, session.active_workspace_id);
+    if (session.authenticated) {
+      if (session.active_workspace_id) {
+        state = {
+          ...state,
+          scope: {
+            ...state.scope,
+            kind: state.scope.projectId ? "project" : "workspace",
+            workspaceId: session.active_workspace_id,
+            workspaceName: state.scope.workspaceId === session.active_workspace_id ? state.scope.workspaceName : null,
+          },
+        };
+      }
+      // Single refresh on boot (no duplicate fetch)
       await refreshWorkspaceData();
+      if (state.scope.workspaceId && !state.scope.workspaceName) {
+        const match = state.data.workspaces.find((w) => w && w.id === state.scope.workspaceId);
+        if (match) {
+          state = { ...state, scope: { ...state.scope, workspaceName: sanitizeText(match.name, 160) } };
+          renderScopeSelectors();
+        }
+      }
+      if (state.activeDestination !== "galaxy") navigateTo(state.activeDestination);
+    } else {
+      renderAll();
     }
   } catch {
     renderAll();
   }
 }
 
-// ---- Actions ----
+// ---- Action Handlers ----
+async function loadJobArtifacts(jobId) {
+  try {
+    const res = await api.getEngineeringArtifacts(jobId);
+    state = {
+      ...state,
+      activeJobId: jobId,
+      data: { ...state.data, activeJobArtifacts: Array.isArray(res.artifacts) ? res.artifacts : [] },
+    };
+    renderDiffViewer(viewDom.diffViewer, state.data.activeJobArtifacts, state.language);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
 async function handleApproveWorkflowStep(workflow, step) {
   setCoreState("thinking");
   try {
@@ -939,6 +1263,7 @@ async function handleApproveWorkflowStep(workflow, step) {
     setStatus(`${t("approveExact", state.language)} · ${updated?.state || "ok"}`);
     if ($("approvals-dialog").open) openApprovalsDialog();
     renderAll();
+    syncPolling();
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
   } finally {
@@ -964,13 +1289,33 @@ async function handleAuthorizeEngineeringJob(job) {
         },
       };
     }
-    setStatus(`Authorized · ${updated?.state || "ok"}`);
+    setStatus(L(state.language, `Authorized · ${updated?.state || "ok"}`, `تم الاعتماد · ${updated?.state || "ok"}`));
     if ($("approvals-dialog").open) openApprovalsDialog();
     renderAll();
+    syncPolling();
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
   } finally {
     setCoreState("idle");
+  }
+}
+
+async function handleVerifyEngineeringJob(jobId) {
+  try {
+    const res = await api.verifyEngineeringJob(jobId);
+    const updated = res.job;
+    if (updated) {
+      state = {
+        ...state,
+        data: {
+          ...state.data,
+          engineeringJobs: state.data.engineeringJobs.map((j) => (j.id === updated.id ? updated : j)),
+        },
+      };
+    }
+    renderAll();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
   }
 }
 
@@ -987,7 +1332,9 @@ async function handleCancelEngineeringJob(jobId) {
         },
       };
     }
+    if ($("approvals-dialog").open) openApprovalsDialog();
     renderAll();
+    syncPolling();
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
   }
@@ -1006,29 +1353,338 @@ async function handleWorkflowAction(runId, op) {
         },
       };
     }
+    if ($("approvals-dialog").open) openApprovalsDialog();
     renderAll();
+    syncPolling();
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
   }
 }
 
-async function handleComposerSubmit(event) {
-  event.preventDefault();
-  if (!state.session.authenticated || state.composer.busy) return;
-  const text = $("composer-input").value.trim();
-  if (!text) return;
+async function handleInspectWorkflow(runId) {
+  try {
+    const detail = await api.getWorkflow(runId);
+    state = { ...state, data: { ...state.data, selectedWorkflowDetail: detail } };
+    renderAutomationsView(state, viewDom, viewActions);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
 
+async function handleInspectProject(projectId) {
+  try {
+    const [projRes, memRes] = await Promise.allSettled([
+      api.getProject(projectId),
+      api.getProjectMemories(projectId),
+    ]);
+    const detail = projRes.status === "fulfilled" ? projRes.value : null;
+    if (!detail) return;
+    const memories = memRes.status === "fulfilled" && Array.isArray(memRes.value.memories) ? memRes.value.memories : [];
+    state = {
+      ...state,
+      data: { ...state.data, selectedProjectDetail: { ...detail, memories } },
+    };
+    renderProjectsView(state, viewDom, viewActions);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleDeleteProjectMemory(projectId, memId) {
+  try {
+    await api.deleteProjectMemory(projectId, memId);
+    await handleInspectProject(projectId);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleApproveProjectPlan(projectId, planSha) {
+  try {
+    await api.approveProjectPlan(projectId, {
+      expected_plan_sha256: planSha,
+      confirmed: true,
+      triggerSource: "ui_click",
+    });
+    setStatus(t("approvePlan", state.language));
+    await handleInspectProject(projectId);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleInspectTask(taskId) {
+  try {
+    const [taskRes, plansRes, eventsRes] = await Promise.allSettled([
+      api.getTaskDetail(taskId),
+      api.getTaskPlans(taskId),
+      api.getTaskEvents(taskId),
+    ]);
+    if (taskRes.status !== "fulfilled") return;
+    state = {
+      ...state,
+      data: {
+        ...state.data,
+        selectedTaskDetail: {
+          task: taskRes.value.task || taskRes.value,
+          plans: plansRes.status === "fulfilled" && Array.isArray(plansRes.value.plans) ? plansRes.value.plans : [],
+          events: eventsRes.status === "fulfilled" && Array.isArray(eventsRes.value.events) ? eventsRes.value.events : [],
+        },
+      },
+    };
+    renderProjectsView(state, viewDom, viewActions);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleDecideMemoryCandidate(cand, decision, body) {
+  try {
+    await api.decideMemoryCandidate(cand.id, decision, {
+      ...body,
+      triggerSource: "ui_click",
+      confirmed_snapshot: true,
+    });
+    setStatus(decision === "approve" ? t("approveMemory", state.language) : t("rejectMemory", state.language));
+    await refreshWorkspaceData();
+    if ($("approvals-dialog").open) openApprovalsDialog();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleCreateCandidateFromEvidence(msg) {
+  try {
+    await api.createMemoryCandidate({
+      content: sanitizeText(msg.text || "", 2000),
+      evidence_request_id: msg.evidence_request_id,
+    });
+    setStatus(L(state.language, "Memory candidate saved for review.", "تم حفظ مقترح الذاكرة للمراجعة."));
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleOpenConversation(convId) {
+  try {
+    const res = await api.getConversationDetail(convId);
+    const msgs = Array.isArray(res.messages) ? res.messages : [];
+    state = {
+      ...state,
+      messages: msgs.map((m) => ({
+        role: m.role === "user" ? "user" : "assistant",
+        text: sanitizeText(m.content || m.text || "", 8000),
+        citations: m.citations,
+        evidence: m.evidence,
+        abstained: Boolean(m.abstained),
+      })),
+    };
+    navigateTo("conversations");
+    renderConversationsView(state, viewDom, viewActions);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleDeleteConversation(convId) {
+  try {
+    await api.deleteConversation(convId);
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleExploreRepository(repoId, query) {
+  state.activeRepoId = repoId;
+  state.activeRepoFileQuery = query || "";
+  const [filesRes, commitsRes] = await Promise.allSettled([
+    api.getRepositoryFiles(repoId, query || ""),
+    api.getRepositoryCommits(repoId),
+  ]);
+  state = {
+    ...state,
+    data: {
+      ...state.data,
+      activeRepoFiles: filesRes.status === "fulfilled" && Array.isArray(filesRes.value.files) ? filesRes.value.files : [],
+      activeRepoCommits: commitsRes.status === "fulfilled" && Array.isArray(commitsRes.value.commits) ? commitsRes.value.commits : [],
+    },
+  };
+  renderKnowledgeView(state, viewDom, viewActions);
+}
+
+async function handleInspectSkill(skillId) {
+  try {
+    const detail = await api.getSkillDetail(skillId);
+    state = { ...state, data: { ...state.data, selectedSkillDetail: detail } };
+    renderToolsView(state, viewDom, viewActions);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleApproveSkill(skillId, expectedSha256) {
+  try {
+    await api.approveSkill(skillId, {
+      expected_sha256: expectedSha256,
+      confirmed: true,
+      triggerSource: "ui_click",
+    });
+    setStatus(t("approveSkill", state.language));
+    await refreshWorkspaceData();
+    await handleInspectSkill(skillId);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleRevokeSkill(skillId) {
+  try {
+    await api.revokeSkill(skillId);
+    setStatus(t("revokeSkill", state.language));
+    await refreshWorkspaceData();
+    await handleInspectSkill(skillId);
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleDecideProactivity(id, op) {
+  try {
+    await api.decideProactivitySuggestion(id, op, op === "snooze" ? { minutes: 60 } : {});
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleCreatePersonalTask(title) {
+  try {
+    await api.createPersonalTask({ title });
+    await refreshWorkspaceData();
+    return true;
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+    return false;
+  }
+}
+
+async function handleCompletePersonalTask(id) {
+  try {
+    await api.completePersonalTask(id);
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleAckPersonalReminder(id) {
+  try {
+    await api.ackPersonalReminder(id);
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleDecideCodingProposal(prop, decision) {
+  try {
+    const body = {
+      patch_sha256: prop.patch_sha256 || prop.sha256,
+      confirmed: true,
+      triggerSource: "ui_click",
+    };
+    if (decision === "approve") await api.approveCodingFileChange(prop.id, body);
+    else await api.rejectCodingFileChange(prop.id, body);
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleAuthorizeExternalSession(sess) {
+  try {
+    await api.authorizeExternalAgentSession(sess.id, {
+      expected_contract_sha256: sess.contract_sha256 || sess.expected_contract_sha256,
+      confirmed: true,
+      triggerSource: "ui_click",
+    });
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleSaveProactivityPrefs(body) {
+  try {
+    await api.updateProactivityPreferences(body);
+    setStatus(t("save", state.language));
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleSaveConvMemorySettings(body) {
+  try {
+    await api.updateConversationMemorySettings(body);
+    setStatus(t("save", state.language));
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+async function handleSavePersonalPrefs(body) {
+  try {
+    await api.updatePersonalPreferences(body);
+    setStatus(t("save", state.language));
+    await refreshWorkspaceData();
+  } catch (err) {
+    setStatus(mapErrorMessage(err.code, state.language), true);
+  }
+}
+
+function formatMessageWithContext(rawText) {
+  const attached = state.composer.attachedContextNodeIds;
+  if (!attached.length) return rawText.slice(0, MAX_MESSAGE_CHARS);
+  const graph = buildGalaxyGraph(state);
+  const labels = attached
+    .map((id) => graph.nodes.find((n) => n.id === id)?.label || id)
+    .slice(0, 4)
+    .map((lbl) => sanitizeText(lbl, 40));
+  const prefix = `[Context: ${labels.join(", ")}] `;
+  if (prefix.length >= MAX_MESSAGE_CHARS - 20) return rawText.slice(0, MAX_MESSAGE_CHARS);
+  return `${prefix}${rawText}`.slice(0, MAX_MESSAGE_CHARS);
+}
+
+async function submitComposerMessage(rawText, { voiceMode = false, voiceLanguage = null } = {}) {
+  if (!state.session.authenticated || state.composer.busy) return;
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return;
+  if (trimmed.length > MAX_MESSAGE_CHARS) {
+    setStatus(t("messageTooLong", state.language), true);
+    return;
+  }
+
+  const outboundText = formatMessageWithContext(trimmed);
   state = { ...state, composer: { ...state.composer, busy: true } };
   state = setDraft(state, "");
   $("composer-input").value = "";
-  state = { ...state, messages: [...state.messages, { role: "user", text }] };
+  updateCharCounter();
+  persistSnapshot();
+  state = {
+    ...state,
+    messages: [...state.messages, { role: "user", text: outboundText, voice_mode: voiceMode }],
+  };
   renderSessionChrome();
-  renderConversations();
+  renderConversationsView(state, viewDom, viewActions);
   setCoreState("thinking");
 
   try {
     if (state.composer.mode === "workflow") {
-      const res = await api.createWorkflowFromGoal(text, { autoRun: true });
+      const res = await api.createWorkflowFromGoal(outboundText, { autoRun: true });
       const wf = res.workflow;
       if (wf) {
         state = {
@@ -1044,8 +1700,9 @@ async function handleComposerSubmit(event) {
       setStatus(`Workflow · ${wf?.state || "created"}`);
     } else {
       const res = await api.sendChat({
-        message: text,
+        message: outboundText,
         mode: state.composer.mode,
+        voiceMode,
       });
       const replyText = res.reply || res.response || res.message || JSON.stringify(res);
       const wf = res.workflow || null;
@@ -1057,10 +1714,30 @@ async function handleComposerSubmit(event) {
       }
       state = {
         ...state,
-        messages: [...state.messages, { role: "assistant", text: replyText, workflow: wf }],
+        messages: [
+          ...state.messages,
+          {
+            role: "assistant",
+            text: replyText,
+            workflow: wf,
+            citations: res.citations,
+            evidence: res.evidence || res.evidence_items,
+            abstained: Boolean(res.abstained),
+            intent: res.intent,
+            tool: res.tool,
+            tool_calls: res.tool_calls,
+            action_preview: res.action_preview,
+            candidate_creation_allowed: Boolean(res.candidate_creation_allowed),
+            evidence_request_id: res.evidence_request_id || null,
+            language: res.language || voiceLanguage || undefined,
+          },
+        ],
       };
       if (state.activeDestination === "galaxy") navigateTo("conversations");
       setStatus("");
+      if (voiceMode && !state.ui.voiceMuted && state.data.voice?.tts_ready) {
+        voiceController.speak(replyText, res.language || voiceLanguage || state.ui.voiceLanguage);
+      }
     }
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
@@ -1068,61 +1745,36 @@ async function handleComposerSubmit(event) {
     state = { ...state, composer: { ...state.composer, busy: false } };
     setCoreState("idle");
     renderAll();
+    syncPolling();
   }
 }
 
-async function togglePushToTalk() {
-  const btn = $("voice-ptt-btn");
-  if (state.voiceActive && mediaRecorder) {
-    mediaRecorder.stop();
-    state = { ...state, voiceActive: false };
-    btn.setAttribute("aria-pressed", "false");
-    setCoreState("thinking");
-    return;
-  }
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    setStatus("Local microphone capture unavailable in this browser.", true);
-    return;
-  }
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    audioChunks = [];
-    mediaRecorder = new MediaRecorder(stream);
-    mediaRecorder.addEventListener("dataavailable", (e) => {
-      if (e.data && e.data.size > 0) audioChunks.push(e.data);
-    });
-    mediaRecorder.addEventListener("stop", async () => {
-      stream.getTracks().forEach((tr) => tr.stop());
-      const blob = new Blob(audioChunks, { type: "audio/wav" });
-      try {
-        const res = await api.transcribeVoice(blob, state.language);
-        const transcript = sanitizeText(res.text || res.transcript || "", 2000);
-        if (transcript) {
-          // Security: Voice fills the composer only; NEVER triggers approvals.
-          const input = $("composer-input");
-          input.value = transcript;
-          state = setDraft(state, transcript);
-          input.focus();
-          setStatus(t("voiceGuardNotice", state.language));
-        }
-      } catch (err) {
-        setStatus(mapErrorMessage(err.code, state.language), true);
-      } finally {
-        setCoreState("idle");
-      }
-    });
-    mediaRecorder.start();
-    state = { ...state, voiceActive: true };
-    btn.setAttribute("aria-pressed", "true");
-    setCoreState("listening");
-    setStatus(t("voiceGuardNotice", state.language));
-  } catch {
-    setStatus("Microphone permission denied.", true);
-    setCoreState("idle");
-  }
+function handleComposerSubmit(event) {
+  event.preventDefault();
+  submitComposerMessage($("composer-input").value);
 }
 
-// ---- Wire DOM listeners ----
+// ---- Lifecycle & Teardown ----
+function teardownShell() {
+  if (disposed) return;
+  disposed = true;
+  stopPolling();
+  clearTimeout(hoverTimers.side);
+  clearTimeout(hoverTimers.top);
+  hoverTimers.side = null;
+  hoverTimers.top = null;
+  clearTimeout(comboboxBlurTimer);
+  comboboxBlurTimer = null;
+  if (shellResizeObserver) {
+    shellResizeObserver.disconnect();
+    shellResizeObserver = null;
+  }
+  voiceController.dispose();
+  galaxyStage.dispose();
+  updateGalaxyHostMetrics();
+}
+
+// ---- Bind DOM events ----
 function bindEvents() {
   document.querySelectorAll("#destinations-nav [data-dest]").forEach((btn) => {
     btn.addEventListener("click", () => navigateTo(btn.dataset.dest));
@@ -1130,21 +1782,21 @@ function bindEvents() {
 
   $("lang-toggle").addEventListener("click", () => {
     state = setLanguage(state, state.language === "en" ? "ar" : "en");
-    savePrefs(state);
+    saveDisplayPrefs(state);
     renderAll();
   });
 
   $("pin-sidebar").addEventListener("click", () => {
     state.shell.sidebarPinned = !state.shell.sidebarPinned;
     state.shell.sidebarOpen = state.shell.sidebarPinned;
-    savePrefs(state);
+    saveDisplayPrefs(state);
     applyShellChrome();
   });
 
   $("side-edge").addEventListener("click", () => {
     state.shell.sidebarOpen = !state.shell.sidebarOpen;
     if (!state.shell.sidebarOpen) state.shell.sidebarPinned = false;
-    savePrefs(state);
+    saveDisplayPrefs(state);
     applyShellChrome();
   });
 
@@ -1158,7 +1810,6 @@ function bindEvents() {
     applyShellChrome();
   });
 
-  // Optional hover reveal (pointer only)
   for (const [key, edgeId, panelId] of [
     ["side", "side-edge", "sidebar"],
     ["top", "top-edge", "toolbar"],
@@ -1182,32 +1833,19 @@ function bindEvents() {
     $(panelId).addEventListener("pointerleave", leave);
   }
 
-  // Scope selectors (human-readable names)
-  $("workspace-select").addEventListener("change", async (e) => {
-    const nextId = e.target.value || null;
-    try {
-      if (nextId) await api.selectWorkspace(nextId);
-      else await api.clearWorkspace();
-      state = setWorkspaceScope(state, nextId);
-      $("composer-input").value = getDraft(state);
-      await refreshWorkspaceData();
-    } catch (err) {
-      setStatus(mapErrorMessage(err.code, state.language), true);
-      renderScopeSelectors();
-    }
+  // Scope selectors
+  $("workspace-select").addEventListener("change", (e) => {
+    switchWorkspaceScope(e.target.value || null);
   });
-
   $("project-select").addEventListener("change", (e) => {
-    state = setProjectScope(state, e.target.value || null);
-    $("composer-input").value = getDraft(state);
-    renderAll();
+    switchProjectScope(e.target.value || null);
   });
 
+  // Search & filters
   $("global-search").addEventListener("input", (e) => {
     state = { ...state, searchQuery: sanitizeText(e.target.value, 160) };
     renderGalaxy();
   });
-
   $("reset-filters-btn").addEventListener("click", () => {
     state = {
       ...state,
@@ -1218,15 +1856,123 @@ function bindEvents() {
     renderGalaxy();
   });
 
+  // Explore combobox
+  const combobox = $("explore-combobox");
+  combobox.addEventListener("input", (e) => renderComboboxSuggestions(e.target.value));
+  combobox.addEventListener("focus", (e) => {
+    if (e.target.value.trim()) renderComboboxSuggestions(e.target.value);
+  });
+  combobox.addEventListener("blur", () => {
+    clearTimeout(comboboxBlurTimer);
+    comboboxBlurTimer = setTimeout(() => {
+      comboboxBlurTimer = null;
+      closeCombobox();
+    }, 120);
+  });
+  combobox.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if ($("explore-suggestions").hidden) renderComboboxSuggestions(combobox.value);
+      else moveComboboxActive(1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      moveComboboxActive(-1);
+    } else if (e.key === "Enter" && !$("explore-suggestions").hidden && comboboxActiveIdx >= 0) {
+      e.preventDefault();
+      const target = comboboxItems[comboboxActiveIdx];
+      if (target) {
+        combobox.value = target.label;
+        closeCombobox();
+        selectAndFocusNode(target.id);
+      }
+    } else if (e.key === "Escape" && !$("explore-suggestions").hidden) {
+      e.stopPropagation();
+      closeCombobox();
+    }
+  });
+
+  // Browse nodes dialog
+  $("btn-browse-nodes").addEventListener("click", openBrowseDialog);
+  $("browse-nodes-close").addEventListener("click", () => $("browse-nodes-dialog").close());
+  $("browse-nodes-dialog").addEventListener("close", () => {
+    if (returnFocusEl && typeof returnFocusEl.focus === "function") returnFocusEl.focus();
+    returnFocusEl = null;
+  });
+  $("browse-nodes-search").addEventListener("input", (e) => {
+    browseQuery = e.target.value;
+    browsePage = 0;
+    renderBrowseNodesDialog();
+  });
+  $("browse-nodes-prev").addEventListener("click", () => {
+    browsePage = Math.max(0, browsePage - 1);
+    renderBrowseNodesDialog();
+  });
+  $("browse-nodes-next").addEventListener("click", () => {
+    browsePage += 1;
+    renderBrowseNodesDialog();
+  });
+
+  // Display popover & FPS controls (synced with Settings)
+  $("btn-display-popover").addEventListener("click", () => {
+    const pop = $("display-popover");
+    const nextOpen = pop.hidden;
+    pop.hidden = !nextOpen;
+    $("btn-display-popover").setAttribute("aria-expanded", String(nextOpen));
+    if (nextOpen) {
+      returnFocusEl = $("btn-display-popover");
+      updateRenderBadge();
+    }
+  });
+  $("btn-display-popover-close").addEventListener("click", () => {
+    closeDisplayPopover();
+    $("btn-display-popover").focus();
+  });
+  $("display-fps-30").addEventListener("click", () => applyFpsCap(30));
+  $("display-fps-60").addEventListener("click", () => applyFpsCap(60));
+  $("settings-fps-30").addEventListener("click", () => applyFpsCap(30));
+  $("settings-fps-60").addEventListener("click", () => applyFpsCap(60));
+
+  $("display-reduced-motion").addEventListener("change", (e) => {
+    state.shell.reducedMotion = e.target.checked;
+    galaxyStage.setDisplayOptions({ reducedMotion: state.shell.reducedMotion });
+    saveDisplayPrefs(state);
+    applyShellChrome();
+  });
+  $("display-show-edges").addEventListener("change", (e) => {
+    state.ui.showEdges = e.target.checked;
+    galaxyStage.setDisplayOptions({ showEdges: state.ui.showEdges });
+    saveDisplayPrefs(state);
+  });
+  $("display-node-scale").addEventListener("input", (e) => {
+    const val = Math.min(1.6, Math.max(0.6, Number(e.target.value) || 1));
+    state.ui.nodeScale = val;
+    $("display-node-scale-val").textContent = `${val.toFixed(1)}×`;
+    galaxyStage.setDisplayOptions({ nodeScale: val });
+    saveDisplayPrefs(state);
+  });
+  $("display-show-core").addEventListener("change", (e) => {
+    state.shell.showCore = e.target.checked;
+    saveDisplayPrefs(state);
+    applyShellChrome();
+  });
+
+  document.addEventListener("pointerdown", (e) => {
+    const pop = $("display-popover");
+    if (!pop.hidden && !pop.contains(e.target) && !$("btn-display-popover").contains(e.target)) {
+      closeDisplayPopover();
+    }
+  });
+
   // Camera controls
   $("cam-zoom-in").addEventListener("click", () => galaxyStage.zoomBy(1.2));
   $("cam-zoom-out").addEventListener("click", () => galaxyStage.zoomBy(0.83));
   $("cam-reset").addEventListener("click", () => galaxyStage.resetView());
 
-  // Inspector tabs with keyboard arrow support
+  // Inspector tabs (RTL-aware ArrowLeft/ArrowRight)
   document.querySelectorAll("[data-inspector-tab]").forEach((tabBtn) => {
     tabBtn.addEventListener("click", () => {
       state = setInspectorTab(state, tabBtn.dataset.inspectorTab);
+      persistSnapshot();
       renderInspector();
     });
     tabBtn.addEventListener("keydown", (e) => {
@@ -1236,6 +1982,7 @@ function bindEvents() {
       const delta = (e.key === "ArrowRight" ? 1 : -1) * (state.dir === "rtl" ? -1 : 1);
       const next = INSPECTOR_TABS[(idx + delta + INSPECTOR_TABS.length) % INSPECTOR_TABS.length];
       state = setInspectorTab(state, next);
+      persistSnapshot();
       renderInspector();
       $(`tab-btn-${next}`).focus();
     });
@@ -1258,28 +2005,128 @@ function bindEvents() {
   });
   $("insp-clear-sel").addEventListener("click", () => {
     state = { ...state, selectedNodeId: null };
+    persistSnapshot();
     renderGalaxy();
     renderInspector();
   });
 
   // Composer & Voice
   $("composer-input").addEventListener("input", (e) => {
-    state = setDraft(state, e.target.value);
+    const val = e.target.value;
+    state = setDraft(state, val);
+    updateCharCounter();
+    persistSnapshot();
   });
   $("composer-mode").addEventListener("change", (e) => {
     state = setComposerMode(state, e.target.value);
     $("composer-input").placeholder = getComposerPlaceholder(state);
+    persistSnapshot();
   });
   $("composer-form").addEventListener("submit", handleComposerSubmit);
-  $("voice-ptt-btn").addEventListener("click", togglePushToTalk);
 
-  // Refresh triggers
-  for (const id of ["galaxy-refresh", "projects-refresh", "automations-refresh", "knowledge-refresh", "tools-refresh"]) {
+  $("btn-voice-ptt").addEventListener("click", () => {
+    if (!state.session.authenticated) return;
+    if (voiceController.getState().recording) voiceController.stopRecording();
+    else voiceController.startRecording();
+  });
+  $("btn-voice-stop").addEventListener("click", () => {
+    voiceController.stopSpeaking();
+    if (voiceController.getState().recording) voiceController.stopRecording();
+  });
+  $("btn-voice-mute").addEventListener("click", () => {
+    const nextMuted = !voiceController.getState().muted;
+    voiceController.setMuted(nextMuted);
+    state.ui.voiceMuted = nextMuted;
+    saveDisplayPrefs(state);
+  });
+  $("voice-lang-select").addEventListener("change", (e) => {
+    voiceController.setLanguage(e.target.value);
+    state.ui.voiceLanguage = voiceController.getState().language;
+    saveDisplayPrefs(state);
+  });
+
+  // Collapsible forms: Create Project & Propose Memory Candidate
+  $("btn-new-project").addEventListener("click", () => {
+    const form = $("project-create-form");
+    const open = form.hidden;
+    form.hidden = !open;
+    $("btn-new-project").setAttribute("aria-expanded", String(open));
+    if (open) $("project-create-name").focus();
+  });
+  $("project-create-cancel").addEventListener("click", () => {
+    $("project-create-form").hidden = true;
+    $("btn-new-project").setAttribute("aria-expanded", "false");
+  });
+  $("project-create-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("project-create-name").value.trim();
+    const description = $("project-create-desc").value.trim();
+    if (!name) return;
+    try {
+      await api.createProject({ name, description });
+      $("project-create-name").value = "";
+      $("project-create-desc").value = "";
+      $("project-create-form").hidden = true;
+      $("btn-new-project").setAttribute("aria-expanded", "false");
+      await refreshWorkspaceData();
+    } catch (err) {
+      setStatus(mapErrorMessage(err.code, state.language), true);
+    }
+  });
+
+  $("btn-new-memory-candidate").addEventListener("click", () => {
+    const form = $("memory-candidate-form");
+    const open = form.hidden;
+    form.hidden = !open;
+    $("btn-new-memory-candidate").setAttribute("aria-expanded", String(open));
+    if (open) $("memory-candidate-content").focus();
+  });
+  $("memory-candidate-cancel").addEventListener("click", () => {
+    $("memory-candidate-form").hidden = true;
+    $("btn-new-memory-candidate").setAttribute("aria-expanded", "false");
+  });
+  $("memory-candidate-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const content = $("memory-candidate-content").value.trim();
+    if (!content) return;
+    try {
+      await api.createMemoryCandidate({ content });
+      $("memory-candidate-content").value = "";
+      $("memory-candidate-form").hidden = true;
+      $("btn-new-memory-candidate").setAttribute("aria-expanded", "false");
+      await refreshWorkspaceData();
+    } catch (err) {
+      setStatus(mapErrorMessage(err.code, state.language), true);
+    }
+  });
+
+  // View toggles
+  $("toggle-archived-tasks").addEventListener("change", (e) => {
+    state.ui.includeArchivedTasks = e.target.checked;
+    saveDisplayPrefs(state);
+    refreshWorkspaceData();
+  });
+  $("toggle-pending-skills").addEventListener("change", (e) => {
+    state.ui.showPendingSkills = e.target.checked;
+    saveDisplayPrefs(state);
+    refreshWorkspaceData();
+  });
+
+  // Refresh buttons
+  for (const id of [
+    "galaxy-refresh",
+    "btn-refresh-conversations",
+    "projects-refresh",
+    "automations-refresh",
+    "knowledge-refresh",
+    "tools-refresh",
+  ]) {
     $(id).addEventListener("click", () => refreshWorkspaceData());
   }
 
-  // Modals: Pairing & Approvals
+  // Pairing & Approvals modals
   const openPair = () => {
+    returnFocusEl = document.activeElement;
     $("pair-error").hidden = true;
     $("pair-code-input").value = "";
     if (!$("pair-dialog").open) $("pair-dialog").showModal();
@@ -1288,6 +2135,10 @@ function bindEvents() {
   $("pair-open-btn").addEventListener("click", openPair);
   $("galaxy-pair-cta").addEventListener("click", openPair);
   $("pair-dialog-close").addEventListener("click", () => $("pair-dialog").close());
+  $("pair-dialog").addEventListener("close", () => {
+    if (returnFocusEl && typeof returnFocusEl.focus === "function") returnFocusEl.focus();
+    returnFocusEl = null;
+  });
   $("pair-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const code = $("pair-code-input").value.trim();
@@ -1323,32 +2174,37 @@ function bindEvents() {
 
   $("approvals-trigger").addEventListener("click", openApprovalsDialog);
   $("approvals-dialog-close").addEventListener("click", () => $("approvals-dialog").close());
+  $("approvals-dialog").addEventListener("close", () => {
+    if (returnFocusEl && typeof returnFocusEl.focus === "function") returnFocusEl.focus();
+    returnFocusEl = null;
+  });
 
   // Settings preferences
   $("pref-pin-sidebar").addEventListener("change", (e) => {
     state.shell.sidebarPinned = e.target.checked;
     state.shell.sidebarOpen = e.target.checked;
-    savePrefs(state);
+    saveDisplayPrefs(state);
     applyShellChrome();
   });
   $("pref-edge-reveal").addEventListener("change", (e) => {
     state.shell.edgeReveal = e.target.checked;
-    savePrefs(state);
+    saveDisplayPrefs(state);
   });
   $("pref-reduced-motion").addEventListener("change", (e) => {
     state.shell.reducedMotion = e.target.checked;
-    savePrefs(state);
+    galaxyStage.setDisplayOptions({ reducedMotion: state.shell.reducedMotion });
+    saveDisplayPrefs(state);
     applyShellChrome();
   });
   $("pref-show-core").addEventListener("change", (e) => {
     state.shell.showCore = e.target.checked;
-    savePrefs(state);
+    saveDisplayPrefs(state);
     applyShellChrome();
   });
 
   // Global keyboard shortcuts
   document.addEventListener("keydown", (e) => {
-    if ($("pair-dialog").open || $("approvals-dialog").open) return;
+    if ($("pair-dialog").open || $("approvals-dialog").open || $("browse-nodes-dialog").open) return;
     if (e.altKey && !e.ctrlKey && !e.metaKey) {
       const k = e.key.toLowerCase();
       if (k === "s") {
@@ -1362,18 +2218,40 @@ function bindEvents() {
       }
     }
     if (e.key === "Escape") {
-      if (!state.shell.sidebarPinned && state.shell.sidebarOpen) {
+      if (!$("display-popover").hidden) {
+        closeDisplayPopover();
+        if (returnFocusEl && typeof returnFocusEl.focus === "function") returnFocusEl.focus();
+        returnFocusEl = null;
+      } else if (!state.shell.sidebarPinned && state.shell.sidebarOpen) {
         state.shell.sidebarOpen = false;
         applyShellChrome();
       } else if (state.selectedNodeId) {
         state = { ...state, selectedNodeId: null };
+        persistSnapshot();
         renderGalaxy();
         renderInspector();
       }
     }
   });
+
+  // Tab visibility & unload lifecycle
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      galaxyStage.pause();
+      stopPolling();
+    } else {
+      if (state.activeDestination === "galaxy") galaxyStage.resume();
+      syncPolling();
+    }
+    updateGalaxyHostMetrics();
+  });
+  window.addEventListener("pagehide", (event) => {
+    if (!event.persisted) teardownShell();
+  });
+  window.addEventListener("beforeunload", teardownShell);
 }
 
 bindEvents();
+startResizeObserver();
 renderAll();
 checkInitialSession();
