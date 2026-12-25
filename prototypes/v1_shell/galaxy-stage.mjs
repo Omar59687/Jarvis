@@ -12,14 +12,19 @@ import { sanitizeText } from "./v1-state.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const IDLE_LEASE_MS = 1000;
+const CLICK_DRAG_THRESHOLD_PX = 5;
 
 const CATEGORY_RING_RADIUS = Object.freeze({
   workspace: 0,
-  project: 118,
-  repository: 196,
-  workflow: 262,
-  memory: 318,
-  skill: 368,
+  project: 92,
+  repository: 136,
+  workflow: 174,
+  memory: 208,
+  skill: 240,
+  job: 270,
+  task: 298,
+  report: 324,
+  conversation: 348,
 });
 
 const CATEGORY_NODE_RADIUS = Object.freeze({
@@ -29,6 +34,23 @@ const CATEGORY_NODE_RADIUS = Object.freeze({
   workflow: 12,
   memory: 10,
   skill: 10,
+  job: 11,
+  task: 10,
+  report: 10,
+  conversation: 10,
+});
+
+const CATEGORY_PHASE = Object.freeze({
+  workspace: 0,
+  project: -Math.PI / 2,
+  repository: -Math.PI / 4,
+  workflow: 0,
+  memory: Math.PI / 6,
+  skill: Math.PI / 3,
+  job: Math.PI * 0.52,
+  task: -Math.PI * 0.72,
+  report: Math.PI * 0.78,
+  conversation: -Math.PI * 0.14,
 });
 
 function clamp(value, min, max) {
@@ -65,11 +87,7 @@ export function computeGalaxyLayout(nodes, edges, width = 900, height = 640) {
         y = cy;
       } else {
         const radius = category === "workspace" ? 68 * scale : baseRadius;
-        const phase = category === "project" ? -Math.PI / 2
-          : category === "repository" ? -Math.PI / 4
-          : category === "workflow" ? 0
-          : category === "memory" ? Math.PI / 6
-          : Math.PI / 3;
+        const phase = CATEGORY_PHASE[category] ?? Math.PI / 3;
         const angle = phase + (idx / Math.max(count, 1)) * Math.PI * 2;
         x = cx + Math.cos(angle) * radius;
         y = cy + Math.sin(angle) * radius;
@@ -143,6 +161,7 @@ function createSvgGalaxyStage(
   const view = { x: 0, y: 0, zoom: 1 };
   let lastData = { nodes: [], edges: [], selectedNodeId: null };
   let dragging = false;
+  let dragMoved = false;
   let dragStart = { x: 0, y: 0, vx: 0, vy: 0 };
   let disposed = false;
   let paused = false;
@@ -199,7 +218,7 @@ function createSvgGalaxyStage(
 
   function renderRings(cx, cy, scale) {
     ringsGroup.replaceChildren();
-    for (const r of [118, 196, 262, 318, 368]) {
+    for (const r of [92, 136, 174, 208, 240, 270, 298, 324, 348]) {
       svgEl("circle", {
         cx,
         cy,
@@ -316,19 +335,31 @@ function createSvgGalaxyStage(
   const onPointerDown = (event) => {
     if (disposed || event.target.closest?.(".galaxy-node")) return;
     dragging = true;
+    dragMoved = false;
     dragStart = { x: event.clientX, y: event.clientY, vx: view.x, vy: view.y };
     svg.setPointerCapture?.(event.pointerId);
     renewIdleLease();
   };
   const onPointerMove = (event) => {
     if (disposed || !dragging) return;
-    view.x = dragStart.vx + (event.clientX - dragStart.x);
-    view.y = dragStart.vy + (event.clientY - dragStart.y);
+    const dx = event.clientX - dragStart.x;
+    const dy = event.clientY - dragStart.y;
+    if (Math.hypot(dx, dy) >= CLICK_DRAG_THRESHOLD_PX) dragMoved = true;
+    view.x = dragStart.vx + dx;
+    view.y = dragStart.vy + dy;
     applyTransform();
     renewIdleLease();
   };
-  const endDrag = () => {
+  const endDrag = (event) => {
+    const wasClick = dragging
+      && !dragMoved
+      && event?.type === "pointerup"
+      && event.button === 0
+      && !event.target?.closest?.(".galaxy-node");
     dragging = false;
+    if (wasClick) {
+      onSelectNode(null);
+    }
     renewIdleLease();
   };
   const onWheel = (event) => {
@@ -474,7 +505,11 @@ export function createGalaxyStage(container, callbacks = {}) {
         activeStage.setFrameRate(pendingFps);
         if (lastGraph) activeStage.render(lastGraph, lastRenderOpts);
         if (explicitWebGLCamera) activeStage.setCameraState(explicitWebGLCamera);
-        if (pendingFocusId) activeStage.focusNode(pendingFocusId);
+        if (pendingFocusId) {
+          const focusId = pendingFocusId;
+          pendingFocusId = null;
+          activeStage.focusNode(focusId);
+        }
       })
       .catch(() => {
         // Module unavailable or WebGL failed to load — keep SVG fallback active.

@@ -68,9 +68,98 @@ const ACTIVE_TERMINAL_STATES = new Set([
   "quarantined",
 ]);
 
+export const EDGE_RELATIONSHIP_LABELS = Object.freeze({
+  contains: Object.freeze({
+    outgoing: Object.freeze({ en: "Contains", ar: "يحتوي على" }),
+    incoming: Object.freeze({ en: "Part of", ar: "جزء من" }),
+  }),
+  owns: Object.freeze({
+    outgoing: Object.freeze({ en: "Owns", ar: "يمتلك" }),
+    incoming: Object.freeze({ en: "Owned by", ar: "مملوك لـ" }),
+  }),
+  targets: Object.freeze({
+    outgoing: Object.freeze({ en: "Targets", ar: "يستهدف" }),
+    incoming: Object.freeze({ en: "Targeted by", ar: "مستهدف من" }),
+  }),
+  runs: Object.freeze({
+    outgoing: Object.freeze({ en: "Runs", ar: "يشغّل" }),
+    incoming: Object.freeze({ en: "Run by", ar: "يُشغَّل بواسطة" }),
+  }),
+  automates: Object.freeze({
+    outgoing: Object.freeze({ en: "Automates", ar: "يؤتمت" }),
+    incoming: Object.freeze({ en: "Automated by", ar: "مؤتمت بواسطة" }),
+  }),
+  tracks: Object.freeze({
+    outgoing: Object.freeze({ en: "Tracks", ar: "يتتبّع" }),
+    incoming: Object.freeze({ en: "Tracked by", ar: "متتبَّع من" }),
+  }),
+  remembers: Object.freeze({
+    outgoing: Object.freeze({ en: "Remembers", ar: "يتذكّر" }),
+    incoming: Object.freeze({ en: "Stored in", ar: "محفوظ في" }),
+  }),
+  reports: Object.freeze({
+    outgoing: Object.freeze({ en: "Reports", ar: "يُصدر تقارير" }),
+    incoming: Object.freeze({ en: "Reported for", ar: "تقرير لـ" }),
+  }),
+  equips: Object.freeze({
+    outgoing: Object.freeze({ en: "Equips", ar: "يزوّد بـ" }),
+    incoming: Object.freeze({ en: "Equipped in", ar: "مُتاح في" }),
+  }),
+  discusses: Object.freeze({
+    outgoing: Object.freeze({ en: "Discusses", ar: "يناقش" }),
+    incoming: Object.freeze({ en: "Discussed in", ar: "نوقش في" }),
+  }),
+});
+
+/**
+ * Format a Galaxy graph edge relative to a perspective node with EN/AR labels
+ * and RTL-aware direction arrows.
+ */
+export function formatEdgeRelationship(edge, perspectiveNodeId, lang = "en") {
+  const isRtl = lang === "ar";
+  const isOutgoing = Boolean(edge && edge.from === perspectiveNodeId);
+  const direction = isOutgoing ? "outgoing" : "incoming";
+  const arrow = isRtl ? (isOutgoing ? "←" : "→") : (isOutgoing ? "→" : "←");
+  const entry = edge && EDGE_RELATIONSHIP_LABELS[edge.kind];
+  const label = entry
+    ? entry[direction][isRtl ? "ar" : "en"]
+    : (sanitizeText(edge?.kind || "", 60).trim() || (isRtl ? "مرتبط بـ" : "Related to"));
+  return { label, direction, arrow };
+}
+
+const STATUS_LABELS = Object.freeze({
+  draft: Object.freeze({ en: "Draft", ar: "مسودة" }),
+  active: Object.freeze({ en: "Active", ar: "نشط" }),
+  running: Object.freeze({ en: "Running", ar: "قيد التشغيل" }),
+  queued: Object.freeze({ en: "Queued", ar: "في الانتظار" }),
+  completed: Object.freeze({ en: "Completed", ar: "مكتمل" }),
+  failed: Object.freeze({ en: "Failed", ar: "فشل" }),
+  cancelled: Object.freeze({ en: "Cancelled", ar: "ملغى" }),
+  paused: Object.freeze({ en: "Paused", ar: "متوقف مؤقتًا" }),
+  awaiting_approval: Object.freeze({ en: "Awaiting approval", ar: "بانتظار الموافقة" }),
+  approved: Object.freeze({ en: "Approved", ar: "معتمد" }),
+  pending: Object.freeze({ en: "Pending", ar: "معلق" }),
+  revoked: Object.freeze({ en: "Revoked", ar: "ملغى الصلاحية" }),
+  gated: Object.freeze({ en: "Gated", ar: "مقيّد" }),
+  disabled: Object.freeze({ en: "Disabled", ar: "معطّل" }),
+});
+
+/**
+ * Format a backend status token into a human-friendly EN or AR label.
+ */
+export function formatStatusLabel(status, lang = "en") {
+  const isAr = lang === "ar";
+  const key = sanitizeText(status, 80).trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const entry = STATUS_LABELS[key];
+  if (entry) return isAr ? entry.ar : entry.en;
+  if (!key) return isAr ? "الحالة غير متاحة" : "Status unavailable";
+  const readable = key.replace(/_/g, " ");
+  return isAr ? readable : `${readable.charAt(0).toUpperCase()}${readable.slice(1)}`;
+}
+
 export const LABELS = Object.freeze({
   brand: { en: "Jarvis", ar: "جارفس" },
-  brandSub: { en: "V1 Unified Shell", ar: "الواجهة الموحدة V1" },
+  brandSub: { en: "Local Assistant", ar: "المساعد المحلي" },
   toggleSidebar: { en: "Toggle navigation", ar: "تبديل قائمة التنقل" },
   toggleToolbar: { en: "Toggle top toolbar", ar: "تبديل الشريط العلوي" },
   pinSidebar: { en: "Pin navigation", ar: "تثبيت قائمة التنقل" },
@@ -89,8 +178,10 @@ export const LABELS = Object.freeze({
   approvals: { en: "Approvals", ar: "الموافقات" },
   pairBrowser: { en: "Pair browser", ar: "ربط المتصفح" },
   signOut: { en: "Sign out", ar: "تسجيل الخروج" },
-  paired: { en: "Paired locally", ar: "مربوط محليًا" },
+  paired: { en: "Connected", ar: "متصل" },
+  pairedLocal: { en: "Connected", ar: "متصل" },
   unpaired: { en: "Not paired", ar: "غير مربوط" },
+  allWorkspacesOption: { en: "All workspaces (General)", ar: "جميع مساحات العمل (عام)" },
   pairTitle: { en: "Pair this browser with Jarvis", ar: "اربط هذا المتصفح بجارفس" },
   pairHint: {
     en: "Enter the one-time pairing code displayed in your local Jarvis service terminal.",
@@ -150,7 +241,11 @@ export const LABELS = Object.freeze({
     en: "Select a node from the Galaxy or Explore list to inspect it. Selection never attaches context automatically.",
     ar: "اختر عقدة من المجرة أو قائمة الاستكشاف لفحصها. لا يُرفق الاختيار تلقائيًا بالسياق.",
   },
-  openRecord: { en: "Open record", ar: "فتح السجل" },
+  openRecord: { en: "Open", ar: "فتح" },
+  openInGalaxy: { en: "Open in Galaxy", ar: "عرض في المجرة" },
+  attachContext: { en: "Attach to chat", ar: "إرفاق بالمحادثة" },
+  detachContext: { en: "Attached to chat", ar: "مرفق بالمحادثة" },
+  filteredOutBadge: { en: "Hidden by active filter", ar: "مخفي بسبب التصفية النشطة" },
   focusNode: { en: "Focus", ar: "تركيز" },
   askWithContext: { en: "Ask with context", ar: "اسأل مع السياق" },
   clearSelection: { en: "Clear", ar: "مسح" },
@@ -193,9 +288,21 @@ export const LABELS = Object.freeze({
   browseEmpty: { en: "No items match your filter.", ar: "لا توجد عناصر مطابقة للبحث." },
 
   // Composer & Voice
-  mode_general: { en: "General chat", ar: "دردشة عامة" },
-  mode_evidence: { en: "Knowledge (grounded)", ar: "المعرفة (موثقة)" },
-  mode_workflow: { en: "Workflow goal", ar: "هدف سير عمل" },
+  mode_general: { en: "Chat", ar: "محادثة" },
+  mode_evidence: { en: "Ask your docs", ar: "اسأل مستنداتك" },
+  mode_workflow: { en: "Plan a workflow", ar: "خطّط سير عمل" },
+  modeGeneral: { en: "Chat", ar: "محادثة" },
+  modeEvidence: { en: "Ask your docs", ar: "اسأل مستنداتك" },
+  modeWorkflow: { en: "Plan a workflow", ar: "خطّط سير عمل" },
+  composerHint: {
+    en: "Press Enter to send · Shift+Enter for a new line",
+    ar: "اضغط Enter للإرسال · Shift+Enter لسطر جديد",
+  },
+  thinkingReply: { en: "Jarvis is thinking…", ar: "جارفيس يفكّر…" },
+  voiceMutedNotice: {
+    en: "Voice replies are muted. Unmute to play audio.",
+    ar: "الردود الصوتية مكتومة. ألغِ الكتم للتشغيل.",
+  },
   composerSend: { en: "Send", ar: "إرسال" },
   messageTooLong: {
     en: "Message exceeds the 1,000-character backend limit.",
@@ -244,10 +351,11 @@ export const LABELS = Object.freeze({
     ar: "اربط هذا المتصفح لبدء التحدث مع جارفس…",
   },
 
-  coreIdle: { en: "Idle", ar: "خامل" },
+  coreIdle: { en: "Ready", ar: "جاهز" },
   coreListening: { en: "Listening", ar: "يستمع" },
   coreThinking: { en: "Thinking", ar: "يفكر" },
   coreSpeaking: { en: "Speaking", ar: "يتحدث" },
+  coreError: { en: "Needs attention", ar: "يتطلب انتباهاً" },
 
   // Approvals & actions
   approvalCardTitle: { en: "Approval required", ar: "موافقة مطلوبة" },
@@ -266,7 +374,8 @@ export const LABELS = Object.freeze({
   scopeReadOnly: { en: "Read-only context paths", ar: "مسارات السياق للقراءة فقط" },
   scopeWritable: { en: "Writable paths", ar: "المسارات القابلة للكتابة" },
   scopeCreatable: { en: "Creatable paths", ar: "المسارات القابلة للإنشاء" },
-  scopeEmpty: { en: "None declared", ar: "لا يوجد" },
+  scopeEmpty: { en: "None yet", ar: "لا يوجد بعد" },
+  noneDeclared: { en: "None yet", ar: "لا يوجد بعد" },
   patchDiffTitle: { en: "Patch & Artifacts", ar: "التصحيح والمخرجات" },
   noApprovalsPending: { en: "No pending approvals.", ar: "لا توجد موافقات معلقة." },
   noWorkflowsYet: {
@@ -400,8 +509,58 @@ export const LABELS = Object.freeze({
   statusPlanReady: { en: "Plan ready", ar: "الخطة جاهزة" },
   statusReadOnly: { en: "Read-only", ar: "للقراءة فقط" },
   statusSimulated: { en: "Simulated", ar: "محاكاة" },
-  statusUnavailable: { en: "Unavailable", ar: "غير متاح" },
+  statusUnavailable: { en: "Status unavailable", ar: "الحالة غير متاحة" },
   statusGated: { en: "Gated", ar: "مقيّد" },
+  diagnosticsLabel: { en: "Technical diagnostics", ar: "التشخيصات التقنية" },
+
+  // Onboarding & guided empty states
+  welcomeTitle: { en: "Welcome to Jarvis", ar: "مرحبًا بك في جارفيس" },
+  welcomeBody: {
+    en: "Your private, local-first assistant. Connect this browser, pick a workspace, and start a conversation or workflow.",
+    ar: "مساعدك الخاص والمحلي أولًا. اربط هذا المتصفح واختر مساحة عمل ثم ابدأ محادثة أو سير عمل.",
+  },
+  welcomeStepPair: {
+    en: "Connect this browser using the one-time code in your local Jarvis terminal.",
+    ar: "اربط هذا المتصفح باستخدام الرمز المؤقت الظاهر في طرفية جارفيس المحلية.",
+  },
+  welcomeStepWorkspace: {
+    en: "Choose a workspace or stay in General to keep your projects organized.",
+    ar: "اختر مساحة عمل أو ابقَ في الوضع العام لإبقاء مشاريعك منظمة.",
+  },
+  welcomeStepChat: {
+    en: "Ask a question, search your documents, or describe a workflow goal below.",
+    ar: "اطرح سؤالًا أو ابحث في مستنداتك أو صف هدف سير عمل في الأسفل.",
+  },
+  emptyGalaxyTitle: { en: "Your Galaxy is quiet for now", ar: "مجرتك هادئة حاليًا" },
+  emptyGalaxyHint: {
+    en: "Connect your browser and select a workspace to see your projects, repositories, workflows, memories, and skills mapped together.",
+    ar: "اربط متصفحك واختر مساحة عمل لرؤية مشاريعك ومستودعاتك وسير عملك وذكرياتك ومهاراتك مرتبطةً معًا.",
+  },
+  emptyConversationsTitle: { en: "No conversations yet", ar: "لا توجد محادثات بعد" },
+  emptyConversationsHint: {
+    en: "Start a chat below to ask questions, explore documents, or plan multi-step work.",
+    ar: "ابدأ محادثة في الأسفل لطرح الأسئلة أو استكشاف مستنداتك أو تخطيط مهام متعددة الخطوات.",
+  },
+  emptyProjectsTitle: { en: "No projects in this workspace", ar: "لا توجد مشاريع في مساحة العمل هذه" },
+  emptyProjectsHint: {
+    en: "Create a project to group tasks, plans, and linked repositories in one place.",
+    ar: "أنشئ مشروعًا لتجميع المهام والخطط والمستودعات المرتبطة في مكان واحد.",
+  },
+  emptyAutomationsTitle: { en: "No automations running yet", ar: "لا توجد أتمتة قيد التشغيل بعد" },
+  emptyAutomationsHint: {
+    en: "Switch the composer to Plan a workflow and describe what you want to accomplish.",
+    ar: "بدّل وضع المحادثة إلى «خطّط سير عمل» وصف ما تريد إنجازه.",
+  },
+  emptyKnowledgeTitle: { en: "Your knowledge library is empty", ar: "مكتبة المعرفة فارغة" },
+  emptyKnowledgeHint: {
+    en: "Connect a repository or propose a memory so Jarvis can give grounded answers with sources.",
+    ar: "اربط مستودعًا أو اقترح ذكرى ليتمكّن جارفيس من تقديم إجابات موثقة بالمصادر.",
+  },
+  emptyToolsTitle: { en: "No tools or skills available yet", ar: "لا توجد أدوات أو مهارات متاحة بعد" },
+  emptyToolsHint: {
+    en: "Approved skills and connected integrations appear here once enabled for this workspace.",
+    ar: "تظهر المهارات المعتمدة والتكاملات المتصلة هنا بعد تفعيلها لمساحة العمل هذه.",
+  },
 
   // Explicit gated / unavailable & health notices
   executionGatedNotice: {
@@ -461,16 +620,16 @@ export const LABELS = Object.freeze({
 
 const ERROR_MESSAGES = Object.freeze({
   authentication_required: {
-    en: "Your local session expired. Pair this browser again.",
-    ar: "انتهت جلستك المحلية. أعد ربط هذا المتصفح.",
+    en: "Your local session has expired. Pair this browser again using the code in your Jarvis terminal.",
+    ar: "انتهت جلستك المحلية. أعد ربط هذا المتصفح باستخدام الرمز في طرفية جارفيس.",
   },
   csrf_rejected: {
-    en: "Local CSRF check failed. Reload and pair again.",
-    ar: "فشل التحقق المحلي من CSRF. أعد التحميل والربط.",
+    en: "Your security token could not be verified. Reload the page and reconnect your browser.",
+    ar: "تعذّر التحقق من رمز الأمان المحلي. أعد تحميل الصفحة وأعد ربط المتصفح.",
   },
   pairing_rejected: {
-    en: "Pairing code was rejected or expired.",
-    ar: "تم رفض رمز الربط أو انتهت صلاحيته.",
+    en: "That pairing code didn't match or has expired. Generate a fresh code in your local Jarvis terminal and try again.",
+    ar: "لم يتطابق رمز الربط أو انتهت صلاحيته. أنشئ رمزًا جديدًا في طرفية جارفيس المحلية ثم أعد المحاولة.",
   },
   voice_approval_forbidden: {
     en: "Blocked: approvals cannot be authorized by voice. Click the Approve button directly.",
@@ -481,100 +640,196 @@ const ERROR_MESSAGES = Object.freeze({
     ar: "محظور: يلزم نقر بشري صريح لاعتماد هذا الإجراء.",
   },
   approval_confirmation_required: {
-    en: "Blocked: explicit confirmation is required.",
-    ar: "محظور: التأكيد الصريح مطلوب.",
+    en: "Blocked: please confirm this action explicitly before continuing.",
+    ar: "محظور: يرجى تأكيد هذا الإجراء صراحةً قبل المتابعة.",
   },
   explicit_review_required: {
-    en: "Blocked: explicit snapshot review and revision confirmation are required.",
-    ar: "محظور: يلزم مراجعة اللقطة وتأكيد رقم المراجعة صراحةً.",
+    en: "Blocked: review the snapshot and confirm the revision before approving.",
+    ar: "محظور: راجع اللقطة وأكّد المراجعة قبل الاعتماد.",
   },
   approval_digest_invalid: {
-    en: "Blocked: missing or invalid SHA-256 approval digest.",
-    ar: "محظور: بصمة الموافقة SHA-256 مفقودة أو غير صالحة.",
+    en: "Blocked: this approval's verification fingerprint is missing or invalid. Refresh the item and try again.",
+    ar: "محظور: بصمة التحقق لهذه الموافقة مفقودة أو غير صالحة. حدّث العنصر وأعد المحاولة.",
   },
   candidate_changed: {
-    en: "This memory candidate changed since you opened it. Refresh and review again.",
-    ar: "تغيّر مقترح الذاكرة منذ فتحه. حدّث الصفحة وراجعه مجددًا.",
+    en: "This memory candidate changed since you opened it. Refresh and review the latest version.",
+    ar: "تغيّر مقترح الذاكرة منذ فتحه. حدّث الصفحة وراجع النسخة الأحدث.",
   },
   candidate_unavailable: {
-    en: "The requested memory candidate is unavailable.",
-    ar: "مقترح الذاكرة المطلوب غير متاح.",
+    en: "That memory candidate is no longer available. Refresh the list to see current items.",
+    ar: "مقترح الذاكرة المطلوب لم يعد متاحًا. حدّث القائمة لعرض العناصر الحالية.",
   },
   workspace_selection_required: {
-    en: "Select a workspace before performing this action.",
-    ar: "اختر مساحة عمل قبل تنفيذ هذا الإجراء.",
+    en: "Select a workspace from the header before performing this action.",
+    ar: "اختر مساحة عمل من الشريط العلوي قبل تنفيذ هذا الإجراء.",
+  },
+  workspace_unavailable: {
+    en: "The selected workspace could not be found or loaded. Choose another workspace or refresh the page.",
+    ar: "تعذّر العثور على مساحة العمل المحددة أو تحميلها. اختر مساحة عمل أخرى أو حدّث الصفحة.",
+  },
+  workspace_selection_changed: {
+    en: "Your active workspace changed while this action was pending. Review the current workspace and try again.",
+    ar: "تغيّرت مساحة العمل النشطة أثناء انتظار هذا الإجراء. راجع مساحة العمل الحالية ثم أعد المحاولة.",
   },
   workflow_step_not_awaiting_approval: {
-    en: "This step is no longer awaiting approval.",
-    ar: "هذه الخطوة لم تعد بانتظار الموافقة.",
+    en: "This step is no longer awaiting approval. Refresh the workflow to check its latest status.",
+    ar: "هذه الخطوة لم تعد بانتظار الموافقة. حدّث سير العمل لمعرفة أحدث حالة.",
+  },
+  workflow_planner_failed: {
+    en: "Jarvis couldn't build a workflow plan for that goal. Try rephrasing it more specifically, or check your local model in Settings.",
+    ar: "تعذّر على جارفيس إنشاء خطة سير عمل لهذا الهدف. جرّب إعادة صياغته بوضوح أكبر أو تحقّق من النموذج المحلي في الإعدادات.",
   },
   job_not_plan_ready: {
-    en: "This engineering job is not in a plan_ready state.",
-    ar: "مهمة الهندسة هذه ليست في حالة plan_ready.",
+    en: "This engineering job doesn't have a plan ready for approval yet. Refresh to check its progress.",
+    ar: "مهمة الهندسة هذه لا تحتوي على خطة جاهزة للموافقة بعد. حدّث الصفحة لمتابعة التقدّم.",
   },
   real_execution_disabled: {
-    en: "Real execution is gated pending independent host security review.",
-    ar: "التنفيذ الفعلي مقيّد لحين مراجعة أمنية مستقلة للمضيف.",
+    en: "Live execution is paused pending host security review. Planning and read-only inspection remain available.",
+    ar: "التنفيذ المباشر متوقف مؤقتًا لحين مراجعة أمنية للمضيف. يظل التخطيط والفحص للقراءة فقط متاحين.",
   },
   cross_origin_rejected: {
-    en: "Blocked: only same-origin /api/v1 requests are allowed.",
-    ar: "محظور: يُسمح فقط بطلبات /api/v1 من نفس المصدر.",
+    en: "Blocked for security: requests must come from this local Jarvis page. Reload the app and try again.",
+    ar: "محظور لأسباب أمنية: يجب أن تأتي الطلبات من صفحة جارفيس المحلية نفسها. أعد التحميل وحاول مجددًا.",
   },
   workspace_access_denied: {
-    en: "Access denied for the selected workspace.",
-    ar: "تم رفض الوصول إلى مساحة العمل المحددة.",
+    en: "You don't have access to the selected workspace. Switch to an authorized workspace and try again.",
+    ar: "ليس لديك صلاحية الوصول إلى مساحة العمل المحددة. انتقل إلى مساحة عمل مصرّح بها ثم أعد المحاولة.",
   },
   manage_permission_required: {
-    en: "Manage permission is required for task orchestration in this workspace.",
-    ar: "تتطلب إدارة المهام صلاحية الإدارة في مساحة العمل هذه.",
+    en: "You need manage permission in this workspace to organize tasks. Switch workspaces or ask an owner for access.",
+    ar: "تحتاج إلى صلاحية الإدارة في مساحة العمل هذه لتنظيم المهام. بدّل المساحة أو اطلب الصلاحية من المالك.",
   },
   workflow_supervisor_unavailable: {
-    en: "The WorkflowSupervisor service is not available on this backend instance.",
-    ar: "خدمة WorkflowSupervisor غير متاحة في هذه النسخة من الخادم.",
+    en: "Workflow automation is unavailable right now. Check Settings to make sure the local service is running, then try again.",
+    ar: "أتمتة سير العمل غير متاحة حاليًا. تحقّق من الإعدادات للتأكد من تشغيل الخدمة المحلية ثم أعد المحاولة.",
   },
   voice_tts_not_configured: {
-    en: "Local text-to-speech is not configured on this backend instance.",
-    ar: "تحويل النص إلى كلام المحلي غير مُعدّ في هذه النسخة من الخادم.",
+    en: "Local voice playback isn't set up yet. Configure a local speech model in Settings to hear spoken replies.",
+    ar: "تشغيل الصوت المحلي غير مُعدّ بعد. اضبط نموذج تحويل النص إلى كلام في الإعدادات لسماع الردود.",
   },
   voice_stt_not_configured: {
-    en: "Local speech-to-text is not configured on this backend instance.",
-    ar: "التعرف على الكلام المحلي غير مُعدّ في هذه النسخة من الخادم.",
+    en: "Local voice input isn't set up yet. Configure a local speech model in Settings, or type your message instead.",
+    ar: "الإدخال الصوتي المحلي غير مُعدّ بعد. اضبط نموذج التعرف على الكلام في الإعدادات أو اكتب رسالتك بدلًا من ذلك.",
   },
   memory_service_unavailable: {
-    en: "The memory service is currently unavailable.",
-    ar: "خدمة الذاكرة غير متاحة حاليًا.",
+    en: "Memory storage is currently unavailable. Wait a moment and try again, or check Settings.",
+    ar: "خدمة الذاكرة غير متاحة حاليًا. انتظر لحظة وأعد المحاولة أو تحقّق من الإعدادات.",
+  },
+  conversation_unavailable: {
+    en: "This conversation couldn't be loaded or no longer exists. Start a new conversation or refresh your history.",
+    ar: "تعذّر تحميل هذه المحادثة أو لم تعد موجودة. ابدأ محادثة جديدة أو حدّث السجل.",
+  },
+  conversation_memory_unavailable: {
+    en: "Saved conversation history is unavailable right now. Check your memory settings or try again shortly.",
+    ar: "سجل المحادثات المحفوظ غير متاح حاليًا. تحقّق من إعدادات الذاكرة أو أعد المحاولة بعد قليل.",
   },
   github_not_configured: {
-    en: "GitHub integration is not configured on this backend instance.",
-    ar: "تكامل GitHub غير مُعدّ في هذه النسخة من الخادم.",
+    en: "GitHub isn't connected yet. Open Settings to configure your GitHub integration, then try again.",
+    ar: "حساب GitHub غير مُعدّ بعد. افتح الإعدادات لضبط تكامل GitHub ثم أعد المحاولة.",
   },
   external_delegation_unavailable: {
-    en: "External delegation service is unavailable.",
-    ar: "خدمة التفويض الخارجي غير متاحة.",
+    en: "External agent delegation is unavailable right now. Check Settings or try again shortly.",
+    ar: "تفويض الوكلاء الخارجيين غير متاح حاليًا. تحقّق من الإعدادات أو أعد المحاولة بعد قليل.",
   },
   coding_service_unavailable: {
-    en: "Approved file-change service is unavailable.",
-    ar: "خدمة تعديلات الملفات المعتمدة غير متاحة.",
+    en: "File-change proposals are unavailable right now. Check Settings or try again shortly.",
+    ar: "مقترحات تعديل الملفات غير متاحة حاليًا. تحقّق من الإعدادات أو أعد المحاولة بعد قليل.",
   },
   project_service_unavailable: {
-    en: "Project intelligence service is unavailable.",
-    ar: "خدمة ذكاء المشاريع غير متاحة.",
+    en: "Project tools are unavailable right now. Refresh the page or check Settings.",
+    ar: "أدوات المشاريع غير متاحة حاليًا. حدّث الصفحة أو تحقّق من الإعدادات.",
   },
   m12d_service_unavailable: {
-    en: "Repository/website intelligence service is unavailable.",
-    ar: "خدمة تحليل المستودعات والمواقع غير متاحة.",
+    en: "Repository and website analysis is unavailable right now. Check Settings or try again shortly.",
+    ar: "تحليل المستودعات والمواقع غير متاح حاليًا. تحقّق من الإعدادات أو أعد المحاولة بعد قليل.",
+  },
+  repository_index_stale: {
+    en: "Your repository index is out of date. Re-index the repository in Knowledge before running this request again.",
+    ar: "فهرس المستودع قديم. أعِد فهرسة المستودع من قسم المعرفة ثم أعد المحاولة.",
   },
   personal_assistant_unavailable: {
-    en: "Personal assistant service is unavailable.",
-    ar: "خدمة المساعد الشخصي غير متاحة.",
+    en: "The personal assistant service is unavailable right now. Check Settings or try again shortly.",
+    ar: "خدمة المساعد الشخصي غير متاحة حاليًا. تحقّق من الإعدادات أو أعد المحاولة بعد قليل.",
+  },
+  personal_assistant_request_rejected: {
+    en: "Jarvis couldn't accept that assistant request. Check your details and try again.",
+    ar: "تعذّر قبول طلب المساعد الشخصي هذا. تحقّق من البيانات المدخلة ثم أعد المحاولة.",
+  },
+  proactivity_unavailable: {
+    en: "Proactive suggestions are unavailable right now. Check Settings or try again later.",
+    ar: "الاقتراحات الاستباقية غير متاحة حاليًا. تحقّق من الإعدادات أو أعد المحاولة لاحقًا.",
+  },
+  invalid_proactivity_preferences: {
+    en: "Those proactivity settings aren't valid. Review the values you changed and save again.",
+    ar: "تفضيلات الاستباقية المُدخلة غير صالحة. راجع القيم التي عدّلتها ثم احفظ مجددًا.",
+  },
+  native_notifications_unavailable: {
+    en: "Desktop notifications aren't available on this device or browser. You can still review updates inside Jarvis.",
+    ar: "الإشعارات المحلية غير متاحة على هذا الجهاز أو المتصفح. لا يزال بإمكانك متابعة التحديثات داخل جارفيس.",
+  },
+  feature_unavailable: {
+    en: "This feature isn't enabled on your local Jarvis service yet. Check Settings for available capabilities.",
+    ar: "هذه الميزة غير مفعّلة في خدمة جارفيس المحلية بعد. تحقّق من الإعدادات لمعرفة القدرات المتاحة.",
   },
   lifecycle_unavailable: {
-    en: "Lifecycle health telemetry is unavailable.",
-    ar: "بيانات سلامة دورة الحياة غير متاحة.",
+    en: "Service health details are temporarily unavailable. Refresh in a moment to try again.",
+    ar: "بيانات سلامة الخدمة غير متاحة مؤقتًا. حدّث الصفحة بعد لحظة للمحاولة مجددًا.",
   },
   invalid_message: {
-    en: "Message is empty, invalid, or exceeds the 1,000-character limit.",
-    ar: "الرسالة فارغة أو غير صالحة أو تتجاوز الحد الأقصى (1000 حرف).",
+    en: "Message is empty, invalid, or exceeds the 1,000-character limit. Shorten it and try again.",
+    ar: "الرسالة فارغة أو غير صالحة أو تتجاوز الحد الأقصى (1000 حرف). اختصرها ثم أعد المحاولة.",
+  },
+  generation_failed: {
+    en: "Jarvis could not reach your local AI model to generate a reply. Make sure your local model server is running in Settings, then try again.",
+    ar: "تعذّر على جارفيس الوصول إلى نموذج الذكاء الاصطناعي المحلي لتوليد رد. تأكد من تشغيل خادم النموذج المحلي في الإعدادات ثم أعد المحاولة.",
+  },
+  generation_timeout: {
+    en: "Your local AI model took too long to respond. Wait a moment and try again, or shorten your prompt.",
+    ar: "استغرق نموذج الذكاء الاصطناعي المحلي وقتًا أطول من اللازم للرد. انتظر لحظة وأعد المحاولة أو اختصر رسالتك.",
+  },
+  model_unavailable: {
+    en: "Your local AI model is currently unavailable. Check that the model server is running in Settings, then try again.",
+    ar: "نموذج الذكاء الاصطناعي المحلي غير متاح حاليًا. تأكد من تشغيل خادم النموذج في الإعدادات ثم أعد المحاولة.",
+  },
+  model_not_installed: {
+    en: "No local AI model is installed yet. Install or select a model in Settings before sending a message.",
+    ar: "لا يوجد نموذج ذكاء اصطناعي محلي مثبّت بعد. ثبّت نموذجًا أو اختر واحدًا من الإعدادات قبل الإرسال.",
+  },
+  evidence_unavailable: {
+    en: "Jarvis couldn't load source documents for this question. Make sure a workspace with indexed docs is selected, then try again.",
+    ar: "تعذّر على جارفيس تحميل المستندات المرجعية لهذا السؤال. تأكد من اختيار مساحة عمل تحتوي على مستندات مفهرسة ثم أعد المحاولة.",
+  },
+  evidence_selection_required: {
+    en: "Choose the specific source documents you want Jarvis to search, then submit your question again.",
+    ar: "اختر المستندات المرجعية التي تريد أن يبحث فيها جارفيس ثم أعد إرسال سؤالك.",
+  },
+  evidence_request_expired: {
+    en: "Your document search request expired. Refresh your sources and send the question again.",
+    ar: "انتهت صلاحية طلب البحث في المستندات. حدّث المصادر وأعد إرسال سؤالك.",
+  },
+  evidence_selection_invalid: {
+    en: "One or more selected source documents are no longer valid. Reselect your documents and try again.",
+    ar: "أحد المستندات المرجعية المحددة لم يعد صالحًا. أعد اختيار المستندات ثم حاول مجددًا.",
+  },
+  intent_routing_invalid: {
+    en: "Jarvis couldn't determine how to handle that request. Rephrase your goal or choose a mode in the composer.",
+    ar: "تعذّر على جارفيس تحديد طريقة تنفيذ هذا الطلب. أعد صياغة هدفك أو اختر وضعًا مناسبًا في مربع الكتابة.",
+  },
+  intent_resource_unavailable: {
+    en: "The item referenced in your request isn't available in this workspace. Refresh or check your active scope.",
+    ar: "العنصر المشار إليه في طلبك غير متاح في مساحة العمل هذه. حدّث الصفحة أو تحقّق من النطاق النشط.",
+  },
+  intent_resource_ambiguous: {
+    en: "More than one item matches your request. Name the exact project, repository, or task and try again.",
+    ar: "يوجد أكثر من عنصر مطابق لطلبك. اذكر اسم المشروع أو المستودع أو المهمة تحديدًا ثم أعد المحاولة.",
+  },
+  intent_capability_unavailable: {
+    en: "That action isn't available in your current workspace or setup. Check Settings for enabled capabilities.",
+    ar: "هذا الإجراء غير متاح في مساحة العمل أو الإعداد الحالي. تحقّق من الإعدادات لمعرفة القدرات المفعّلة.",
+  },
+  rate_limited: {
+    en: "Too many requests were sent in a short time. Wait a few seconds, then try again.",
+    ar: "تم إرسال طلبات كثيرة خلال وقت قصير. انتظر بضع ثوانٍ ثم أعد المحاولة.",
   },
 });
 
@@ -1960,5 +2215,6 @@ export function coreStateLabelKey(coreState) {
   if (coreState === "listening") return "coreListening";
   if (coreState === "thinking") return "coreThinking";
   if (coreState === "speaking") return "coreSpeaking";
+  if (coreState === "error") return "coreError";
   return "coreIdle";
 }

@@ -22,6 +22,8 @@ import {
   coreStateLabelKey,
   createInitialState,
   filterGalaxyNodes,
+  formatEdgeRelationship,
+  formatStatusLabel,
   getComposerPlaceholder,
   getDraft,
   loadDisplayPrefs,
@@ -121,6 +123,7 @@ let returnFocusEl = null;
 let pollTimer = null;
 let pollInFlight = false;
 let shellResizeObserver = null;
+let coreErrorTimer = null;
 let disposed = false;
 
 // Combobox & Browse dialog transient state
@@ -211,6 +214,46 @@ function updateRenderBadge(metrics = null, idleOverride = null) {
   }
 }
 
+const hoverTooltip = $("galaxy-hover-tooltip");
+if (hoverTooltip && hoverTooltip.parentElement === $("galaxy-canvas-host")) {
+  $("view-galaxy")?.append(hoverTooltip);
+}
+
+function updateGalaxyHoverTooltip(node, coords) {
+  if (!hoverTooltip) return;
+  if (!node || state.activeDestination !== "galaxy") {
+    hoverTooltip.hidden = true;
+    hoverTooltip.replaceChildren();
+    return;
+  }
+  const parts = [];
+  const labelSpan = el("strong", null, sanitizeText(node.label || "", 80));
+  labelSpan.dir = "auto";
+  parts.push(labelSpan);
+  const catText = t(`cat_${node.category}`, state.language);
+  parts.push(el("span", "muted", `· ${catText}`));
+  const subText = sanitizeText(node.subtitle || "", 80).trim();
+  if (subText && subText.toLowerCase() !== String(node.category || "").toLowerCase() && subText.toLowerCase() !== catText.toLowerCase()) {
+    const subSpan = el("span", "muted", `· ${subText}`);
+    subSpan.dir = "auto";
+    parts.push(subSpan);
+  }
+  hoverTooltip.replaceChildren(...parts);
+  if (!coords || !Number.isFinite(coords.clientX) || !Number.isFinite(coords.clientY)) {
+    hoverTooltip.hidden = true;
+    hoverTooltip.replaceChildren();
+    return;
+  }
+  const hostRect = $("view-galaxy")?.getBoundingClientRect?.() || { left: 0, top: 0, width: window.innerWidth || 1280, height: window.innerHeight || 720 };
+  const minX = Math.min(140, Math.max(0, hostRect.width / 2));
+  const maxX = Math.max(minX, hostRect.width - 140);
+  const relX = Math.max(minX, Math.min(maxX, coords.clientX - hostRect.left));
+  const relY = Math.min(Math.max(coords.clientY - hostRect.top, 44), Math.max(44, hostRect.height - 24));
+  hoverTooltip.style.left = `${Math.round(relX)}px`;
+  hoverTooltip.style.top = `${Math.round(relY)}px`;
+  hoverTooltip.hidden = false;
+}
+
 const galaxyStage = createGalaxyStage($("galaxy-canvas-host"), {
   fpsCap: state.ui.renderFps,
   nodeScale: state.ui.nodeScale,
@@ -218,12 +261,14 @@ const galaxyStage = createGalaxyStage($("galaxy-canvas-host"), {
   showEdges: state.ui.showEdges,
   reducedMotion: state.shell.reducedMotion,
   onSelectNode: (nodeId) => {
+    updateGalaxyHoverTooltip(null, null);
     state = { ...state, selectedNodeId: nodeId };
     persistSnapshot();
     renderGalaxy();
     renderInspector();
   },
-  onHoverNode: () => {
+  onHoverNode: (node, coords) => {
+    updateGalaxyHoverTooltip(node, coords);
     updateGalaxyHostMetrics();
   },
   onIdleChange: (isIdle) => {
@@ -241,14 +286,15 @@ function updateVoiceStatusPill(voiceState) {
   const status = voiceState?.status || "stopped";
   pill.dataset.state = status;
   const map = {
-    stopped: L(state.language, "Voice · Click-only approvals", "الصوت · موافقات بالنقر فقط"),
-    requesting_permission: L(state.language, "Requesting mic…", "جاري طلب الميكروفون…"),
-    listening: L(state.language, "Listening…", "يستمع…"),
-    transcribing: L(state.language, "Transcribing…", "جاري التفريغ…"),
-    speaking: L(state.language, "Speaking…", "يتحدث…"),
-    error: sanitizeText(voiceState?.errorMessage || L(state.language, "Voice error", "خطأ في الصوت"), 80),
+    stopped: L(state.language, "Voice · Ready", "الصوت · جاهز"),
+    requesting_permission: L(state.language, "Voice · Mic…", "الصوت · ميكروفون…"),
+    listening: L(state.language, "Voice · Listening…", "الصوت · يستمع…"),
+    transcribing: L(state.language, "Voice · Transcribing…", "الصوت · تفريغ…"),
+    speaking: L(state.language, "Voice · Speaking…", "الصوت · يتحدث…"),
+    error: sanitizeText(voiceState?.errorMessage || L(state.language, "Voice · Error", "الصوت · خطأ"), 80),
   };
   pill.textContent = map[status] || map.stopped;
+  pill.title = t("voiceGuardNotice", state.language);
   const ptt = $("btn-voice-ptt");
   if (ptt) ptt.setAttribute("aria-pressed", String(Boolean(voiceState?.recording)));
   const mute = $("btn-voice-mute");
@@ -272,7 +318,7 @@ const voiceController = createVoiceController({
     if (vs.recording) setCoreState("listening");
     else if (vs.status === "transcribing") setCoreState("thinking");
     else if (vs.speaking) setCoreState("speaking");
-    else if (!state.composer.busy) setCoreState("idle");
+    else if (!state.composer.busy && !(state.coreState === "error" && coreErrorTimer !== null)) setCoreState("idle");
   },
   onTranscript: async ({ text, language }) => {
     const clean = sanitizeText(text, MAX_MESSAGE_CHARS).trim();
@@ -343,12 +389,73 @@ function setStatus(message, isError = false) {
   elStatus.classList.toggle("is-error", state.composer.statusIsError);
 }
 
+function clearCoreErrorTimer() {
+  if (coreErrorTimer !== null) {
+    clearTimeout(coreErrorTimer);
+    coreErrorTimer = null;
+  }
+}
+
 function setCoreState(next) {
+  if (next !== "error") clearCoreErrorTimer();
   state = { ...state, coreState: next };
   const core = $("jarvis-core");
   if (core) core.dataset.state = next;
   const label = $("core-state-label");
   if (label) label.textContent = t(coreStateLabelKey(next), state.language);
+}
+
+function setCoreErrorBriefly(durationMs = 2500) {
+  clearCoreErrorTimer();
+  setCoreState("error");
+  coreErrorTimer = setTimeout(() => {
+    coreErrorTimer = null;
+    if (!disposed && !state.composer.busy && state.coreState === "error") {
+      setCoreState("idle");
+    }
+  }, durationMs);
+}
+
+function scrollChatToBottom() {
+  const chatLog = viewDom.chatLog;
+  if (!chatLog || !chatLog.lastElementChild) return;
+  const behavior = state.shell.reducedMotion ? "auto" : "smooth";
+  if (typeof chatLog.lastElementChild.scrollIntoView === "function") {
+    chatLog.lastElementChild.scrollIntoView({ block: "end", behavior });
+  }
+  if (typeof chatLog.scrollTop === "number" && typeof chatLog.scrollHeight === "number") {
+    chatLog.scrollTop = chatLog.scrollHeight;
+  }
+}
+
+function getMemoryCandidateErrorEl() {
+  let errEl = $("memory-candidate-error");
+  if (!errEl) {
+    const form = $("memory-candidate-form");
+    if (!form) return null;
+    errEl = el("p", "error-text");
+    errEl.id = "memory-candidate-error";
+    errEl.setAttribute("role", "alert");
+    errEl.hidden = true;
+    const actionsRow = form.querySelector(".card-actions");
+    if (actionsRow) form.insertBefore(errEl, actionsRow);
+    else form.append(errEl);
+  }
+  return errEl;
+}
+
+function showMemoryCandidateError(message) {
+  const errEl = getMemoryCandidateErrorEl();
+  if (!errEl) return;
+  errEl.textContent = sanitizeText(message, 240);
+  errEl.hidden = false;
+}
+
+function clearMemoryCandidateError() {
+  const errEl = $("memory-candidate-error");
+  if (!errEl) return;
+  errEl.textContent = "";
+  errEl.hidden = true;
 }
 
 function updateCharCounter() {
@@ -379,6 +486,8 @@ function applyTranslations() {
     state.shell.sidebarPinned ? t("unpinSidebar", state.language) : t("pinSidebar", state.language),
   );
   $("composer-input").placeholder = getComposerPlaceholder(state);
+  const composerHint = $("composer-hint");
+  if (composerHint) composerHint.textContent = t("composerHint", state.language);
   $("core-state-label").textContent = t(coreStateLabelKey(state.coreState), state.language);
   updateVoiceStatusPill(voiceController.getState());
   updateRenderBadge();
@@ -483,6 +592,15 @@ function renderScopeSelectors() {
   $("conv-scope-subtitle").textContent = scopeText;
 
   const pinnedNav = $("pinned-nav");
+  const pinnedSection = $("pinned-section");
+  const hasProjects = state.data.projects.length > 0;
+  if (pinnedSection) {
+    pinnedSection.hidden = !hasProjects;
+  } else {
+    const pinnedLabel = document.querySelector('#sidebar [data-i18n="pinnedSection"]');
+    if (pinnedLabel) pinnedLabel.hidden = !hasProjects;
+    if (pinnedNav) pinnedNav.hidden = !hasProjects;
+  }
   pinnedNav.replaceChildren();
   for (const proj of state.data.projects.slice(0, 5)) {
     const btn = el("button", "nav-btn", sanitizeText(proj.name || proj.title || "Project", 80));
@@ -592,8 +710,28 @@ function renderInspector() {
   $("inspector-content").hidden = !node;
   if (!node) return;
 
+  const visibleNodes = filterGalaxyNodes(graph.nodes, {
+    query: state.searchQuery,
+    categoryFilters: state.categoryFilters,
+  });
+  const isFilteredOut = !visibleNodes.some((n) => n.id === node.id);
+  const catLabel = t(`cat_${node.category}`, state.language);
+  const rawSub = sanitizeText(node.subtitle || "", 120).trim();
+  const formattedSub = rawSub && rawSub.toLowerCase() !== String(node.category || "").toLowerCase()
+    ? formatStatusLabel(rawSub, state.language)
+    : "";
+
   $("inspector-title").textContent = node.label;
-  $("inspector-subtitle").textContent = `${t(`cat_${node.category}`, state.language)} · ${node.subtitle}`;
+  $("inspector-subtitle").textContent = formattedSub ? `${catLabel} · ${formattedSub}` : catLabel;
+
+  const askBtn = $("insp-ask-context");
+  if (askBtn) {
+    const isAttached = state.composer.attachedContextNodeIds.includes(node.id);
+    askBtn.setAttribute("aria-pressed", String(isAttached));
+    askBtn.textContent = isAttached
+      ? t("detachContext", state.language)
+      : t("attachContext", state.language);
+  }
 
   for (const tab of INSPECTOR_TABS) {
     const selected = state.inspectorTab === tab;
@@ -603,7 +741,12 @@ function renderInspector() {
 
   const overview = $("tab-panel-overview");
   overview.replaceChildren();
-  overview.append(el("p", "small-copy muted", `${node.category} · ${node.subtitle}`));
+  const metaRow = el("div", "header-actions");
+  metaRow.append(el("span", `state-badge ready`, catLabel));
+  if (isFilteredOut) {
+    metaRow.append(el("span", "state-badge pending", t("filteredOutBadge", state.language)));
+  }
+  overview.append(metaRow);
   if (node.hasPendingApproval) {
     overview.append(el("p", "warning-banner small-copy", t("approvalCardTitle", state.language)));
   }
@@ -618,9 +761,16 @@ function renderInspector() {
       const otherId = edge.from === node.id ? edge.to : edge.from;
       const other = graph.nodes.find((n) => n.id === otherId);
       if (!other) continue;
-      const row = el("button", "node-row-btn", `${edge.kind} → ${other.label}`);
+      const rel = formatEdgeRelationship(edge, node.id, state.language);
+      const row = el("button", "node-row-btn rel-row");
       row.type = "button";
-      row.dir = "auto";
+      row.dir = state.dir;
+      const kindSpan = el("span", "rel-kind", rel.label);
+      const arrowSpan = el("span", "rel-arrow", rel.arrow);
+      arrowSpan.setAttribute("aria-hidden", "true");
+      const targetSpan = el("span", null, other.label);
+      targetSpan.dir = "auto";
+      row.append(kindSpan, arrowSpan, targetSpan);
       row.addEventListener("click", () => {
         state = { ...state, selectedNodeId: other.id };
         persistSnapshot();
@@ -646,6 +796,7 @@ function renderContextChips() {
     chip.addEventListener("click", () => {
       state = toggleContextNode(state, nodeId);
       renderContextChips();
+      renderInspector();
     });
     host.append(chip);
   }
@@ -859,8 +1010,57 @@ const viewActions = {
     renderAllViewsOnly();
   },
   onReplayTts: (text, lang) => {
+    if (state.ui.voiceMuted) {
+      setStatus(t("voiceMutedNotice", state.language));
+      return;
+    }
     voiceController.speak(text, lang || state.ui.voiceLanguage);
   },
+  onStartPrompt: (promptText) => {
+    const clean = sanitizeText(promptText || "", MAX_MESSAGE_CHARS).trim();
+    if (!clean) return;
+    state = setComposerMode(state, "general");
+    state = setDraft(state, clean);
+    $("composer-mode").value = "general";
+    $("composer-input").value = clean;
+    $("composer-input").placeholder = getComposerPlaceholder(state);
+    updateCharCounter();
+    persistSnapshot();
+    if (state.session.authenticated && !state.composer.busy) {
+      submitComposerMessage(clean);
+    } else {
+      $("composer-input").focus();
+    }
+  },
+  onStartWorkflowMode: () => {
+    state = setComposerMode(state, "workflow");
+    $("composer-mode").value = "workflow";
+    $("composer-input").placeholder = getComposerPlaceholder(state);
+    persistSnapshot();
+    $("composer-input").focus();
+  },
+  onOpenCreateProject: () => {
+    if (state.activeDestination !== "projects") navigateTo("projects");
+    const form = $("project-create-form");
+    form.hidden = false;
+    $("btn-new-project").setAttribute("aria-expanded", "true");
+    $("project-create-name").focus();
+  },
+  onOpenCreateMemory: () => {
+    if (state.activeDestination !== "knowledge") navigateTo("knowledge");
+    const form = $("memory-candidate-form");
+    clearMemoryCandidateError();
+    form.hidden = false;
+    $("btn-new-memory-candidate").setAttribute("aria-expanded", "true");
+    $("memory-candidate-content").focus();
+  },
+  onShowPendingSkills: () => {
+    state.ui.showPendingSkills = true;
+    $("toggle-pending-skills").checked = true;
+    saveDisplayPrefs(state);
+    refreshWorkspaceData();
+  },
+  onRefresh: () => refreshWorkspaceData(),
   onCreateCandidateFromEvidence: (msg) => handleCreateCandidateFromEvidence(msg),
   onOpenConversation: (id) => handleOpenConversation(id),
   onDeleteConversation: (id) => handleDeleteConversation(id),
@@ -874,7 +1074,7 @@ const viewActions = {
     renderAllViewsOnly();
   },
   onDeleteProjectMemory: (projId, memId) => handleDeleteProjectMemory(projId, memId),
-  onApproveProjectPlan: (projId, planSha) => handleApproveProjectPlan(projId, planSha),
+  onApproveProjectPlan: (projId, planSha, planRev) => handleApproveProjectPlan(projId, planSha, planRev),
   onInspectTask: (id) => handleInspectTask(id),
   onCloseTaskDetail: () => {
     state = { ...state, data: { ...state.data, selectedTaskDetail: null } };
@@ -944,9 +1144,15 @@ function navigateTo(destination) {
   });
 
   if (destination === "galaxy" && !document.hidden) galaxyStage.resume();
-  else galaxyStage.pause();
+  else {
+    galaxyStage.pause();
+    updateGalaxyHoverTooltip(null, null);
+  }
   updateGalaxyHostMetrics();
 
+  if (!state.composer.busy && state.composer.statusMessage) {
+    setStatus("");
+  }
   $("composer-input").value = getDraft(state);
   updateCharCounter();
   persistSnapshot();
@@ -1024,7 +1230,7 @@ function syncPolling() {
 }
 
 // ---- Live Data Loading ----
-async function refreshWorkspaceData() {
+async function refreshWorkspaceData({ autoSelectSingle = false } = {}) {
   if (!state.session.authenticated) return;
   const [wsRes, lhRes, intelRes, voiceRes] = await Promise.allSettled([
     api.listWorkspaces(),
@@ -1056,6 +1262,17 @@ async function refreshWorkspaceData() {
       voice: nextVoice,
     },
   };
+
+  if (autoSelectSingle && !state.scope.workspaceId && nextWorkspaces.length === 1 && nextWorkspaces[0]?.id) {
+    const onlyWs = nextWorkspaces[0];
+    try {
+      await api.selectWorkspace(onlyWs.id);
+      state = setWorkspaceScope(state, onlyWs.id);
+      persistSnapshot();
+    } catch {
+      // Leave unscoped if server declines auto-selection
+    }
+  }
 
   if (state.scope.workspaceId) {
     const projectId = state.scope.projectId || undefined;
@@ -1197,19 +1414,24 @@ async function checkInitialSession() {
       },
     };
     if (session.authenticated) {
-      if (session.active_workspace_id) {
-        state = {
-          ...state,
-          scope: {
-            ...state.scope,
-            kind: state.scope.projectId ? "project" : "workspace",
-            workspaceId: session.active_workspace_id,
-            workspaceName: state.scope.workspaceId === session.active_workspace_id ? state.scope.workspaceName : null,
-          },
-        };
+      const serverWsId = session.active_workspace_id || null;
+      if (state.scope.workspaceId !== serverWsId) {
+        state = serverWsId
+          ? {
+            ...state,
+            scope: {
+              ...state.scope,
+              kind: "workspace",
+              workspaceId: serverWsId,
+              workspaceName: null,
+              projectId: null,
+              projectName: null,
+            },
+          }
+          : setWorkspaceScope(state, null);
       }
-      // Single refresh on boot (no duplicate fetch)
-      await refreshWorkspaceData();
+      // Single refresh on boot; auto-selects workspace when exactly one exists and none is set
+      await refreshWorkspaceData({ autoSelectSingle: !serverWsId });
       if (state.scope.workspaceId && !state.scope.workspaceName) {
         const match = state.data.workspaces.find((w) => w && w.id === state.scope.workspaceId);
         if (match) {
@@ -1399,9 +1621,15 @@ async function handleDeleteProjectMemory(projectId, memId) {
   }
 }
 
-async function handleApproveProjectPlan(projectId, planSha) {
+async function handleApproveProjectPlan(projectId, planSha, planRevision) {
+  const rev = Number(planRevision);
+  if (!Number.isInteger(rev)) {
+    setStatus(mapErrorMessage("explicit_review_required", state.language), true);
+    return;
+  }
   try {
     await api.approveProjectPlan(projectId, {
+      expected_plan_revision: rev,
       expected_plan_sha256: planSha,
       confirmed: true,
       triggerSource: "ui_click",
@@ -1453,12 +1681,49 @@ async function handleDecideMemoryCandidate(cand, decision, body) {
   }
 }
 
+function extractCitationLabels(citations) {
+  if (!Array.isArray(citations)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const cit of citations) {
+    const raw = typeof cit === "string"
+      ? cit
+      : (cit && typeof cit === "object" ? (cit.label || cit.citation_label || cit.id || "") : "");
+    if (typeof raw !== "string") continue;
+    const match = raw.trim().match(/^\[?(D[A-Za-z0-9_-]*)\]?(?:[:\s].*)?$/);
+    if (!match) continue;
+    const label = match[1];
+    if (!seen.has(label)) {
+      seen.add(label);
+      out.push(label);
+      if (out.length >= 5) break;
+    }
+  }
+  return out;
+}
+
 async function handleCreateCandidateFromEvidence(msg) {
-  try {
-    await api.createMemoryCandidate({
-      content: sanitizeText(msg.text || "", 2000),
+  if (!state.scope.workspaceId) {
+    setStatus(mapErrorMessage("workspace_selection_required", state.language), true);
+    return;
+  }
+  const content = sanitizeText(msg?.text || "", 2000).trim();
+  if (!content) return;
+  const citationLabels = extractCitationLabels(msg?.citations);
+  const payload = msg?.evidence_request_id && citationLabels.length
+    ? {
+      expected_workspace_id: state.scope.workspaceId,
+      content,
       evidence_request_id: msg.evidence_request_id,
-    });
+      citation_labels: citationLabels,
+    }
+    : {
+      expected_workspace_id: state.scope.workspaceId,
+      content,
+      user_authored: true,
+    };
+  try {
+    await api.createMemoryCandidate(payload);
     setStatus(L(state.language, "Memory candidate saved for review.", "تم حفظ مقترح الذاكرة للمراجعة."));
     await refreshWorkspaceData();
   } catch (err) {
@@ -1469,7 +1734,8 @@ async function handleCreateCandidateFromEvidence(msg) {
 async function handleOpenConversation(convId) {
   try {
     const res = await api.getConversationDetail(convId);
-    const msgs = Array.isArray(res.messages) ? res.messages : [];
+    const rawMsgs = res?.conversation?.messages || res?.messages || [];
+    const msgs = Array.isArray(rawMsgs) ? rawMsgs : [];
     state = {
       ...state,
       messages: msgs.map((m) => ({
@@ -1477,11 +1743,14 @@ async function handleOpenConversation(convId) {
         text: sanitizeText(m.content || m.text || "", 8000),
         citations: m.citations,
         evidence: m.evidence,
+        intent_proposal: m.intent_proposal || null,
+        tool_proposal: m.tool_proposal || null,
         abstained: Boolean(m.abstained),
       })),
     };
     navigateTo("conversations");
     renderConversationsView(state, viewDom, viewActions);
+    scrollChatToBottom();
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
   }
@@ -1552,7 +1821,7 @@ async function handleRevokeSkill(skillId) {
 
 async function handleDecideProactivity(id, op) {
   try {
-    await api.decideProactivitySuggestion(id, op, op === "snooze" ? { minutes: 60 } : {});
+    await api.decideProactivitySuggestion(id, op, op === "snooze" ? { snooze_seconds: 3600 } : {});
     await refreshWorkspaceData();
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
@@ -1619,7 +1888,7 @@ async function handleAuthorizeExternalSession(sess) {
 async function handleSaveProactivityPrefs(body) {
   try {
     await api.updateProactivityPreferences(body);
-    setStatus(t("save", state.language));
+    setStatus(L(state.language, "Saved", "تم الحفظ"));
     await refreshWorkspaceData();
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
@@ -1629,7 +1898,7 @@ async function handleSaveProactivityPrefs(body) {
 async function handleSaveConvMemorySettings(body) {
   try {
     await api.updateConversationMemorySettings(body);
-    setStatus(t("save", state.language));
+    setStatus(L(state.language, "Saved", "تم الحفظ"));
     await refreshWorkspaceData();
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
@@ -1639,7 +1908,7 @@ async function handleSaveConvMemorySettings(body) {
 async function handleSavePersonalPrefs(body) {
   try {
     await api.updatePersonalPreferences(body);
-    setStatus(t("save", state.language));
+    setStatus(L(state.language, "Saved", "تم الحفظ"));
     await refreshWorkspaceData();
   } catch (err) {
     setStatus(mapErrorMessage(err.code, state.language), true);
@@ -1668,22 +1937,43 @@ async function submitComposerMessage(rawText, { voiceMode = false, voiceLanguage
     return;
   }
 
+  const mode = state.composer.mode;
+  const isWorkflowMode = mode === "workflow";
   const outboundText = formatMessageWithContext(trimmed);
+  const tempId = `pending-${Date.now()}`;
+  let didError = false;
+
+  clearCoreErrorTimer();
   state = { ...state, composer: { ...state.composer, busy: true } };
   state = setDraft(state, "");
   $("composer-input").value = "";
   updateCharCounter();
   persistSnapshot();
-  state = {
-    ...state,
-    messages: [...state.messages, { role: "user", text: outboundText, voice_mode: voiceMode }],
-  };
+
+  if (!isWorkflowMode && state.activeDestination !== "conversations") {
+    navigateTo("conversations");
+  }
+
+  const nextMessages = [
+    ...state.messages,
+    { role: "user", text: outboundText, voice_mode: voiceMode },
+  ];
+  if (!isWorkflowMode) {
+    nextMessages.push({
+      id: tempId,
+      role: "assistant",
+      thinking: true,
+      text: t("thinkingReply", state.language),
+    });
+  }
+  state = { ...state, messages: nextMessages };
   renderSessionChrome();
   renderConversationsView(state, viewDom, viewActions);
+  scrollChatToBottom();
   setCoreState("thinking");
 
   try {
-    if (state.composer.mode === "workflow") {
+    if (isWorkflowMode) {
       const res = await api.createWorkflowFromGoal(outboundText, { autoRun: true });
       const wf = res.workflow;
       if (wf) {
@@ -1692,19 +1982,19 @@ async function submitComposerMessage(rawText, { voiceMode = false, voiceLanguage
           data: { ...state.data, workflows: [wf, ...state.data.workflows.filter((w) => w.id !== wf.id)] },
           messages: [
             ...state.messages,
-            { role: "assistant", text: `Workflow ${wf.state}: ${wf.goal}`, workflow: wf },
+            { role: "assistant", text: `Workflow ${formatStatusLabel(wf.state, state.language)}: ${wf.goal}`, workflow: wf },
           ],
         };
       }
       navigateTo("automations");
-      setStatus(`Workflow · ${wf?.state || "created"}`);
+      setStatus(`Workflow · ${formatStatusLabel(wf?.state || "created", state.language)}`);
     } else {
       const res = await api.sendChat({
         message: outboundText,
-        mode: state.composer.mode,
+        mode,
         voiceMode,
       });
-      const replyText = res.reply || res.response || res.message || JSON.stringify(res);
+      const replyText = res.reply || res.response || res.message || "";
       const wf = res.workflow || null;
       if (wf) {
         state = {
@@ -1712,39 +2002,57 @@ async function submitComposerMessage(rawText, { voiceMode = false, voiceLanguage
           data: { ...state.data, workflows: [wf, ...state.data.workflows.filter((w) => w.id !== wf.id)] },
         };
       }
+      const assistantMsg = {
+        id: tempId,
+        role: "assistant",
+        text: replyText,
+        workflow: wf,
+        citations: res.citations,
+        evidence: res.evidence || res.evidence_items,
+        abstained: Boolean(res.abstained),
+        intent_proposal: res.intent_proposal || null,
+        tool_proposal: res.tool_proposal || null,
+        intent: res.intent || res.intent_proposal || null,
+        tool: res.tool || res.tool_proposal || null,
+        tool_calls: res.tool_calls,
+        action_preview: res.action_preview,
+        candidate_creation_allowed: Boolean(res.candidate_creation_allowed),
+        evidence_request_id: res.evidence_request_id || null,
+        language: res.language || voiceLanguage || undefined,
+      };
       state = {
         ...state,
-        messages: [
-          ...state.messages,
-          {
-            role: "assistant",
-            text: replyText,
-            workflow: wf,
-            citations: res.citations,
-            evidence: res.evidence || res.evidence_items,
-            abstained: Boolean(res.abstained),
-            intent: res.intent,
-            tool: res.tool,
-            tool_calls: res.tool_calls,
-            action_preview: res.action_preview,
-            candidate_creation_allowed: Boolean(res.candidate_creation_allowed),
-            evidence_request_id: res.evidence_request_id || null,
-            language: res.language || voiceLanguage || undefined,
-          },
-        ],
+        messages: state.messages.map((m) => (m && m.id === tempId ? assistantMsg : m)),
       };
-      if (state.activeDestination === "galaxy") navigateTo("conversations");
       setStatus("");
       if (voiceMode && !state.ui.voiceMuted && state.data.voice?.tts_ready) {
         voiceController.speak(replyText, res.language || voiceLanguage || state.ui.voiceLanguage);
       }
     }
   } catch (err) {
-    setStatus(mapErrorMessage(err.code, state.language), true);
+    didError = true;
+    const friendlyError = mapErrorMessage(err.code, state.language);
+    if (!isWorkflowMode) {
+      state = {
+        ...state,
+        messages: state.messages.map((m) => (
+          m && m.id === tempId
+            ? { id: tempId, role: "assistant", error: true, text: friendlyError }
+            : m
+        )),
+      };
+    }
+    state = setDraft(state, trimmed);
+    $("composer-input").value = trimmed;
+    updateCharCounter();
+    persistSnapshot();
+    setStatus(friendlyError, true);
+    setCoreErrorBriefly(2500);
   } finally {
     state = { ...state, composer: { ...state.composer, busy: false } };
-    setCoreState("idle");
+    if (!didError) setCoreState("idle");
     renderAll();
+    if (!isWorkflowMode) scrollChatToBottom();
     syncPolling();
   }
 }
@@ -1759,6 +2067,7 @@ function teardownShell() {
   if (disposed) return;
   disposed = true;
   stopPolling();
+  clearCoreErrorTimer();
   clearTimeout(hoverTimers.side);
   clearTimeout(hoverTimers.top);
   hoverTimers.side = null;
@@ -1991,7 +2300,30 @@ function bindEvents() {
   $("insp-open-record").addEventListener("click", () => {
     const graph = buildGalaxyGraph(state);
     const node = graph.nodes.find((n) => n.id === state.selectedNodeId);
-    if (node?.destination) navigateTo(node.destination);
+    if (!node) return;
+    if (node.category === "project" && node.rawId) {
+      navigateTo("projects");
+      handleInspectProject(node.rawId);
+    } else if (node.category === "repository" && node.rawId) {
+      navigateTo("knowledge");
+      handleExploreRepository(node.rawId, "");
+    } else if (node.category === "workflow" && node.rawId) {
+      navigateTo("automations");
+      handleInspectWorkflow(node.rawId);
+    } else if (node.category === "task" && node.rawId) {
+      navigateTo("projects");
+      handleInspectTask(node.rawId);
+    } else if (node.category === "skill" && node.rawId) {
+      navigateTo("tools");
+      handleInspectSkill(node.rawId);
+    } else if (node.category === "conversation" && node.rawId) {
+      navigateTo("conversations");
+      handleOpenConversation(node.rawId);
+    } else if (node.category === "workspace" && node.rawId) {
+      switchWorkspaceScope(node.rawId);
+    } else if (node.destination) {
+      navigateTo(node.destination);
+    }
   });
   $("insp-focus-node").addEventListener("click", () => {
     if (state.selectedNodeId) galaxyStage.focusNode(state.selectedNodeId);
@@ -2000,10 +2332,12 @@ function bindEvents() {
     if (state.selectedNodeId) {
       state = toggleContextNode(state, state.selectedNodeId);
       renderContextChips();
+      renderInspector();
       $("composer-input").focus();
     }
   });
   $("insp-clear-sel").addEventListener("click", () => {
+    updateGalaxyHoverTooltip(null, null);
     state = { ...state, selectedNodeId: null };
     persistSnapshot();
     renderGalaxy();
@@ -2016,6 +2350,21 @@ function bindEvents() {
     state = setDraft(state, val);
     updateCharCounter();
     persistSnapshot();
+  });
+  $("composer-input").addEventListener("keydown", (e) => {
+    if (
+      e.key === "Enter"
+      && !e.shiftKey
+      && !e.ctrlKey
+      && !e.metaKey
+      && !e.altKey
+      && !e.isComposing
+    ) {
+      e.preventDefault();
+      const form = $("composer-form");
+      if (typeof form.requestSubmit === "function") form.requestSubmit();
+      else submitComposerMessage($("composer-input").value);
+    }
   });
   $("composer-mode").addEventListener("change", (e) => {
     state = setComposerMode(state, e.target.value);
@@ -2059,18 +2408,23 @@ function bindEvents() {
   });
   $("project-create-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const form = e.currentTarget;
+    const submitBtn = form.querySelector('button[type="submit"]');
     const name = $("project-create-name").value.trim();
     const description = $("project-create-desc").value.trim();
     if (!name) return;
+    if (submitBtn) submitBtn.disabled = true;
     try {
       await api.createProject({ name, description });
       $("project-create-name").value = "";
       $("project-create-desc").value = "";
-      $("project-create-form").hidden = true;
+      form.hidden = true;
       $("btn-new-project").setAttribute("aria-expanded", "false");
       await refreshWorkspaceData();
     } catch (err) {
       setStatus(mapErrorMessage(err.code, state.language), true);
+    } finally {
+      if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
     }
   });
 
@@ -2079,24 +2433,44 @@ function bindEvents() {
     const open = form.hidden;
     form.hidden = !open;
     $("btn-new-memory-candidate").setAttribute("aria-expanded", String(open));
+    clearMemoryCandidateError();
     if (open) $("memory-candidate-content").focus();
   });
   $("memory-candidate-cancel").addEventListener("click", () => {
     $("memory-candidate-form").hidden = true;
     $("btn-new-memory-candidate").setAttribute("aria-expanded", "false");
+    clearMemoryCandidateError();
   });
   $("memory-candidate-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const content = $("memory-candidate-content").value.trim();
+    const form = e.currentTarget;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    const contentEl = $("memory-candidate-content");
+    const content = contentEl.value.trim();
     if (!content) return;
+    if (!state.scope.workspaceId) {
+      showMemoryCandidateError(mapErrorMessage("workspace_selection_required", state.language));
+      return;
+    }
+    clearMemoryCandidateError();
+    if (submitBtn) submitBtn.disabled = true;
     try {
-      await api.createMemoryCandidate({ content });
-      $("memory-candidate-content").value = "";
-      $("memory-candidate-form").hidden = true;
+      await api.createMemoryCandidate({
+        expected_workspace_id: state.scope.workspaceId,
+        content,
+        user_authored: true,
+      });
+      contentEl.value = "";
+      form.hidden = true;
       $("btn-new-memory-candidate").setAttribute("aria-expanded", "false");
+      setStatus(L(state.language, "Memory candidate saved for review.", "تم حفظ مقترح الذاكرة للمراجعة."));
       await refreshWorkspaceData();
     } catch (err) {
-      setStatus(mapErrorMessage(err.code, state.language), true);
+      const msg = mapErrorMessage(err.code, state.language);
+      showMemoryCandidateError(msg);
+      setStatus(msg, true);
+    } finally {
+      if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
     }
   });
 
@@ -2141,12 +2515,29 @@ function bindEvents() {
   });
   $("pair-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = $("pair-submit-btn");
     const code = $("pair-code-input").value.trim();
     if (!code) return;
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const res = await api.pair(code);
+      const nextWsId = res.active_workspace_id || null;
+      const wsChanged = state.scope.workspaceId !== nextWsId;
+      const nextBaseState = nextWsId
+        ? {
+          ...state,
+          scope: {
+            ...state.scope,
+            kind: wsChanged ? "workspace" : (state.scope.projectId ? "project" : "workspace"),
+            workspaceId: nextWsId,
+            workspaceName: wsChanged ? null : state.scope.workspaceName,
+            projectId: wsChanged ? null : state.scope.projectId,
+            projectName: wsChanged ? null : state.scope.projectName,
+          },
+        }
+        : setWorkspaceScope(state, null);
       state = {
-        ...state,
+        ...nextBaseState,
         session: {
           authenticated: Boolean(res.authenticated),
           csrfToken: res.csrf_token || null,
@@ -2156,11 +2547,13 @@ function bindEvents() {
         },
       };
       $("pair-dialog").close();
-      await refreshWorkspaceData();
+      await refreshWorkspaceData({ autoSelectSingle: !nextWsId });
     } catch (err) {
       const errEl = $("pair-error");
       errEl.textContent = mapErrorMessage(err.code, state.language);
       errEl.hidden = false;
+    } finally {
+      if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
     }
   });
 
@@ -2218,6 +2611,8 @@ function bindEvents() {
       }
     }
     if (e.key === "Escape") {
+      const activeTag = (document.activeElement?.tagName || "").toLowerCase();
+      const inFormControl = activeTag === "input" || activeTag === "textarea" || activeTag === "select";
       if (!$("display-popover").hidden) {
         closeDisplayPopover();
         if (returnFocusEl && typeof returnFocusEl.focus === "function") returnFocusEl.focus();
@@ -2225,7 +2620,8 @@ function bindEvents() {
       } else if (!state.shell.sidebarPinned && state.shell.sidebarOpen) {
         state.shell.sidebarOpen = false;
         applyShellChrome();
-      } else if (state.selectedNodeId) {
+      } else if (state.selectedNodeId && !inFormControl) {
+        updateGalaxyHoverTooltip(null, null);
         state = { ...state, selectedNodeId: null };
         persistSnapshot();
         renderGalaxy();

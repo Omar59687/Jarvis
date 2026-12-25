@@ -17,6 +17,7 @@ import {
   extractApprovalPreviewLines,
   extractEngineeringPlanScope,
   findPendingWorkflowStep,
+  formatStatusLabel,
   parseUnifiedDiffLines,
   sanitizeText,
   t,
@@ -43,8 +44,30 @@ function safeBadgeClass(raw) {
   return sanitizeText(String(raw || "unknown").toLowerCase(), 40).replace(/[^a-z0-9_-]/g, "_");
 }
 
+function badgeToneFor(statusKey) {
+  const key = safeBadgeClass(statusKey);
+  if (["completed", "succeeded", "ready", "approved", "active", "connected", "ok"].includes(key)) {
+    return "ok";
+  }
+  if (["awaiting_approval", "plan_ready", "pending", "warning", "warn", "gated", "due"].includes(key)) {
+    return "warn";
+  }
+  if (["failed", "cancelled", "rejected", "error", "revoked", "danger"].includes(key)) {
+    return "danger";
+  }
+  if (["running", "queued", "planning", "read_only", "info", "simulated"].includes(key)) {
+    return "info";
+  }
+  if (["unavailable", "disabled", "muted", "archived", "unknown"].includes(key)) {
+    return "muted";
+  }
+  return null;
+}
+
 function makeBadge(label, statusKey = label) {
   const badge = el("span", `state-badge ${safeBadgeClass(statusKey)}`, sanitizeText(label, 48));
+  const tone = badgeToneFor(statusKey);
+  if (tone) badge.dataset.tone = tone;
   return badge;
 }
 
@@ -62,7 +85,92 @@ function formatBytes(bytes) {
   if (!Number.isFinite(n) || n <= 0) return "—";
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function buildEmptyGuide({ title, body, ctaLabel, onCta, secondaryLabel, onSecondary, prompts, onPrompt }) {
+  const box = el("div", "empty-guide");
+  if (title) box.append(el("h3", null, title));
+  if (body) box.append(el("p", null, body));
+  if (Array.isArray(prompts) && prompts.length && onPrompt) {
+    const promptRow = el("div", "card-actions");
+    for (const promptText of prompts) {
+      const btn = el("button", "quiet-btn btn-pill-sm", promptText);
+      btn.type = "button";
+      btn.dir = "auto";
+      btn.addEventListener("click", () => onPrompt(promptText));
+      promptRow.append(btn);
+    }
+    box.append(promptRow);
+  }
+  if ((ctaLabel && onCta) || (secondaryLabel && onSecondary)) {
+    const actionsRow = el("div", "card-actions");
+    if (ctaLabel && onCta) {
+      const primary = el("button", "action-btn small-btn", ctaLabel);
+      primary.type = "button";
+      primary.addEventListener("click", onCta);
+      actionsRow.append(primary);
+    }
+    if (secondaryLabel && onSecondary) {
+      const sec = el("button", "quiet-btn small-btn", secondaryLabel);
+      sec.type = "button";
+      sec.addEventListener("click", onSecondary);
+      actionsRow.append(sec);
+    }
+    box.append(actionsRow);
+  }
+  return box;
+}
+
+function isGitHubConnected(gh) {
+  return Boolean(
+    gh
+    && (
+      gh.connected === true
+      || gh.authenticated === true
+      || gh.configured === true
+      || (
+        Array.isArray(gh.connections)
+        && gh.connections.some((c) => c && c.state !== "disconnected" && c.state !== "revoked")
+      )
+    ),
+  );
+}
+
+function formatResourcesSummary(resources, lang) {
+  if (!resources || typeof resources !== "object") return [];
+  const items = [];
+  const ramTotal = Number(resources.ram_total_bytes);
+  const ramFree = Number(resources.ram_free_bytes);
+  const ramUsed = Number(resources.ram_used_bytes);
+  if (Number.isFinite(ramTotal) && ramTotal > 0) {
+    const parts = [`${formatBytes(ramTotal)} ${L(lang, "total", "إجمالي")}`];
+    if (Number.isFinite(ramUsed) && ramUsed >= 0) parts.push(`${formatBytes(ramUsed)} ${L(lang, "used", "مستخدم")}`);
+    if (Number.isFinite(ramFree) && ramFree >= 0) parts.push(`${formatBytes(ramFree)} ${L(lang, "free", "متاح")}`);
+    items.push({ label: L(lang, "Memory (RAM)", "الذاكرة (RAM)"), value: parts.join(" · "), dir: "ltr" });
+  }
+  const vramTotal = Number(resources.vram_total_bytes);
+  const vramFree = Number(resources.vram_free_bytes);
+  const vramUsed = Number(resources.vram_used_bytes);
+  if (Number.isFinite(vramTotal) && vramTotal > 0) {
+    const parts = [`${formatBytes(vramTotal)} ${L(lang, "total", "إجمالي")}`];
+    if (Number.isFinite(vramUsed) && vramUsed >= 0) parts.push(`${formatBytes(vramUsed)} ${L(lang, "used", "مستخدم")}`);
+    if (Number.isFinite(vramFree) && vramFree >= 0) parts.push(`${formatBytes(vramFree)} ${L(lang, "free", "متاح")}`);
+    items.push({ label: L(lang, "Video Memory (VRAM)", "ذاكرة الرسوميات (VRAM)"), value: parts.join(" · "), dir: "ltr" });
+  }
+  const hasGpuUtil = resources.gpu_utilization_pct != null
+    && resources.gpu_utilization_pct !== ""
+    && Number.isFinite(Number(resources.gpu_utilization_pct));
+  if (typeof resources.gpu_name === "string" && resources.gpu_name.trim()) {
+    const gpuVal = hasGpuUtil
+      ? `${resources.gpu_name.trim()} (${Math.round(Number(resources.gpu_utilization_pct))}%)`
+      : resources.gpu_name.trim();
+    items.push({ label: L(lang, "GPU", "معالج الرسوميات"), value: gpuVal, dir: "ltr" });
+  } else if (hasGpuUtil) {
+    items.push({ label: L(lang, "GPU utilization", "استخدام معالج الرسوميات"), value: `${Math.round(Number(resources.gpu_utilization_pct))}%`, dir: "ltr" });
+  }
+  return items;
 }
 
 function formatShortDigest(value) {
@@ -94,7 +202,8 @@ function decodeArtifactText(artifact) {
 }
 
 function extractSafetyGates(lifecycleHealth, lang) {
-  const lh = lifecycleHealth && typeof lifecycleHealth === "object" ? lifecycleHealth : {};
+  const hasHealth = Boolean(lifecycleHealth && typeof lifecycleHealth === "object");
+  const lh = hasHealth ? lifecycleHealth : {};
   const gatesObj = (lh.gates && typeof lh.gates === "object")
     ? lh.gates
     : (lh.safety_gates && typeof lh.safety_gates === "object")
@@ -102,18 +211,22 @@ function extractSafetyGates(lifecycleHealth, lang) {
       : {};
   const caps = lh.capabilities && typeof lh.capabilities === "object" ? lh.capabilities : {};
 
+  const unavailableLabel = t("statusUnavailable", lang);
+
   const prodExecRaw = gatesObj.production_execution_enabled
     ?? lh.production_execution_enabled
     ?? gatesObj.local_engineering_execution
     ?? gatesObj.engineering_production_execution
     ?? gatesObj.real_execution
     ?? caps.engineering_execution;
+  const prodExecKnown = hasHealth && prodExecRaw !== undefined;
   const prodExecEnabled = prodExecRaw === true || prodExecRaw?.enabled === true || prodExecRaw?.active === true;
 
   const extDelRaw = gatesObj.external_delegation_enabled
     ?? lh.external_delegation_enabled
     ?? gatesObj.external_delegation
     ?? caps.external_delegation;
+  const extDelKnown = hasHealth && extDelRaw !== undefined;
   const extDelEnabled = extDelRaw === true || extDelRaw?.enabled === true || extDelRaw?.active === true;
 
   const ghWriteRaw = gatesObj.github_write_enabled
@@ -121,6 +234,7 @@ function extractSafetyGates(lifecycleHealth, lang) {
     ?? gatesObj.github_writes
     ?? gatesObj.github_delivery
     ?? caps.github_writes;
+  const ghWriteKnown = hasHealth && ghWriteRaw !== undefined;
   const ghWriteEnabled = ghWriteRaw === true || ghWriteRaw?.enabled === true || ghWriteRaw?.active === true;
 
   const voiceAuthRaw = gatesObj.voice_action_authorization_enabled
@@ -133,23 +247,37 @@ function extractSafetyGates(lifecycleHealth, lang) {
     {
       id: "engineering_exec",
       label: L(lang, "Local Engineering Production Execution", "التنفيذ الفعلي للهندسة المحلية"),
-      status: prodExecEnabled ? "active" : "gated",
-      badge: prodExecEnabled
-        ? L(lang, "Active", "نشط")
-        : L(lang, "Gated (HTTP 423)", "مقيّد (HTTP 423)"),
-      detail: L(
-        lang,
-        "Planning and read-only inspection remain available; real host execution is locked pending review.",
-        "التخطيط والفحص للقراءة فقط متاحان؛ التنفيذ الفعلي مقيّد بانتظار المراجعة الأمنية.",
-      ),
+      status: !hasHealth ? "unavailable" : (prodExecEnabled ? "active" : "gated"),
+      badge: !hasHealth
+        ? unavailableLabel
+        : prodExecEnabled
+          ? L(lang, "Active", "نشط")
+          : prodExecKnown
+            ? L(lang, "Gated (HTTP 423)", "مقيّد (HTTP 423)")
+            : L(lang, "Gated (HTTP 423)", "مقيّد (HTTP 423)"),
+      detail: !hasHealth
+        ? L(
+          lang,
+          "Connect to the local Jarvis service to check live execution gate status.",
+          "اتصل بخدمة جارفيس المحلية للتحقق من حالة بوابة التنفيذ الحية.",
+        )
+        : L(
+          lang,
+          "Planning and read-only inspection remain available; real host execution is locked pending review.",
+          "التخطيط والفحص للقراءة فقط متاحان؛ التنفيذ الفعلي مقيّد بانتظار المراجعة الأمنية.",
+        ),
     },
     {
       id: "external_delegation",
       label: L(lang, "External Delegation", "التفويض الخارجي"),
-      status: extDelEnabled ? "active" : "gated",
-      badge: extDelEnabled
-        ? L(lang, "Active", "نشط")
-        : L(lang, "Gated", "مقيّد"),
+      status: !hasHealth ? "unavailable" : (extDelEnabled ? "active" : "gated"),
+      badge: !hasHealth
+        ? unavailableLabel
+        : extDelEnabled
+          ? L(lang, "Active", "نشط")
+          : extDelKnown
+            ? L(lang, "Gated", "مقيّد")
+            : L(lang, "Gated", "مقيّد"),
       detail: L(
         lang,
         "No external model/provider calls run without explicit human approval and disclosure review.",
@@ -159,10 +287,14 @@ function extractSafetyGates(lifecycleHealth, lang) {
     {
       id: "github_writes",
       label: L(lang, "GitHub Writes", "الكتابة على GitHub"),
-      status: ghWriteEnabled ? "active" : "gated",
-      badge: ghWriteEnabled
-        ? L(lang, "Active", "نشط")
-        : L(lang, "Gated", "مقيّد"),
+      status: !hasHealth ? "unavailable" : (ghWriteEnabled ? "active" : "gated"),
+      badge: !hasHealth
+        ? unavailableLabel
+        : ghWriteEnabled
+          ? L(lang, "Active", "نشط")
+          : ghWriteKnown
+            ? L(lang, "Gated", "مقيّد")
+            : L(lang, "Gated", "مقيّد"),
       detail: L(
         lang,
         "Repository status and linked repos are read-only; branch/PR writes require gated authorization.",
@@ -390,14 +522,44 @@ export function renderConversationsView(state, dom, actions = {}) {
     chatLog.replaceChildren();
     const messages = Array.isArray(state?.messages) ? state.messages : [];
     if (!messages.length) {
-      chatLog.append(el("p", "muted empty-hint", t("emptyConversation", lang)));
+      const starterPrompts = lang === "ar"
+        ? [
+          "لخّص ما في مساحة العمل هذه",
+          "ما المشاريع والمستودعات المرتبطة؟",
+          "اقترح خطة لمراجعة جودة الكود",
+        ]
+        : [
+          "Summarize what is in this workspace",
+          "Which projects and repositories are connected?",
+          "Help me plan a code quality review",
+        ];
+      chatLog.append(buildEmptyGuide({
+        title: t("emptyConversationsTitle", lang),
+        body: t("emptyConversationsHint", lang),
+        prompts: starterPrompts,
+        onPrompt: (promptText) => actions.onStartPrompt?.(promptText),
+        ctaLabel: t("mode_workflow", lang),
+        onCta: actions.onStartWorkflowMode,
+      }));
     } else {
       for (const msg of messages) {
         const role = msg?.role === "user" ? "user" : "assistant";
-        const card = el("article", `msg-card ${role}`);
+        const isThinking = Boolean(msg?.thinking);
+        const isError = Boolean(msg?.error);
+        const cardClasses = [
+          "msg-card",
+          role,
+          isThinking ? "is-thinking" : "",
+          isError ? "is-error" : "",
+        ].filter(Boolean).join(" ");
+        const card = el("article", cardClasses);
 
         const header = el("div", "card-header");
-        const roleLabel = role === "user" ? L(lang, "You", "أنت") : L(lang, "Jarvis", "جارفس");
+        const roleLabel = isThinking
+          ? t("thinkingReply", lang)
+          : isError
+            ? L(lang, "Couldn't complete request", "تعذّر إكمال الطلب")
+            : role === "user" ? L(lang, "You", "أنت") : L(lang, "Jarvis", "جارفس");
         header.append(el("span", "msg-role", roleLabel));
 
         const badges = el("div", "header-actions");
@@ -407,31 +569,58 @@ export function renderConversationsView(state, dom, actions = {}) {
         if (msg?.abstained) {
           badges.append(makeBadge(L(lang, "Abstained", "امتنع لغياب الدليل"), "pending"));
         }
-        if (msg?.intent) {
-          const intentText = typeof msg.intent === "string"
-            ? msg.intent
-            : firstString(msg.intent.kind, msg.intent.name, msg.intent.label);
-          if (intentText) badges.append(makeBadge(intentText, "ready"));
+        const intentObj = msg?.intent_proposal || msg?.intent;
+        if (intentObj) {
+          const intentText = typeof intentObj === "string"
+            ? intentObj
+            : firstString(intentObj.intent, intentObj.kind, intentObj.name, intentObj.label);
+          if (intentText && intentText !== "conversation") {
+            badges.append(makeBadge(formatStatusLabel(intentText, lang), "ready"));
+          }
         }
         if (badges.childNodes.length) header.append(badges);
         card.append(header);
 
-        const body = el("p", "msg-body", sanitizeText(msg?.text || "", 8000));
-        body.dir = "auto";
-        card.append(body);
+        if (!isThinking) {
+          const body = el("p", "msg-body", sanitizeText(msg?.text || "", 8000));
+          body.dir = "auto";
+          card.append(body);
+        }
 
-        // Citations badges
+        // Citations badges & excerpts (supports relative_path / excerpt)
         const citations = Array.isArray(msg?.citations) ? msg.citations : [];
         if (citations.length) {
-          const citWrap = el("div", "header-actions");
-          citWrap.append(el("small", "muted", L(lang, "Citations:", "الاستشهادات:")));
+          const citSection = el("div", "card-list compact-list");
+          const citBadges = el("div", "header-actions");
+          citBadges.append(el("small", "muted", L(lang, "Sources:", "المصادر:")));
           for (const cit of citations.slice(0, 12)) {
             const label = typeof cit === "string"
               ? cit
-              : firstString(cit?.label, cit?.title, cit?.source, cit?.path, cit?.id, "citation");
-            citWrap.append(makeBadge(label, "approved"));
+              : firstString(cit?.label, cit?.relative_path, cit?.title, cit?.source, cit?.path, cit?.id, "source");
+            citBadges.append(makeBadge(label, "approved"));
           }
-          card.append(citWrap);
+          citSection.append(citBadges);
+          const detailedCitations = citations.filter(
+            (cit) => cit && typeof cit === "object" && (cit.relative_path || cit.excerpt),
+          );
+          if (detailedCitations.length) {
+            for (const cit of detailedCitations.slice(0, 8)) {
+              const row = el("div", "kv-item");
+              const titleText = [cit.label, cit.relative_path || cit.source || cit.path].filter(Boolean).join(" · ");
+              if (titleText) {
+                const sm = el("small", null, sanitizeText(titleText, 220));
+                sm.dir = "ltr";
+                row.append(sm);
+              }
+              if (cit.excerpt) {
+                const ex = el("p", "small-copy muted", sanitizeText(cit.excerpt, 600));
+                ex.dir = "auto";
+                row.append(ex);
+              }
+              citSection.append(row);
+            }
+          }
+          card.append(citSection);
         }
 
         // Expandable evidence cards (textContent only)
@@ -447,8 +636,8 @@ export function renderConversationsView(state, dom, actions = {}) {
           const evList = el("div", "card-list compact-list");
           for (const item of evidence.slice(0, 12)) {
             const evCard = el("div", "kv-item");
-            const evTitle = firstString(item?.source, item?.title, item?.path, item?.document_id, L(lang, "Evidence", "دليل"));
-            const evText = sanitizeText(firstString(item?.snippet, item?.text, item?.content, item?.excerpt), 1200);
+            const evTitle = firstString(item?.relative_path, item?.source, item?.title, item?.path, item?.document_id, L(lang, "Evidence", "دليل"));
+            const evText = sanitizeText(firstString(item?.excerpt, item?.snippet, item?.text, item?.content), 1200);
             evCard.append(el("small", null, sanitizeText(evTitle, 160)));
             const p = el("p", "small-copy", evText);
             p.dir = "auto";
@@ -459,24 +648,27 @@ export function renderConversationsView(state, dom, actions = {}) {
           card.append(details);
         }
 
-        // Tool summary card
-        const toolInfo = msg?.tool || (Array.isArray(msg?.tool_calls) && msg.tool_calls.length ? msg.tool_calls[0] : null);
-        if (toolInfo) {
-          const toolCard = el("div", "record-card");
-          const toolName = firstString(toolInfo.name, toolInfo.tool, toolInfo.kind, "tool");
-          toolCard.append(
-            el("div", "card-header"),
-          );
-          toolCard.firstChild.append(
-            el("strong", "small-copy", `${L(lang, "Tool", "أداة")}: ${sanitizeText(toolName, 80)}`),
-            makeBadge(firstString(toolInfo.status, toolInfo.state, "read_only"), toolInfo.status || toolInfo.state || "read_only"),
-          );
-          if (toolInfo.summary) {
-            const tp = el("p", "small-copy muted", sanitizeText(toolInfo.summary, 400));
-            tp.dir = "auto";
-            toolCard.append(tp);
+        // Tool summary card (supports tool, tool_proposal, tool_calls)
+        const toolInfo = msg?.tool_proposal || msg?.tool || (Array.isArray(msg?.tool_calls) && msg.tool_calls.length ? msg.tool_calls[0] : null);
+        if (toolInfo && typeof toolInfo === "object") {
+          const toolName = firstString(toolInfo.tool, toolInfo.name, toolInfo.kind);
+          const toolStatus = firstString(toolInfo.status, toolInfo.state);
+          const toolClarif = firstString(toolInfo.clarification, toolInfo.summary);
+          if (toolName || toolClarif || (toolStatus && toolStatus !== "cancelled")) {
+            const toolCard = el("div", "record-card");
+            const tHead = el("div", "card-header");
+            tHead.append(
+              el("strong", "small-copy", `${L(lang, "Tool", "أداة")}: ${sanitizeText(toolName || toolInfo.intent || "tool", 80)}`),
+              makeBadge(formatStatusLabel(toolStatus || "read_only", lang), toolStatus || "read_only"),
+            );
+            toolCard.append(tHead);
+            if (toolClarif) {
+              const tp = el("p", "small-copy muted", sanitizeText(toolClarif, 400));
+              tp.dir = "auto";
+              toolCard.append(tp);
+            }
+            card.append(toolCard);
           }
-          card.append(toolCard);
         }
 
         // Action preview card (informational only; never auto-executes)
@@ -509,7 +701,7 @@ export function renderConversationsView(state, dom, actions = {}) {
             const wfMini = el("div", "kv-item");
             wfMini.append(
               el("small", null, L(lang, "Workflow", "سير عمل")),
-              el("span", "small-copy", `${sanitizeText(msg.workflow.goal || "", 120)} · ${sanitizeText(msg.workflow.state || "", 32)}`),
+              el("span", "small-copy", `${sanitizeText(msg.workflow.goal || "", 120)} · ${formatStatusLabel(msg.workflow.state || "", lang)}`),
             );
             card.append(wfMini);
           }
@@ -517,15 +709,15 @@ export function renderConversationsView(state, dom, actions = {}) {
 
         // Turn actions (Replay TTS, Save as Memory Candidate)
         const turnActions = el("div", "card-actions");
-        if (role === "assistant" && msg?.text && actions.onReplayTts) {
-          const replayBtn = el("button", "quiet-btn small-btn", t("playReply", lang));
+        if (!isThinking && !isError && role === "assistant" && msg?.text && actions.onReplayTts) {
+          const replayBtn = el("button", "btn-pill-sm", t("playReply", lang));
           replayBtn.type = "button";
           replayBtn.addEventListener("click", () => {
             actions.onReplayTts(msg.text, msg.language);
           });
           turnActions.append(replayBtn);
         }
-        if (msg?.candidate_creation_allowed && msg?.evidence_request_id && actions.onCreateCandidateFromEvidence) {
+        if (!isThinking && !isError && msg?.candidate_creation_allowed && msg?.evidence_request_id && actions.onCreateCandidateFromEvidence) {
           const saveCandBtn = el("button", "action-btn small-btn", L(lang, "Save as Memory Candidate", "حفظ كمقترح ذاكرة"));
           saveCandBtn.type = "button";
           saveCandBtn.addEventListener("click", async () => {
@@ -620,7 +812,12 @@ export function renderProjectsView(state, dom, actions = {}) {
   if (dom.projectsList) {
     dom.projectsList.replaceChildren();
     if (!projects.length) {
-      dom.projectsList.append(el("p", "muted", t("noProjectsYet", lang)));
+      dom.projectsList.append(buildEmptyGuide({
+        title: t("emptyProjectsTitle", lang),
+        body: t("emptyProjectsHint", lang),
+        ctaLabel: L(lang, "Create your first project", "أنشئ مشروعك الأول"),
+        onCta: actions.onOpenCreateProject,
+      }));
     } else {
       for (const proj of projects) {
         const isSel = selectedProjId && proj.id === selectedProjId;
@@ -639,7 +836,7 @@ export function renderProjectsView(state, dom, actions = {}) {
         const focusBtn = el("button", "quiet-btn small-btn", t("focusNode", lang));
         focusBtn.type = "button";
         focusBtn.addEventListener("click", () => actions.onFocusProject?.(proj.id));
-        const inspectBtn = el("button", "action-btn small-btn", t("tab_overview", lang));
+        const inspectBtn = el("button", "action-btn small-btn", t("viewDetails", lang));
         inspectBtn.type = "button";
         inspectBtn.addEventListener("click", () => actions.onInspectProject?.(proj.id));
         btns.append(focusBtn, inspectBtn);
@@ -717,7 +914,7 @@ export function renderProjectsView(state, dom, actions = {}) {
         }
       }
 
-      // Pending plan approval button (strictly click-only with 64-hex SHA-256)
+      // Pending plan approval button (strictly click-only with 64-hex SHA-256 + expected_plan_revision)
       const pendingPlan = detail.pending_plan || proj.pending_plan || null;
       const planSha = firstString(
         pendingPlan?.plan_sha256,
@@ -725,6 +922,13 @@ export function renderProjectsView(state, dom, actions = {}) {
         detail.expected_plan_sha256,
         proj.pending_plan_sha256,
       );
+      const rawPlanRev = pendingPlan?.revision
+        ?? pendingPlan?.plan_revision
+        ?? detail.expected_plan_revision
+        ?? proj.plan_revision;
+      const planRev = rawPlanRev !== undefined && rawPlanRev !== null && rawPlanRev !== ""
+        ? Number(rawPlanRev)
+        : NaN;
       if (planSha && SHA256_HEX_RE.test(planSha) && actions.onApproveProjectPlan) {
         panel.append(el("p", "warning-banner small-copy", t("approvalClickOnly", lang)));
         const digest = el("p", "digest-line", `${t("approvalDigestLabel", lang)}: ${planSha}`);
@@ -735,7 +939,7 @@ export function renderProjectsView(state, dom, actions = {}) {
         appBtn.addEventListener("click", async () => {
           appBtn.disabled = true;
           try {
-            await actions.onApproveProjectPlan(proj.id, planSha);
+            await actions.onApproveProjectPlan(proj.id, planSha, planRev);
           } finally {
             if (appBtn.isConnected) appBtn.disabled = false;
           }
@@ -863,7 +1067,12 @@ export function renderAutomationsView(state, dom, actions = {}) {
     dom.workflowsList.replaceChildren();
     const workflows = Array.isArray(state?.data?.workflows) ? state.data.workflows : [];
     if (!workflows.length) {
-      dom.workflowsList.append(el("p", "muted", t("noWorkflowsYet", lang)));
+      dom.workflowsList.append(buildEmptyGuide({
+        title: t("emptyAutomationsTitle", lang),
+        body: t("emptyAutomationsHint", lang),
+        ctaLabel: L(lang, "Plan a workflow", "خطّط سير عمل"),
+        onCta: actions.onStartWorkflowMode,
+      }));
     } else {
       for (const wf of workflows) {
         const card = el("article", "record-card");
@@ -1104,10 +1313,11 @@ export function renderAutomationsView(state, dom, actions = {}) {
     if (actions.onCreatePersonalTask) {
       const form = el("form", "record-card");
       form.setAttribute("aria-label", L(lang, "Quick create personal task", "إنشاء مهمة شخصية سريعة"));
-      const input = el("input");
+      const input = el("input", "inline-input");
       input.type = "text";
       input.maxLength = 200;
       input.placeholder = L(lang, "Add a personal task…", "أضف مهمة شخصية…");
+      input.setAttribute("aria-label", L(lang, "Personal task title", "عنوان المهمة الشخصية"));
       input.dir = "auto";
       input.required = true;
       const addBtn = el("button", "action-btn small-btn", t("create", lang));
@@ -1267,12 +1477,20 @@ export function renderAutomationsView(state, dom, actions = {}) {
     if (!providers.length && !sessions.length) {
       dom.externalAgentsList.append(el("p", "muted small-copy", t("noExternalSessions", lang)));
     } else {
+      const seenProviders = new Set();
       for (const prov of providers) {
+        if (!prov || typeof prov !== "object") continue;
+        const provLabel = firstString(prov.provider_name, prov.name, prov.provider_id, prov.id);
+        if (!provLabel) continue;
+        const dedupeKey = provLabel.toLowerCase();
+        if (seenProviders.has(dedupeKey)) continue;
+        seenProviders.add(dedupeKey);
         const card = el("article", "record-card");
         const header = el("div", "card-header");
+        const provStatus = firstString(prov.effective_status, prov.status, "gated");
         header.append(
-          el("h3", "card-title", sanitizeText(firstString(prov.name, prov.provider_id, prov.id, "Provider"), 120)),
-          makeBadge(firstString(prov.status, "gated"), "pending"),
+          el("h3", "card-title", sanitizeText(provLabel, 120)),
+          makeBadge(formatStatusLabel(provStatus, lang), provStatus),
         );
         card.append(header);
         if (prov.billable) card.append(el("p", "warning-banner small-copy", t("billableWarning", lang)));
@@ -1327,7 +1545,12 @@ export function renderKnowledgeView(state, dom, actions = {}) {
     dom.repositoriesList.replaceChildren();
     const repos = Array.isArray(state?.data?.repositories) ? state.data.repositories : [];
     if (!repos.length) {
-      dom.repositoriesList.append(el("p", "muted", t("noRepositoriesYet", lang)));
+      dom.repositoriesList.append(buildEmptyGuide({
+        title: t("emptyKnowledgeTitle", lang),
+        body: t("emptyKnowledgeHint", lang),
+        ctaLabel: t("createMemoryCandidate", lang),
+        onCta: actions.onOpenCreateMemory,
+      }));
     } else {
       for (const repo of repos) {
         const card = el("article", "record-card");
@@ -1380,11 +1603,12 @@ export function renderKnowledgeView(state, dom, actions = {}) {
       panel.append(header);
 
       const searchForm = el("form", "header-actions");
-      const searchInput = el("input");
+      const searchInput = el("input", "inline-input");
       searchInput.type = "search";
       searchInput.maxLength = 120;
       searchInput.value = sanitizeText(state?.activeRepoFileQuery || "", 120);
       searchInput.placeholder = L(lang, "Search files…", "ابحث في الملفات…");
+      searchInput.setAttribute("aria-label", L(lang, "Search repository files", "ابحث في ملفات المستودع"));
       searchInput.dir = "ltr";
       const searchBtn = el("button", "quiet-btn small-btn", L(lang, "Filter", "تصفية"));
       searchBtn.type = "submit";
@@ -1540,23 +1764,32 @@ export function renderKnowledgeView(state, dom, actions = {}) {
     }
   }
 
-  // GitHub status (read-only + HTTP 503 note for workflow diagnosis)
+  // GitHub status (read-only; only show HTTP 503 diagnosis note when connected)
   if (dom.githubStatusPanel) {
     const panel = dom.githubStatusPanel;
     panel.replaceChildren();
     const gh = state?.data?.githubStatus;
     const ghRepos = Array.isArray(state?.data?.githubRepositories) ? state.data.githubRepositories : [];
-    const connected = Boolean(gh?.connected || gh?.authenticated);
+    const connected = isGitHubConnected(gh);
     const header = el("div", "card-header");
     header.append(
       el("h3", "card-title", t("githubStatus", lang)),
       makeBadge(connected ? L(lang, "Connected (Read-only)", "متصل (للقراءة فقط)") : L(lang, "Not connected", "غير متصل"), connected ? "approved" : "pending"),
     );
     panel.append(header);
-    if (gh?.account || gh?.login) {
-      panel.append(kvItem(L(lang, "Account", "الحساب"), firstString(gh.account, gh.login), "ltr"));
+    const accountName = firstString(
+      gh?.account,
+      gh?.login,
+      Array.isArray(gh?.connections) ? gh.connections.find((c) => c && c.state !== "disconnected" && c.state !== "revoked")?.login : "",
+    );
+    if (accountName) {
+      panel.append(kvItem(L(lang, "Account", "الحساب"), accountName, "ltr"));
     }
-    panel.append(el("p", "permission-note small-copy", L(lang, "Read-only GitHub view. Workflow diagnosis is currently unavailable (HTTP 503).", "عرض GitHub للقراءة فقط. تشخيص مسارات العمل غير متاح حاليًا (HTTP 503).")));
+    if (connected) {
+      panel.append(el("p", "permission-note small-copy", L(lang, "Read-only GitHub view. Workflow diagnosis is currently unavailable (HTTP 503).", "عرض GitHub للقراءة فقط. تشخيص مسارات العمل غير متاح حاليًا (HTTP 503).")));
+    } else {
+      panel.append(el("p", "muted small-copy", gh ? t("githubNotConnected", lang) : t("githubNotConfigured", lang)));
+    }
     if (ghRepos.length) {
       panel.append(el("h4", "section-heading", t("githubRepositories", lang)));
       const ul = el("ul", "path-list");
@@ -1579,7 +1812,12 @@ export function renderToolsView(state, dom, actions = {}) {
   if (dom.skillsList) {
     dom.skillsList.replaceChildren();
     if (!skills.length) {
-      dom.skillsList.append(el("p", "muted", t("noSkillsYet", lang)));
+      dom.skillsList.append(buildEmptyGuide({
+        title: t("emptyToolsTitle", lang),
+        body: t("emptyToolsHint", lang),
+        ctaLabel: state?.ui?.showPendingSkills ? t("refresh", lang) : t("showPendingSkills", lang),
+        onCta: state?.ui?.showPendingSkills ? actions.onRefresh : actions.onShowPendingSkills,
+      }));
     } else {
       for (const skill of skills) {
         const skillId = firstString(skill.id, skill.name);
@@ -1670,9 +1908,10 @@ export function renderToolsView(state, dom, actions = {}) {
         panel.append(d);
       }
 
-      const pre = el("pre", "diff-viewer");
-      pre.textContent = sanitizeText(firstString(skill.content_markdown, skill.markdown, skill.content, L(lang, "(no markdown body)", "(لا يوجد محتوى نصي)")), 40000);
-      panel.append(pre);
+      const mdBody = el("pre", "skill-markdown-prose");
+      mdBody.dir = "auto";
+      mdBody.textContent = sanitizeText(firstString(skill.content_markdown, skill.markdown, skill.content, L(lang, "(no markdown body)", "(لا يوجد محتوى نصي)")), 40000);
+      panel.append(mdBody);
 
       const btns = el("div", "card-actions");
       if (status === "pending" && SHA256_HEX_RE.test(sha) && actions.onApproveSkill) {
@@ -1729,22 +1968,41 @@ export function renderSettingsView(state, dom, actions = {}) {
   if (dom.legacyIntelSummary) dom.legacyIntelSummary.replaceChildren();
   if (dom.legacyVoiceSummary) dom.legacyVoiceSummary.replaceChildren();
 
-  // Lifecycle health panel
+  // Lifecycle health panel (friendly summary + collapsible technical diagnostics)
   if (dom.settingsLifecyclePanel) {
     dom.settingsLifecyclePanel.replaceChildren();
     if (lh && typeof lh === "object") {
       dom.settingsLifecyclePanel.append(
-        kvItem(t("loopbackOnly", lang), lh.loopback_only === false ? "false" : "true", "ltr"),
-        kvItem(L(lang, "Recovery policy", "سياسة الاسترداد"), firstString(lh.recovery?.policy, lh.recovery_status, lh.recovery, "never_resumed"), "ltr"),
-        kvItem(L(lang, "Schema version", "إصدار المخطط"), String(lh.schema_version ?? "—"), "ltr"),
-        kvItem(L(lang, "Model lifecycle", "دورة حياة النموذج"), firstString(lh.model_lifecycle?.state, lh.model_lifecycle, "—"), "ltr"),
+        kvItem(t("loopbackOnly", lang), lh.loopback_only === false ? L(lang, "No", "لا") : L(lang, "Yes (local only)", "نعم (محلي فقط)")),
+        kvItem(L(lang, "Model lifecycle", "دورة حياة النموذج"), formatStatusLabel(firstString(lh.model_lifecycle?.state, lh.model_lifecycle, ""), lang)),
       );
+      for (const rItem of formatResourcesSummary(lh.resources, lang)) {
+        dom.settingsLifecyclePanel.append(kvItem(rItem.label, rItem.value, rItem.dir));
+      }
+
+      const diagEntries = [];
+      diagEntries.push(["schema_version", String(lh.schema_version ?? "—")]);
+      diagEntries.push(["recovery_policy", firstString(lh.recovery?.policy, lh.recovery_status, typeof lh.recovery === "string" ? lh.recovery : "", "never_resumed")]);
+      if (lh.checked_at) diagEntries.push(["checked_at", String(lh.checked_at)]);
+      if (lh.host || lh.port) diagEntries.push(["bind", `${lh.host || "127.0.0.1"}:${lh.port ?? "—"}`]);
+      if (lh.model_lifecycle?.machine_wide_exclusivity_enforceable !== undefined) {
+        diagEntries.push(["machine_wide_exclusivity_enforceable", String(lh.model_lifecycle.machine_wide_exclusivity_enforceable)]);
+      }
       if (lh.resources && typeof lh.resources === "object") {
-        const resText = Object.entries(lh.resources)
-          .slice(0, 6)
-          .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`)
-          .join(" · ");
-        dom.settingsLifecyclePanel.append(kvItem(L(lang, "Resources", "الموارد"), resText, "ltr"));
+        for (const [k, v] of Object.entries(lh.resources)) {
+          if (v === null || v === undefined) continue;
+          diagEntries.push([k, typeof v === "object" ? JSON.stringify(v) : String(v)]);
+        }
+      }
+      if (diagEntries.length) {
+        const diagDetails = el("details", "galaxy-panel");
+        diagDetails.append(el("summary", null, t("diagnosticsLabel", lang)));
+        const diagGrid = el("div", "status-grid");
+        for (const [dk, dv] of diagEntries) {
+          diagGrid.append(kvItem(dk, dv, "ltr"));
+        }
+        diagDetails.append(diagGrid);
+        dom.settingsLifecyclePanel.append(diagDetails);
       }
     } else {
       dom.settingsLifecyclePanel.append(kvItem(t("lifecycleHealthHeading", lang), t("statusUnavailable", lang)));
@@ -1757,9 +2015,16 @@ export function renderSettingsView(state, dom, actions = {}) {
     for (const gate of extractSafetyGates(lh, lang)) {
       const card = el("article", "record-card");
       const header = el("div", "card-header");
+      const badgeKey = gate.status === "active"
+        ? "approved"
+        : gate.status === "unavailable"
+          ? "unavailable"
+          : gate.status === "disabled"
+            ? "disabled"
+            : "pending";
       header.append(
         el("strong", "small-copy", gate.label),
-        makeBadge(gate.badge, gate.status === "active" ? "approved" : "pending"),
+        makeBadge(gate.badge, badgeKey),
       );
       card.append(header, el("p", "small-copy muted", gate.detail));
       dom.settingsGatesList.append(card);
@@ -1880,15 +2145,26 @@ export function renderSettingsView(state, dom, actions = {}) {
   if (dom.settingsPersonalForm && !isEditing(dom.settingsPersonalForm)) {
     const form = dom.settingsPersonalForm;
     form.replaceChildren();
-    const prefs = state?.data?.personalPreferences || {};
+    const rawPrefs = state?.data?.personalPreferences;
+    const prefs = (rawPrefs && typeof rawPrefs.preferences === "object" && rawPrefs.preferences !== null)
+      ? rawPrefs.preferences
+      : (rawPrefs && typeof rawPrefs === "object" ? rawPrefs : {});
     const notifLabel = el("label", "setting-row");
     notifLabel.append(el("span", null, t("nativeNotifications", lang)));
     const notifCb = el("input");
     notifCb.type = "checkbox";
-    notifCb.name = "native_notifications_enabled";
-    notifCb.checked = Boolean(prefs.native_notifications_enabled ?? prefs.notifications_enabled);
+    notifCb.name = "notifications_enabled";
+    notifCb.checked = Boolean(prefs.notifications_enabled);
     notifLabel.append(notifCb);
     form.append(notifLabel);
+
+    if (prefs.native_notifications_available === false) {
+      form.append(el("p", "muted small-copy", L(
+        lang,
+        "Native OS notifications are not available on this host.",
+        "الإشعارات المحلية للنظام غير متاحة على هذا الجهاز.",
+      )));
+    }
 
     const saveBtn = el("button", "action-btn small-btn", t("save", lang));
     saveBtn.type = "submit";
@@ -1899,7 +2175,7 @@ export function renderSettingsView(state, dom, actions = {}) {
       saveBtn.disabled = true;
       try {
         await actions.onSavePersonalPreferences({
-          native_notifications_enabled: notifCb.checked,
+          notifications_enabled: Boolean(notifCb.checked),
         });
       } finally {
         if (saveBtn.isConnected) saveBtn.disabled = false;

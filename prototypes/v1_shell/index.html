@@ -67,7 +67,7 @@
 
         <nav id="destinations-nav" class="dest-nav" aria-label="Destinations">
           <button class="nav-btn" type="button" data-dest="galaxy" aria-current="page">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6l16 5-9 8-7-13z"></path></svg>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 1 0 0-7z M4.2 15.8c-1.4-2.4 1.3-6.6 6.2-8.8 4.9-2.2 9.9-1.7 11.3.7 1.4 2.4-1.3 6.6-6.2 8.8-4.9 2.2-9.9 1.7-11.3-.7z M19.5 5.5l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z"></path></svg>
             <span data-i18n="dest_galaxy">Galaxy</span>
           </button>
           <button class="nav-btn" type="button" data-dest="conversations">
@@ -87,11 +87,11 @@
             <span data-i18n="dest_knowledge">Knowledge</span>
           </button>
           <button class="nav-btn" type="button" data-dest="tools">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16v12H4z M8 8V4h8v4 M4 13h16"></path></svg>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"></path></svg>
             <span data-i18n="dest_tools">Tools &amp; Skills</span>
           </button>
           <button class="nav-btn" type="button" data-dest="settings">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v2 M12 18v2 M4 12h2 M18 12h2 M12 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8"></path></svg>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h5 M13 6h7 M4 12h10 M18 12h2 M4 18h3 M11 18h9"></path><circle cx="11" cy="6" r="2"></circle><circle cx="16" cy="12" r="2"></circle><circle cx="9" cy="18" r="2"></circle></svg>
             <span data-i18n="dest_settings">Settings</span>
           </button>
         </nav>
@@ -110,7 +110,9 @@
       <!-- Destination 1: Galaxy (Layout B · Inspector Tabs) -->
       <section id="view-galaxy" class="page galaxy-page" aria-label="Galaxy workspace">
         <div class="space-atmosphere" aria-hidden="true"></div>
-        <div id="galaxy-canvas-host" class="galaxy-canvas-host"></div>
+        <div id="galaxy-canvas-host" class="galaxy-canvas-host">
+          <div id="galaxy-hover-tooltip" class="galaxy-hover-tooltip" role="tooltip" hidden></div>
+        </div>
         <div id="galaxy-empty-overlay" class="galaxy-empty-overlay">
           <p id="galaxy-empty-text" data-i18n="noGraphNodes">Pair your browser and select a workspace to visualize live workspaces, projects, repositories, workflows, memories, and skills.</p>
           <button id="galaxy-pair-cta" class="action-btn" type="button" data-i18n="pairBrowser">Pair browser</button>
@@ -156,7 +158,7 @@
             </div>
 
             <div class="bar-trailing">
-              <span id="galaxy-render-badge" class="render-badge" role="status" aria-live="polite" data-idle="true">30 FPS · Idle</span>
+              <span id="galaxy-render-badge" class="render-badge" role="status" aria-live="polite" data-idle="true">30 FPS · Ready</span>
               <div class="display-popover-anchor">
                 <button id="btn-display-popover" class="quiet-btn glass-pill small-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="display-popover">
                   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10 M18 7h2 M14 5v4 M4 17h4 M12 17h8 M8 15v4"></path></svg>
@@ -171,8 +173,8 @@
                   <div class="popover-section">
                     <span class="popover-label" data-i18n="frameRateCap">Frame rate cap</span>
                     <div class="fps-toggle-group" role="group" aria-label="Galaxy frame rate cap">
-                      <button id="display-fps-30" class="quiet-btn small-btn" type="button" aria-pressed="false">30 FPS</button>
-                      <button id="display-fps-60" class="quiet-btn small-btn" type="button" aria-pressed="true">60 FPS</button>
+                      <button id="display-fps-30" class="quiet-btn small-btn" type="button" aria-pressed="true">30 FPS</button>
+                      <button id="display-fps-60" class="quiet-btn small-btn" type="button" aria-pressed="false">60 FPS</button>
                     </div>
                   </div>
 
@@ -199,7 +201,7 @@
 
                   <div class="popover-footer">
                     <span class="muted small-copy" data-i18n="rendererStatus">Renderer</span>
-                    <span id="display-render-status" class="render-status-text">30 FPS · Idle</span>
+                    <span id="display-render-status" class="render-status-text">30 FPS · Ready</span>
                   </div>
                 </div>
               </div>
@@ -516,8 +518,8 @@
             <div class="setting-row">
               <span data-i18n="frameRateCap">Galaxy frame rate cap</span>
               <div class="fps-toggle-group" role="group" aria-label="Settings Galaxy frame rate cap">
-                <button id="settings-fps-30" class="quiet-btn small-btn" type="button" aria-pressed="false">30 FPS</button>
-                <button id="settings-fps-60" class="quiet-btn small-btn" type="button" aria-pressed="true">60 FPS</button>
+                <button id="settings-fps-30" class="quiet-btn small-btn" type="button" aria-pressed="true">30 FPS</button>
+                <button id="settings-fps-60" class="quiet-btn small-btn" type="button" aria-pressed="false">60 FPS</button>
               </div>
             </div>
           </div>
@@ -564,18 +566,21 @@
         <div id="context-chips" class="context-chips" aria-label="Explicitly attached context"></div>
         <textarea id="composer-input" rows="2" maxlength="1000" placeholder="Pair this browser to start talking to Jarvis…" aria-label="Message or workflow goal" dir="auto"></textarea>
         <div class="composer-bar">
-          <label class="sr-only" for="composer-mode">Mode</label>
-          <select id="composer-mode" class="composer-mode" aria-label="Composer mode">
-            <option value="general" data-i18n="mode_general">General chat</option>
-            <option value="evidence" data-i18n="mode_evidence">Knowledge (grounded)</option>
-            <option value="workflow" data-i18n="mode_workflow">Workflow goal</option>
-          </select>
+          <div class="composer-leading">
+            <label class="sr-only" for="composer-mode">Mode</label>
+            <select id="composer-mode" class="composer-mode" aria-label="Composer mode">
+              <option value="general" data-i18n="mode_general">General chat</option>
+              <option value="evidence" data-i18n="mode_evidence">Knowledge (grounded)</option>
+              <option value="workflow" data-i18n="mode_workflow">Workflow goal</option>
+            </select>
 
-          <span id="composer-char-count" class="char-count" aria-live="polite">0 / 1000</span>
-          <span id="composer-status" class="composer-status" role="status" aria-live="polite"></span>
+            <span id="composer-char-count" class="char-count" aria-live="polite">0 / 1000</span>
+          </div>
+
+          <span class="spacer"></span>
 
           <div class="voice-controls" role="group" aria-label="Local voice controls">
-            <span id="voice-status-pill" class="voice-status-pill" role="status" aria-live="polite" data-state="stopped" title="Voice is for conversation and goals only — approvals require an explicit click.">Voice · Click-only approvals</span>
+            <span id="voice-status-pill" class="voice-status-pill" role="status" aria-live="polite" data-state="stopped" title="Voice is for conversation and goals only — approvals require an explicit click.">Voice · Ready</span>
 
             <label class="sr-only" for="voice-lang-select">Voice language</label>
             <select id="voice-lang-select" class="voice-lang-select" aria-label="Voice language">
@@ -600,6 +605,10 @@
           <button id="composer-send-btn" class="round-btn send-btn" type="submit" aria-label="Send">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4 M5 11l7-7 7 7"></path></svg>
           </button>
+        </div>
+        <div class="composer-footer">
+          <span id="composer-status" class="composer-status" role="status" aria-live="polite"></span>
+          <span id="composer-hint" class="composer-hint"><kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> for newline</span>
         </div>
       </form>
     </main>

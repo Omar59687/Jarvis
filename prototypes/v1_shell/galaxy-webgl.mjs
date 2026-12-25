@@ -27,10 +27,14 @@ const MIN_CAMERA_PHI = 0.12;
 const MAX_CAMERA_PHI = Math.PI - 0.12;
 const DEFAULT_THETA = 0.48;
 const DEFAULT_PHI = 1.08;
-const DEFAULT_RADIUS = 36;
+const DEFAULT_RADIUS = 42;
+const DEFAULT_TARGET_Y = -1.5;
 const CLICK_DRAG_THRESHOLD_PX = 5;
 const FOCUS_TRANSITION_MS = 420;
 const MAX_PIXEL_RATIO = 1.5;
+const MAX_VISIBLE_LABELS = 20;
+const LABEL_FONT = "500 12px system-ui, sans-serif";
+const RTL_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
 
 const DIM_TARGET_HEX = 0x241f2d;
 const EDGE_DEFAULT_HEX = 0xd4c3ec;
@@ -45,8 +49,12 @@ const CATEGORY_META = Object.freeze({
   project: Object.freeze({ color: 0x9ed5de, radius: 0.95, orbit: 8.6, azimuth: -Math.PI / 2, elevation: 0.16 }),
   repository: Object.freeze({ color: 0x7da6e8, radius: 0.78, orbit: 12.8, azimuth: -Math.PI / 10, elevation: -0.15 }),
   workflow: Object.freeze({ color: 0xd8ae66, radius: 0.74, orbit: 13.4, azimuth: Math.PI * 0.34, elevation: 0.2 }),
-  memory: Object.freeze({ color: 0x84d3aa, radius: 0.62, orbit: 14.8, azimuth: Math.PI * 0.76, elevation: -0.18 }),
+  memory: Object.freeze({ color: 0x84d3aa, radius: 0.62, orbit: 14.8, azimuth: Math.PI * 0.78, elevation: -0.18 }),
   skill: Object.freeze({ color: 0xe0a3c9, radius: 0.60, orbit: 14.0, azimuth: -Math.PI * 0.84, elevation: 0.12 }),
+  job: Object.freeze({ color: 0xf0a36b, radius: 0.68, orbit: 15.6, azimuth: Math.PI * 0.12, elevation: -0.1 }),
+  task: Object.freeze({ color: 0x7cd4c0, radius: 0.64, orbit: 16.4, azimuth: -Math.PI * 0.36, elevation: 0.14 }),
+  report: Object.freeze({ color: 0x9aa8f5, radius: 0.62, orbit: 17.2, azimuth: Math.PI * 0.56, elevation: -0.14 }),
+  conversation: Object.freeze({ color: 0xe8c56b, radius: 0.60, orbit: 18.0, azimuth: -Math.PI * 0.62, elevation: 0.08 }),
 });
 
 const FALLBACK_CATEGORY_META = Object.freeze({
@@ -293,9 +301,16 @@ export function createWebGLGalaxyStage(
   let haloGeometry = null;
   let haloMaterial = null;
   let haloMesh = null;
+  let hoverHaloMaterial = null;
+  let hoverHaloMesh = null;
   let raycaster = null;
   let resizeObserver = null;
   let canvas = null;
+  let labelCanvas = null;
+  let labelCtx = null;
+  let labelCanvasWidth = 0;
+  let labelCanvasHeight = 0;
+  let labelCanvasDpr = 1;
 
   let disposed = false;
   let externallyPaused = false;
@@ -329,13 +344,13 @@ export function createWebGLGalaxyStage(
     theta: DEFAULT_THETA,
     phi: DEFAULT_PHI,
     radius: DEFAULT_RADIUS,
-    target: { x: 0, y: 0, z: 0 },
+    target: { x: 0, y: DEFAULT_TARGET_Y, z: 0 },
   };
   const camState = {
     theta: DEFAULT_THETA,
     phi: DEFAULT_PHI,
     radius: DEFAULT_RADIUS,
-    target: { x: 0, y: 0, z: 0 },
+    target: { x: 0, y: DEFAULT_TARGET_Y, z: 0 },
   };
   let transition = null;
 
@@ -391,6 +406,9 @@ export function createWebGLGalaxyStage(
     if (haloMesh && haloMesh.visible) {
       haloMesh.quaternion.copy(camera.quaternion);
     }
+    if (hoverHaloMesh && hoverHaloMesh.visible) {
+      hoverHaloMesh.quaternion.copy(camera.quaternion);
+    }
   }
 
   function updateHaloVisual() {
@@ -399,21 +417,38 @@ export function createWebGLGalaxyStage(
     const node = targetId ? nodeById.get(targetId) : null;
     if (!node) {
       haloMesh.visible = false;
-      return;
+    } else {
+      const isSelected = node.id === selectedNodeId;
+      const hex = node.hasPendingApproval
+        ? HALO_PENDING_HEX
+        : isSelected
+          ? HALO_SELECTED_HEX
+          : HALO_HOVER_HEX;
+      haloMaterial.color.setHex(hex);
+      haloMaterial.opacity = isSelected ? 0.92 : 0.72;
+      const s = node.r * displayOptions.nodeScale;
+      haloMesh.position.set(node.x, node.y, node.z);
+      haloMesh.scale.set(s, s, s);
+      haloMesh.quaternion.copy(camera.quaternion);
+      haloMesh.visible = true;
     }
-    const isSelected = node.id === selectedNodeId;
-    const hex = node.hasPendingApproval
-      ? HALO_PENDING_HEX
-      : isSelected
-        ? HALO_SELECTED_HEX
-        : HALO_HOVER_HEX;
-    haloMaterial.color.setHex(hex);
-    haloMaterial.opacity = isSelected ? 0.92 : 0.72;
-    const s = node.r * displayOptions.nodeScale;
-    haloMesh.position.set(node.x, node.y, node.z);
-    haloMesh.scale.set(s, s, s);
-    haloMesh.quaternion.copy(camera.quaternion);
-    haloMesh.visible = true;
+
+    if (hoverHaloMesh && hoverHaloMaterial) {
+      const hoverNode = selectedNodeId && hoveredNodeId && hoveredNodeId !== selectedNodeId
+        ? nodeById.get(hoveredNodeId)
+        : null;
+      if (!hoverNode) {
+        hoverHaloMesh.visible = false;
+      } else {
+        hoverHaloMaterial.color.setHex(hoverNode.hasPendingApproval ? HALO_PENDING_HEX : HALO_HOVER_HEX);
+        hoverHaloMaterial.opacity = 0.65;
+        const hs = hoverNode.r * displayOptions.nodeScale;
+        hoverHaloMesh.position.set(hoverNode.x, hoverNode.y, hoverNode.z);
+        hoverHaloMesh.scale.set(hs, hs, hs);
+        hoverHaloMesh.quaternion.copy(camera.quaternion);
+        hoverHaloMesh.visible = true;
+      }
+    }
   }
 
   function ensureInstancedMesh(needed) {
@@ -565,11 +600,199 @@ export function createWebGLGalaxyStage(
     edgeLines.visible = true;
   }
 
+  function sizeLabelCanvas(width, height, dpr) {
+    if (!labelCanvas) return;
+    labelCanvasWidth = width;
+    labelCanvasHeight = height;
+    labelCanvasDpr = dpr;
+    const pxW = Math.max(1, Math.round(width * dpr));
+    const pxH = Math.max(1, Math.round(height * dpr));
+    if (labelCanvas.width !== pxW) labelCanvas.width = pxW;
+    if (labelCanvas.height !== pxH) labelCanvas.height = pxH;
+  }
+
+  function traceRoundedRect(ctx, x, y, w, h, r) {
+    const radius = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.lineTo(x + w - radius, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+    ctx.lineTo(x + w, y + h - radius);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+    ctx.lineTo(x + radius, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+    ctx.lineTo(x, y + radius);
+    ctx.quadraticCurveTo(x, y, x + radius, y);
+    ctx.closePath();
+  }
+
+  function labelPriorityTier(node, hasFocus) {
+    if (node.id === selectedNodeId || node.id === hoveredNodeId) return 0;
+    if (node.category === "workspace") return 1;
+    if (node.category === "project") return 2;
+    if (node.category === "repository") return 3;
+    if (hasFocus && connectedNodeIds.has(node.id)) return 4;
+    return 5;
+  }
+
+  function rectsOverlap(a, b, padX = 4, padY = 3) {
+    return (
+      a.left - padX < b.right + padX
+      && a.right + padX > b.left - padX
+      && a.top - padY < b.bottom + padY
+      && a.bottom + padY > b.top - padY
+    );
+  }
+
+  function renderLabels() {
+    if (!labelCtx || !camera || labelCanvasWidth <= 0 || labelCanvasHeight <= 0) return;
+    const ctx = labelCtx;
+    ctx.setTransform(labelCanvasDpr, 0, 0, labelCanvasDpr, 0, 0);
+    ctx.clearRect(0, 0, labelCanvasWidth, labelCanvasHeight);
+    if (activeNodeCount === 0) return;
+
+    const focusId = selectedNodeId || hoveredNodeId;
+    const hasFocus = Boolean(focusId && nodeById.has(focusId));
+    const tanHalfFov = Math.tan((camera.fov * Math.PI) / 360);
+    const candidates = [];
+
+    for (let i = 0; i < layout.nodes.length; i += 1) {
+      const node = layout.nodes[i];
+      const isForced = node.id === selectedNodeId || node.id === hoveredNodeId;
+      tempPos.set(node.x, node.y, node.z);
+      const dist = camera.position.distanceTo(tempPos);
+      tempPos.project(camera);
+      if (
+        !Number.isFinite(tempPos.x)
+        || !Number.isFinite(tempPos.y)
+        || !Number.isFinite(tempPos.z)
+        || tempPos.z < -1
+        || tempPos.z > 1
+      ) {
+        continue;
+      }
+      const sx = (tempPos.x * 0.5 + 0.5) * labelCanvasWidth;
+      const sy = (-tempPos.y * 0.5 + 0.5) * labelCanvasHeight;
+      if (
+        !isForced
+        && (sx < -80 || sx > labelCanvasWidth + 80 || sy < -32 || sy > labelCanvasHeight + 32)
+      ) {
+        continue;
+      }
+      const halfWorldH = Math.max(0.001, tanHalfFov * dist);
+      const emphasisScale = node.id === focusId ? 1.24 : hasFocus && !connectedNodeIds.has(node.id) ? 0.84 : 1.0;
+      const screenRadius = clamp(
+        ((node.r * displayOptions.nodeScale * emphasisScale) / halfWorldH) * (labelCanvasHeight * 0.5),
+        5,
+        42,
+      );
+      candidates.push({
+        node,
+        sx,
+        sy,
+        ndcZ: tempPos.z,
+        screenRadius,
+        tier: labelPriorityTier(node, hasFocus),
+        isSelected: node.id === selectedNodeId,
+        isHovered: node.id === hoveredNodeId,
+      });
+    }
+
+    if (candidates.length === 0) return;
+    candidates.sort((a, b) => a.tier - b.tier || a.ndcZ - b.ndcZ);
+
+    ctx.font = LABEL_FONT;
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "center";
+
+    const placedRects = [];
+    let drawnCount = 0;
+    const pillHeight = 22;
+    const padX = 9;
+    const dotSize = 5;
+    const dotGap = 6;
+    const pillRadius = 11;
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const item = candidates[i];
+      const isForced = item.isSelected || item.isHovered;
+      if (!isForced && drawnCount >= MAX_VISIBLE_LABELS) break;
+
+      const rawLabel = sanitizeText(item.node.label || item.node.id, 60);
+      if (!rawLabel) continue;
+      const displayLabel = rawLabel.length > 26 ? `${rawLabel.slice(0, 25)}…` : rawLabel;
+      const isRtl = RTL_CHAR_RE.test(displayLabel);
+
+      if ("direction" in ctx) {
+        ctx.direction = isRtl ? "rtl" : "ltr";
+      }
+
+      const textWidth = ctx.measureText(displayLabel).width;
+      const pillWidth = Math.ceil(textWidth + padX * 2 + dotSize + dotGap);
+      const rawLeft = item.sx - pillWidth / 2;
+      const left = clamp(rawLeft, 6, Math.max(6, labelCanvasWidth - pillWidth - 6));
+      let top = item.sy + item.screenRadius + 6;
+      if (top + pillHeight > labelCanvasHeight - 6) {
+        top = item.sy - item.screenRadius - pillHeight - 6;
+      }
+      top = clamp(top, 6, Math.max(6, labelCanvasHeight - pillHeight - 6));
+
+      const rect = { left, top, right: left + pillWidth, bottom: top + pillHeight };
+      if (!isForced) {
+        let collides = false;
+        for (let j = 0; j < placedRects.length; j += 1) {
+          if (rectsOverlap(rect, placedRects[j])) {
+            collides = true;
+            break;
+          }
+        }
+        if (collides) continue;
+      }
+
+      placedRects.push(rect);
+      drawnCount += 1;
+
+      const centerY = top + pillHeight / 2;
+      const isDimmed = hasFocus && !connectedNodeIds.has(item.node.id) && !isForced;
+      ctx.globalAlpha = isDimmed ? 0.56 : 1;
+
+      traceRoundedRect(ctx, left, top, pillWidth, pillHeight, pillRadius);
+      ctx.fillStyle = isForced ? "rgba(38, 32, 48, 0.94)" : "rgba(21, 20, 26, 0.8)";
+      ctx.fill();
+      ctx.lineWidth = isForced ? 1.25 : 1;
+      ctx.strokeStyle = item.isSelected
+        ? "rgba(219, 200, 246, 0.92)"
+        : item.isHovered
+          ? "rgba(158, 213, 222, 0.88)"
+          : item.node.hasPendingApproval
+            ? "rgba(216, 174, 102, 0.72)"
+            : "rgba(255, 255, 255, 0.16)";
+      ctx.stroke();
+
+      const dotHex = `#${item.node.colorHex.toString(16).padStart(6, "0")}`;
+      const dotX = isRtl ? left + pillWidth - padX - dotSize / 2 : left + padX + dotSize / 2;
+      ctx.beginPath();
+      ctx.arc(dotX, centerY, dotSize / 2, 0, Math.PI * 2);
+      ctx.fillStyle = dotHex;
+      ctx.fill();
+
+      const textX = isRtl
+        ? left + (pillWidth - dotSize - dotGap) / 2
+        : left + dotSize + dotGap + (pillWidth - dotSize - dotGap) / 2;
+      ctx.fillStyle = isForced ? "#f8f5fc" : "#e6dfed";
+      ctx.fillText(displayLabel, textX, centerY + 0.5);
+    }
+
+    ctx.globalAlpha = 1;
+    if ("direction" in ctx) ctx.direction = "ltr";
+  }
+
   function renderFrame() {
     if (disposed || isEffectivelyPaused() || !renderer || !scene || !camera) return;
     applyCamera();
     updateHaloVisual();
     renderer.render(scene, camera);
+    renderLabels();
     lastDrawCalls = renderer.info.render.calls;
     lastTriangles = renderer.info.render.triangles;
     dirty = false;
@@ -741,10 +964,12 @@ export function createWebGLGalaxyStage(
   function handleResize() {
     if (disposed || !renderer || !camera) return;
     const { width, height } = getContainerSize();
+    const dpr = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO));
+    renderer.setPixelRatio(dpr);
     renderer.setSize(width, height, false);
+    sizeLabelCanvas(width, height, dpr);
     dirty = true;
     if (!isEffectivelyPaused()) {
       renderFrame();
@@ -754,13 +979,14 @@ export function createWebGLGalaxyStage(
 
   function init() {
     const { width, height } = getContainerSize();
+    const dpr = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
 
     renderer = new THREE.WebGLRenderer({
       antialias: true,
       alpha: true,
       powerPreference: "low-power",
     });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO));
+    renderer.setPixelRatio(dpr);
     renderer.setSize(width, height, false);
     renderer.setClearColor(0x000000, 0);
 
@@ -769,8 +995,6 @@ export function createWebGLGalaxyStage(
     canvas.setAttribute("role", "img");
     canvas.setAttribute("tabindex", "0");
     canvas.setAttribute("aria-label", "Interactive 3D Jarvis Knowledge Galaxy");
-    canvas.setAttribute("width", String(width));
-    canvas.setAttribute("height", String(height));
 
     scene = new THREE.Scene();
     camera = new THREE.PerspectiveCamera(46, width / height, 0.25, 420);
@@ -816,7 +1040,24 @@ export function createWebGLGalaxyStage(
     haloMesh.visible = false;
     scene.add(haloMesh);
 
-    container.replaceChildren(canvas);
+    hoverHaloMaterial = new THREE.MeshBasicMaterial({
+      color: HALO_HOVER_HEX,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.65,
+      depthWrite: false,
+    });
+    hoverHaloMesh = new THREE.Mesh(haloGeometry, hoverHaloMaterial);
+    hoverHaloMesh.visible = false;
+    scene.add(hoverHaloMesh);
+
+    labelCanvas = document.createElement("canvas");
+    labelCanvas.setAttribute("class", "galaxy-label-canvas");
+    labelCanvas.setAttribute("aria-hidden", "true");
+    sizeLabelCanvas(width, height, dpr);
+    labelCtx = typeof labelCanvas.getContext === "function" ? labelCanvas.getContext("2d") : null;
+
+    container.replaceChildren(canvas, labelCanvas);
     applyCamera();
 
     // Input & lifecycle listeners (all tracked for clean disposal)
@@ -869,8 +1110,11 @@ export function createWebGLGalaxyStage(
       }
 
       const hitNode = pickNodeAtEvent(event);
+      const prevHoveredId = hoveredNodeId;
       setHoveredNode(hitNode, event);
-      renewIdleLease();
+      if (hitNode || prevHoveredId) {
+        renewIdleLease();
+      }
     });
 
     const endDrag = (event) => {
@@ -881,6 +1125,8 @@ export function createWebGLGalaxyStage(
         const hitNode = pickNodeAtEvent(event);
         if (hitNode) {
           onSelectNode(hitNode.id);
+        } else if (selectedNodeId) {
+          onSelectNode(null);
         }
       }
       renewIdleLease();
@@ -914,6 +1160,9 @@ export function createWebGLGalaxyStage(
         event.preventDefault();
         camState.radius = clamp(camState.radius / 0.85, MIN_CAMERA_RADIUS, MAX_CAMERA_RADIUS);
         renewIdleLease();
+      } else if (event.key === "Escape" && selectedNodeId) {
+        event.preventDefault();
+        onSelectNode(null);
       } else if (event.key === "0" || event.key === "r" || event.key === "R") {
         event.preventDefault();
         startTransition(defaultCam);
@@ -1018,9 +1267,10 @@ export function createWebGLGalaxyStage(
       nodeById = new Map(layout.nodes.map((n) => [n.id, n]));
       if (hoveredNodeId && !nodeById.has(hoveredNodeId)) {
         hoveredNodeId = null;
+        canvas?.classList.remove("is-hovering-node");
         onHoverNode(null, null);
       }
-      defaultCam.radius = clamp(layout.boundsRadius * 1.65, 24, 95);
+      defaultCam.radius = clamp(layout.boundsRadius * 1.9, DEFAULT_RADIUS, 105);
       if (guideLines) guideLines.scale.setScalar(layout.guideScale);
       rebuildConnectedSet();
       syncNodesBuffer();
@@ -1199,6 +1449,14 @@ export function createWebGLGalaxyStage(
         scene?.remove(haloMesh);
         haloMesh = null;
       }
+      if (hoverHaloMesh) {
+        scene?.remove(hoverHaloMesh);
+        hoverHaloMesh = null;
+      }
+      if (hoverHaloMaterial) {
+        hoverHaloMaterial.dispose();
+        hoverHaloMaterial = null;
+      }
       if (haloGeometry) {
         haloGeometry.dispose();
         haloGeometry = null;
@@ -1215,6 +1473,12 @@ export function createWebGLGalaxyStage(
         }
         renderer = null;
       }
+
+      if (labelCanvas) {
+        labelCanvas.remove();
+        labelCanvas = null;
+      }
+      labelCtx = null;
 
       if (canvas) {
         canvas.remove();
